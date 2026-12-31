@@ -53,7 +53,9 @@ gateway is built.
   native DeepSeek JSON, handles a finite response, streams a second response, observes usage and
   obtains one terminal observation, with loopback TLS acceptance/refusal, cancellation during
   opening and a pending head, early scope exit, deadline races, one upstream POST per attempt and
-  no gateway or OTel import.
+  no gateway or OTel import. M1 shares ownership of `tests/core/contracts/C9h.lean` and
+  `tests/core/contracts/c9.contract.md` with M0 so the repository `tests/*/run.sh` area-set
+  assertion is revised structurally when `tests/client` is added.
 - **M2 — Handoff ownership and committed-framing experiment.** Independent of M0 and M1. A
   disposable experiment over the pinned HTTP server proves a bounded claim-once handler-to-producer
   exchange owner that reaps an abandoned exchange when the head write fails, and records on the
@@ -66,6 +68,31 @@ M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "C9h hardcodes the repository tests/*/run.sh area set; M1 adds tests/client and must reconcile that contract structurally.",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/client-leanin",
+            "tests/client"
+          ],
+          "to": [
+            "packages/client-leanin",
+            "tests/client",
+            "tests/core/contracts/C9h.lean",
+            "tests/core/contracts/c9.contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/leanin-llm-v1",
   "base": "0054eacea39e04b037dbd2a0317ada1d3a3d39d5",
   "merge": "merge",
@@ -77,7 +104,10 @@ M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
       "id": "CORE1",
       "name": "pure core exchange API",
       "owner": "M0",
-      "surface": ["Llm.lean", "Llm/"]
+      "surface": [
+        "Llm.lean",
+        "Llm/"
+      ]
     }
   ],
   "settlements": [],
@@ -109,11 +139,17 @@ M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
       "id": "M1",
       "title": "Direct LeanIn client for DeepSeek finite and streaming exchanges",
       "outcome": "A LeanIn program with no HTTP server submits native DeepSeek JSON, handles a finite response, streams a second response, observes usage and obtains one terminal observation, with loopback TLS acceptance/refusal, cancellation during opening and a pending head, early scope exit, deadline races, one upstream POST per attempt, one cleanup and no gateway or OTel import.",
-      "dependsOn": ["M0"],
-      "consumes": ["CORE1"],
+      "dependsOn": [
+        "M0"
+      ],
+      "consumes": [
+        "CORE1"
+      ],
       "ownedPaths": [
-        "packages/client-leanin/",
-        "tests/client/"
+        "packages/client-leanin",
+        "tests/client",
+        "tests/core/contracts/C9h.lean",
+        "tests/core/contracts/c9.contract.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
