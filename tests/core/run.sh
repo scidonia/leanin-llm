@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # Build the root `Llm` library and run the core checks.
 #
-# With no arguments, runs every `tests/core/scenarios/*.lean` and
-# `tests/core/contracts/*.lean` in lexical order; with arguments, runs exactly the given
-# check files (resolved against the invocation directory, then the repository root).
-# Every check runs through `lake env lean --run` and must exit zero.
-#
-# The documented invocations hold `/tmp/maren-heavy-build.lock` in the outer shell (for
-# example `flock /tmp/maren-heavy-build.lock bash -c 'nix develop "path:$PWD" -c bash
-# tests/core/run.sh'`), so this script does not acquire that non-reentrant lock itself.
+# With no arguments, runs every `tests/core/scenarios/*.lean` followed by every
+# `tests/core/contracts/*.lean` in lexical order; with arguments, runs the given check
+# files (resolved against the invocation directory, then the repository root) before the
+# opaque checks below. Each check runs through `lake env lean --run` and must exit zero.
+# The opaque positive control must print `opaque-ok`, and every opaque negative probe must
+# fail to compile with a diagnostic naming its expected construct.
 set -euo pipefail
 export LC_ALL=C
 

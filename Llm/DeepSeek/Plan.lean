@@ -96,7 +96,7 @@ def apiVersion (plan : ExchangePlan) : Option String := Llm.Request.planApiVersi
 def credentialRef (plan : ExchangePlan) : CredentialRef :=
   Llm.Request.planCredentialRef plan
 
-/-- Plan a DeepSeek exchange by delegating to the sealed planner in `Llm.Request`: it requires
+/-- Plan a DeepSeek exchange by delegating to the sealed plan builder in `Llm.Request`: it requires
 the DeepSeek provider and Chat Completions operation, looks up the deployment by
 `(provider, operation, requestedModel)`, refuses a missing deployment or a rewritten upstream
 model, and resolves an absent `upstreamModel` to `requestedModel`. No credential is touched by

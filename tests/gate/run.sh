@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # Run the root build and every test area under `tests/`.
 #
-# The documented invocation wraps this script in the shared heavy-build lock:
-#   flock /tmp/maren-heavy-build.lock bash -c 'nix develop "path:$PWD" -c bash tests/gate/run.sh'
-# Because flock is not re-entrant, this script must not take that lock again; the outer
-# invocation already holds it for the root build and every area it runs. A direct
-# `bash tests/gate/run.sh` inside `nix develop` works without any lock as well.
+# Builds the root library once, then runs each discovered `tests/*/run.sh` area except the
+# gate itself. Invoke it through the dev shell from a repository root:
+#   nix develop "path:$PWD" -c bash tests/gate/run.sh
 set -euo pipefail
 export LC_ALL=C
 
