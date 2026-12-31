@@ -1,5 +1,7 @@
 import Llm.DeepSeek.Inspect
 import Llm.DeepSeek.Plan
+import Llm.DeepSeek.Sse
+import Llm.DeepSeek.Observe
 import Llm.Request
 
 /-!
