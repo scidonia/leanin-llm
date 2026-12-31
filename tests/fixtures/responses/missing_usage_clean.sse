@@ -1,0 +1,4 @@
+data: {"id":"chatcmpl-syn-nousage-1","object":"chat.completion.chunk","created":1700000006,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"No usage here"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

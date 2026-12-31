@@ -14,6 +14,19 @@ They are not captured exchanges or records from a live provider.
 - Fixtures are plain data consumed by the checks under `tests/core/`; they carry no
   production code and no real destination.
 
+## Layout
+
+- `requests/` — native Chat Completions request bodies: streaming and finite (explicit `false`
+  and omitted `stream`), inert unknown extension fields, escaped and nested duplicate keys, a
+  non-object root, routing/authority override and privileged-mode refusals, legal trailing
+  whitespace, and an unknown extension carrying a UTF-8 payload.
+- `responses/` — synthetic DeepSeek SSE byte streams: complete text with `[DONE]`, tool-call
+  deltas, reasoning (`deepseek-reasoner`), trailing usage, cache hit/miss plus reasoning usage
+  details, a clean stream without usage, explicit zero usage, repeated cumulative usage, a
+  truncated stream without `[DONE]`, an in-band provider error event, malformed event lines,
+  and split-invariance vectors for multi-byte UTF-8, CR, LF, CRLF, comments, multiple `data:`
+  lines and empty records.
+
 ## Provenance
 
 DeepSeek SSE response shapes in `tests/fixtures/responses/` are adapted from the synthetic

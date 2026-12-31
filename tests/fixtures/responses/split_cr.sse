@@ -1,0 +1,1 @@
+data: {"id":"chatcmpl-syn-cr-1","object":"chat.completion.chunk","created":1700000013,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"cr line"},"finish_reason":"stop"}]}data: [DONE]

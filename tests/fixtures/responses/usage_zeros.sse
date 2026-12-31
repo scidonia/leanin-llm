@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-syn-zero-1","object":"chat.completion.chunk","created":1700000007,"model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-syn-zero-1","object":"chat.completion.chunk","created":1700000007,"model":"deepseek-chat","choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":0,"completion_tokens_details":{"reasoning_tokens":0}}}
+
+data: [DONE]
+
