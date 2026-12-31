@@ -1,0 +1,25 @@
+.lake/
+lake-packages/
+*.olean
+
+# editor lock and autosave files
+\#*#
+.#*
+
+.direnv
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+result
+result-*
+
+# TypeScript fixture dependencies
+node_modules/
+dist/
+*.tsbuildinfo
+
+# local design notes kept out of the repository
+design-questions-*.md
+upstream-proposals-*.md
