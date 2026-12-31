@@ -15,9 +15,14 @@ lean_lib HandoffExperiment where
     .one `HandoffExperiment,
     .one `HandoffExperiment.Owner,
     .one `HandoffExperiment.Upstream,
-    .one `HandoffExperiment.Server
+    .one `HandoffExperiment.Server,
+    .one `HandoffExperiment.Wire
   ]
 
 lean_exe «handoff-experiment-check» where
   root := `HandoffExperiment.Check
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+lean_exe «handoff-wire-check» where
+  root := `HandoffExperiment.WireCheck
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
