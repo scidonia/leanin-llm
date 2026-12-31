@@ -34,20 +34,20 @@ and a repeated `reapAbandoned`.
 1. Bounded permit pool: `permits_in_use_while_fresh_claimed=1`,
    `capacity_claim_refused=true`, `permits_in_use_after_capacity_refusal=1`,
    `capacity_refusals=1`.
-2. Claim-once by key: `duplicate_claim_refused=true`,
+1. Claim-once by key: `duplicate_claim_refused=true`,
    `terminal_duplicate_claim_refused=true`, `duplicate_claim_refusals=2`.
-3. Refusals consume no permit and alter no records:
+1. Refusals consume no permit and alter no records:
    `terminal_record_count_while_fresh_claimed=1`,
    `terminal_record_count_after_capacity_refusal=1`, and after `fresh-1` completes
    `final_terminal_record_count=2` (one record per exchange: `exchange-0` abandoned, `fresh-1`
    completed), with the `fresh-1` record's `key` field bound to `"fresh-1"` and its `outcome`
    field bound to `.completed` (`fresh_exchange_completed_record`).
-4. At most one terminal record per exchange: before the fresh claim
+1. At most one terminal record per exchange: before the fresh claim
    `terminal_record_count=1`, `terminal_record_key=exchange-0`,
    `terminal_record_outcome=abandoned`, and after the repeated reap `second_reap_count=0`,
    `terminal_record_count_after_second_reap=1`, `abandoned_reaps_after_second_reap=1`.
-5. Permit release: `final_permits_in_use=0`.
-6. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
+1. Permit release: `final_permits_in_use=0`.
+1. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
 
 **Why.** The owner bounds in-flight handler-to-producer exchanges, accepts at most one claim
 per exchange key, consumes no state on a refusal, and gives each exchange one terminal record.
@@ -75,16 +75,16 @@ connection.
 
 1. Contained head-write failure: `route_outcome=ok`, `handler_runs=1`,
    `on_body_failure_count=1`, `release_observed=true`, `peer_exit=0`.
-2. Reaped once as abandoned for the claimed key: `terminal_record_count=1`,
+1. Reaped once as abandoned for the claimed key: `terminal_record_count=1`,
    `terminal_record_key=exchange-0` and `terminal_record_outcome=abandoned` bound to the
    record's `key` and `outcome` fields, `abandoned_reaps=1`, `active_claimed=0`,
    `active_committed=0`.
-3. Producer never runs: `producer_entries=0` and `producer_runs=0`.
-4. Permit returns at capacity one: `permits_in_use=0`, then `fresh_claim_succeeded=true` and
+1. Producer never runs: `producer_entries=0` and `producer_runs=0`.
+1. Permit returns at capacity one: `permits_in_use=0`, then `fresh_claim_succeeded=true` and
    `permits_in_use_while_fresh_claimed=1`.
-5. Repeated reap leaves one terminal record: `second_reap_count=0`,
+1. Repeated reap leaves one terminal record: `second_reap_count=0`,
    `terminal_record_count_after_second_reap=1`, `abandoned_reaps_after_second_reap=1`.
-6. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
+1. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
 
 **Why.** A head write failure after a claim must not orphan a producer task, leak a permit, or
 duplicate the exchange's terminal record.

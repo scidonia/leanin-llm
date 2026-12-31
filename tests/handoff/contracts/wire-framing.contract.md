@@ -34,15 +34,15 @@ reads the response to EOF, and the check parses the capture and emits its report
 **Then.** The parsed report establishes these relations:
 
 1. Connection: the client read the response to EOF (`normal_client_eof=true`).
-2. Complete chunked framing: `normal_parse=complete`, `normal_status=200`,
+1. Complete chunked framing: `normal_parse=complete`, `normal_status=200`,
    `normal_transfer_encoding=chunked`, `normal_terminal_chunk=true`,
    `normal_trailers_count=0`, `normal_trailing_size=0`, where `complete` structurally binds
    the zero-size chunk, the empty trailer section and the final CRLF with no trailing bytes.
-3. Body equals written chunks: `normal_decoded=alphabeta` equals the concatenation of the
+1. Body equals written chunks: `normal_decoded=alphabeta` equals the concatenation of the
    chunks the producer wrote through the sink (`alpha` followed by `beta`;
    `normal_chunks_written=2`), with the check's recorded written-chunk equality and
    write-status assertions surfacing through `failed_assertions=0`.
-4. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
+1. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
 
 **Why.** A producer that writes body chunks and returns normally must leave a complete chunked
 response whose terminal chunk and final CRLF are present with no trailing bytes; the route's
@@ -80,29 +80,29 @@ reach EOF, and requests a second `GET /sibling`.
    `fail_transfer_encoding=chunked`, `fail_terminal_chunk=false`,
    `fail_detail=the response ended before a chunk-size line`), so the capture ended before any
    zero-size terminal chunk or trailer section was parsed.
-2. Committed chunk present: `fail_decoded=committed` equals the single chunk the producer
+1. Committed chunk present: `fail_decoded=committed` equals the single chunk the producer
    wrote through the sink before throwing (`committed`; `fail_chunks_written=1`), with the
    check's recorded written-chunk equality and write-status assertions surfacing through
    `failed_assertions=0`.
-3. Ordering: the failing producer was parked before the sibling-during exchange
+1. Ordering: the failing producer was parked before the sibling-during exchange
    (`fail_producer_parked=true`, with `failed_assertions=0` covering the check's assertion
    that parking preceded that exchange).
-4. Sibling while the failing producer is held: `sibling_during_client_eof=true`,
+1. Sibling while the failing producer is held: `sibling_during_client_eof=true`,
    `sibling_during_parse=complete`, `sibling_during_status=200`,
    `sibling_during_transfer_encoding=chunked`, `sibling_during_decoded=onetwo` equal to the
    concatenation of the written chunks `one` and `two` (`sibling_during_chunks_written=2`;
    `sibling_during_trailers_count=0`, `sibling_during_trailing_size=0`,
    `sibling_during_terminal_chunk=true`).
-5. Sibling after the failure: `sibling_after_client_eof=true`,
+1. Sibling after the failure: `sibling_after_client_eof=true`,
    `sibling_after_parse=complete`, `sibling_after_status=200`,
    `sibling_after_transfer_encoding=chunked`, `sibling_after_decoded=onetwo` equal to the
    concatenation of the written chunks `one` and `two` (`sibling_after_chunks_written=2`;
    `sibling_after_trailers_count=0`, `sibling_after_trailing_size=0`,
    `sibling_after_terminal_chunk=true`).
-6. Route containment: `route_outcome=ok`, `on_body_failure_count=1`,
+1. Route containment: `route_outcome=ok`, `on_body_failure_count=1`,
    `fail_on_body_failure_matches=true` (the single callback error equals the thrown
    `userError "the producer failed after its committed chunk"`).
-7. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
+1. Exit status `0` with `check_passed=true` and `failed_assertions=0`.
 
 **Why.** A producer failure after committing a chunk must close that connection without a
 terminating chunk or trailers, while the route contains the failure and the same listener
