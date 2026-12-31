@@ -134,8 +134,8 @@ def repoRunAreas (repoRoot : System.FilePath) : IO (List String) := do
 def main : IO Unit := do
   let repoRoot ← IO.currentDir
   let repoAreas ← repoRunAreas repoRoot
-  ensure (repoAreas.length == 2 && repoAreas.contains "core" && repoAreas.contains "gate")
-    s!"repository tests/*/run.sh areas are {repr repoAreas}, expected [core, gate]"
+  ensure (repoAreas.length == 3 && repoAreas.contains "core" && repoAreas.contains "gate" && repoAreas.contains "handoff")
+    s!"repository tests/*/run.sh areas are {repr repoAreas}, expected [core, gate, handoff]"
 
   let repoRootS := (← IO.FS.realPath repoRoot).toString
   let tmp0 ← IO.FS.createTempDir
