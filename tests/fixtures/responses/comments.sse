@@ -1,0 +1,15 @@
+: synthetic keepalive
+: synthetic second comment
+
+: synthetic leading comment before ignored fields
+event: message
+id: syn-event-1
+retry: 2500
+
+data: {"id":"chatcmpl-syn-comments-1","object":"chat.completion.chunk","created":1700000016,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"after comments"},"finish_reason":"stop"}]}
+
+:
+: trailing synthetic comment
+
+data: [DONE]
+

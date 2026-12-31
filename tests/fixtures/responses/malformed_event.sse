@@ -1,0 +1,10 @@
+data: not-json-at-all
+
+data: {"a":1,"a":2}
+
+data: [1,2]
+
+data: {"id":"chatcmpl-syn-malformed-1","object":"chat.completion.chunk","created":1700000011,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"Still observed"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

@@ -1,0 +1,4 @@
+data: {"id":"chatcmpl-syn-crlf-1","object":"chat.completion.chunk","created":1700000015,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"crlf line"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

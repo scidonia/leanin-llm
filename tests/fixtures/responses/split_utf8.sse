@@ -1,0 +1,6 @@
+: synthetic keepalive comment
+
+data: {"id":"chatcmpl-syn-utf8-1","object":"chat.completion.chunk","created":1700000012,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"héllo ✓ 😀"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

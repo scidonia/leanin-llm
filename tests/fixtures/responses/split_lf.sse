@@ -1,0 +1,6 @@
+: synthetic lf comment
+
+data: {"id":"chatcmpl-syn-lf-1","object":"chat.completion.chunk","created":1700000014,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"lf reasoning","content":"lf answer"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

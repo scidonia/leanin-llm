@@ -1,0 +1,13 @@
+: synthetic empty-record vector
+
+
+data:
+
+data: 
+
+
+
+data: {"id":"chatcmpl-syn-empty-1","object":"chat.completion.chunk","created":1700000018,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"after empty records"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
