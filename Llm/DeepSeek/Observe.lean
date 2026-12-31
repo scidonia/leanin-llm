@@ -2,6 +2,7 @@ import Llm.Limits
 import Llm.Json
 import Llm.Usage
 import Llm.Lifecycle
+import Llm.DeepSeek.Snapshot
 import Llm.DeepSeek.Sse
 
 /-!
@@ -53,25 +54,6 @@ private def mkObserveState (state : ObserveStateImpl) : ObserveState := by
 private def observeStateImpl (state : ObserveState) : ObserveStateImpl := by
   unfold ObserveState at state
   exact state
-
-/-- Read-only facts of an observed DeepSeek stream, with no payload, message or raw bytes. -/
-structure ObserveSnapshot where
-  usage : UsageReport
-  finishReason : Option String
-  observedModel : Option String
-  done : Bool
-  trailingUsage : Bool
-  eventCount : Nat
-  jsonEventCount : Nat
-  invalidEventCount : Nat
-  usageEventCount : Nat
-  observedBytes : Nat
-  breach : Option LimitBreach
-  sawErrorEvent : Bool
-  errorEventType : Option String
-  errorEventCode : Option String
-  pendingEventAtEnd : Bool
-deriving DecidableEq, Repr
 
 /-- The empty observer state. -/
 def observeStart : ObserveState :=
