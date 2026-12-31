@@ -2,6 +2,7 @@ import Llm.Error
 import Llm.Limits
 import Llm.Json
 import Llm.Usage
+import Llm.Pricing
 import Llm.Deployment
 import Llm.Request
 import Llm.Lifecycle
