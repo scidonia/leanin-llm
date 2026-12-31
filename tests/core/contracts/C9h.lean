@@ -131,21 +131,55 @@ def repoRunAreas (repoRoot : System.FilePath) : IO (List String) := do
         areas := areas ++ [entry.fileName]
   pure areas
 
+def noDuplicates : List String → Bool
+  | [] => true
+  | x :: rest => !(rest.contains x) && noDuplicates rest
+
+def sameAreaSet (a b : List String) : Bool :=
+  a.all (fun x => b.contains x) && b.all (fun x => a.contains x)
+
+def shellGlobRunAreas (realBash repoRoot : String) : IO (List String) := do
+  let r ← IO.Process.output {
+    cmd := realBash
+    args := #["-c", "shopt -s nullglob; printf '%s\\n' tests/*/run.sh"]
+    cwd := some repoRoot
+    env := #[("LC_ALL", some "C")]
+    inheritEnv := false
+  }
+  ensure (r.exitCode == 0) s!"repository shell glob discovery failed: {r.stderr}"
+  let lines := nonEmptyLines r.stdout
+  let areas := lines.filterMap (fun line =>
+    match line.splitOn "/" with
+    | ["tests", area, "run.sh"] => some area
+    | _ => none)
+  ensure (areas.length == lines.length)
+    s!"unexpected tests/*/run.sh glob paths: {repr lines}"
+  pure areas
+
 def main : IO Unit := do
   let repoRoot ← IO.currentDir
-  let repoAreas ← repoRunAreas repoRoot
-  ensure (repoAreas.length == 3 && repoAreas.contains "core" && repoAreas.contains "gate" && repoAreas.contains "handoff")
-    s!"repository tests/*/run.sh areas are {repr repoAreas}, expected [core, gate, handoff]"
-
   let repoRootS := (← IO.FS.realPath repoRoot).toString
+  let inheritedPath := (← IO.getEnv "PATH").getD "/usr/bin:/bin"
+  let realBash ← resolveRealBash inheritedPath
+
+  let repoAreas ← repoRunAreas repoRoot
+  ensure (!repoAreas.isEmpty)
+    "repository tests/*/run.sh discovery found no areas"
+  ensure (noDuplicates repoAreas)
+    s!"repository tests/*/run.sh areas contain duplicates: {repr repoAreas}"
+  for baseline in ["core", "gate", "handoff"] do
+    ensure (repoAreas.contains baseline)
+      s!"repository tests/*/run.sh areas {repr repoAreas} are missing baseline area '{baseline}'"
+  let globAreas ← shellGlobRunAreas realBash repoRootS
+  ensure (sameAreaSet repoAreas globAreas)
+    s!"repository tests/*/run.sh areas {repr repoAreas} do not match shell glob discovery {repr globAreas}"
+
   let tmp0 ← IO.FS.createTempDir
   let tmp ← IO.FS.realPath tmp0
   let tmpS := tmp.toString
   try
     ensure (tmpS != repoRootS && !(tmpS.startsWith (repoRootS ++ "/")))
       s!"temporary directory {tmpS} is inside the repository {repoRootS}"
-    let inheritedPath := (← IO.getEnv "PATH").getD "/usr/bin:/bin"
-    let realBash ← resolveRealBash inheritedPath
 
     let gateSource ← IO.FS.readFile (pathOf (System.FilePath.mk repoRootS) "tests/gate/run.sh")
     IO.FS.createDirAll (pathOf tmp "tests/gate")
