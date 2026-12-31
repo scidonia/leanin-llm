@@ -20,23 +20,40 @@ private def isProviderChar (c : Char) : Bool :=
 private def isValidProviderName (name : String) : Bool :=
   !name.isEmpty && name.length ≤ 64 && name.toList.all isProviderChar
 
-/-- A validated non-empty provider identifier. Only validated names can be constructed. -/
-structure ProviderId where
-  private impl : String
+private structure ProviderIdImpl where
+  valueValue : String
 deriving DecidableEq, Repr
+
+/-- A validated non-empty provider identifier. Built only by `ProviderId.ofString`. -/
+@[irreducible] def ProviderId : Type := ProviderIdImpl
+
+private def mkProviderId (value : String) : ProviderId := by
+  unfold ProviderId
+  exact { valueValue := value }
 
 namespace ProviderId
 
+instance : DecidableEq ProviderId := by
+  unfold ProviderId
+  exact inferInstance
+
+instance : Repr ProviderId := by
+  unfold ProviderId
+  exact inferInstance
+
 /-- Validate a provider identifier, rejecting empty, oversized or out-of-alphabet names. -/
 def ofString (name : String) : Except Error ProviderId :=
-  if isValidProviderName name then .ok { impl := name }
+  if isValidProviderName name then .ok (mkProviderId name)
   else .error { code := .invalidParameter, param := some "provider" }
 
 /-- The identifier string of a validated provider. -/
-def value (provider : ProviderId) : String := provider.impl
+def value (provider : ProviderId) : String := by
+  unfold ProviderId at provider
+  have impl : ProviderIdImpl := provider
+  exact impl.valueValue
 
 /-- The DeepSeek provider identifier, wire name `"deepseek"`. -/
-def deepSeek : ProviderId := { impl := "deepseek" }
+def deepSeek : ProviderId := mkProviderId "deepseek"
 
 end ProviderId
 

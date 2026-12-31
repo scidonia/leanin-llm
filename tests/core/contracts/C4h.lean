@@ -78,6 +78,7 @@ def probeScaffoldPrefix : String :=
   "              match Llm.DeepSeek.Credential.ofSecret \"synthetic-secret-123\" with\n" ++
   "              | .error _ => false\n" ++
   "              | .ok c =>\n" ++
+  "                let provider := Llm.Deployment.ProviderId.deepSeek\n" ++
   "                "
 
 def probeSource (branch : String) : String :=
@@ -90,7 +91,16 @@ def affirmativeSource : String :=
   "def credentialProbe : String :=\n" ++
   "  match Llm.DeepSeek.Credential.ofSecret \"synthetic-secret-123\" with\n" ++
   "  | .ok credential => Llm.DeepSeek.Credential.authorizationHeaderValue credential\n" ++
-  "  | .error _ => \"\"\n"
+  "  | .error _ => \"\"\n\n" ++
+  "def providerProbe : Bool :=\n" ++
+  "  match Llm.Deployment.ProviderId.ofString \"other\" with\n" ++
+  "  | .ok provider =>\n" ++
+  "      Llm.Deployment.ProviderId.value provider == \"other\"\n" ++
+  "        && Llm.Deployment.ProviderId.value Llm.Deployment.ProviderId.deepSeek == \"deepseek\"\n" ++
+  "        && !(provider == Llm.Deployment.ProviderId.deepSeek)\n" ++
+  "        && (Llm.Deployment.ProviderId.deepSeek == Llm.Deployment.ProviderId.deepSeek)\n" ++
+  "        && (s!\"{repr provider}\").length > 0\n" ++
+  "  | .error _ => false\n"
 
 def negativeProbes : List (String × String × String) := [
   ("sealedBodyBytes", "Llm.Request.sealedBodyBytes r |>.isEmpty",
@@ -149,7 +159,20 @@ def negativeProbes : List (String × String × String) := [
   ("credentialRefToString", "(toString ref).length > 0", "ToString"),
   ("credentialRefConstruct",
     "(let _r : Llm.Deployment.CredentialRef := { labelValue := \"x\" }; true)",
-    "structure")
+    "structure"),
+  ("providerIdMk",
+    "(Llm.Deployment.ProviderId.mk \"\" == Llm.Deployment.ProviderId.deepSeek)",
+    "ProviderId.mk"),
+  ("providerIdStructureImpl",
+    "(let _p : Llm.Deployment.ProviderId := { impl := \"x\" }; true)",
+    "structure"),
+  ("providerIdStructureValueValue",
+    "(let _p : Llm.Deployment.ProviderId := { valueValue := \"x\" }; true)",
+    "structure"),
+  ("providerIdFieldImpl", "provider.impl == \"x\"", "impl"),
+  ("providerIdFieldValueValue", "provider.valueValue == \"x\"", "valueValue"),
+  ("providerIdPatternProjection", "(let ⟨_⟩ := provider; true)",
+    "not an inductive type")
 ]
 
 def isOpenChar (c : Char) : Bool :=
@@ -290,6 +313,23 @@ def main : IO Unit := do
           s!"plan fixture: rejected as {e.code.wireName} param {repr e.param}"
   ensure (Llm.DeepSeek.upstreamModel plan == "deepseek-chat")
     s!"plan upstream model: got {repr (Llm.DeepSeek.upstreamModel plan)}"
+
+  let providerOther ←
+    match ProviderId.ofString "other" with
+    | .ok provider => pure provider
+    | .error e =>
+        throw <| IO.userError
+          s!"provider fixture: rejected as {e.code.wireName} param {repr e.param}"
+  ensure (ProviderId.value providerOther == "other")
+    s!"provider value: got {repr (ProviderId.value providerOther)}"
+  ensure (ProviderId.value ProviderId.deepSeek == "deepseek")
+    s!"deepSeek provider value: got {repr (ProviderId.value ProviderId.deepSeek)}"
+  ensure (!(providerOther == ProviderId.deepSeek))
+    "provider equality: ofString \"other\" equals deepSeek"
+  ensure (ProviderId.deepSeek == ProviderId.deepSeek)
+    "provider equality: deepSeek differs from itself"
+  ensure ((s!"{repr providerOther}").length > 0)
+    s!"provider repr: got {repr providerOther}"
 
   let repoRoot ← IO.currentDir
   let repoRootS := (← IO.FS.realPath repoRoot).toString
