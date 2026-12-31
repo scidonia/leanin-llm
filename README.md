@@ -19,6 +19,16 @@ nix develop "path:$PWD" -c lake build
 
 ## Layout
 
-- `Llm.lean`, `Llm/`: the dependency-free core library.
-- `packages/`: optional runtime packages, added as their interfaces are decided.
-- `tests/`: executed checks.
+- `Llm.lean`, `Llm/`: the dependency-free core library: strict DeepSeek request admission and
+  deployment planning, bounded SSE observation, versioned pricing, first-wins exchange lifecycle
+  and terminal observation.
+- `packages/client-leanin/`: the direct LeanIn client package (`LlmClientLeanin.Client`), pinned to
+  LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`. It exposes `Client.new`, `openExchange`, `runFinite`
+  and `withExchange` over the core's opaque plan and prepared upstream request, with loopback TLS
+  verification, per-exchange cancellation and deadlines, and no HTTP server, gateway or
+  OpenTelemetry dependency.
+- `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/handoff`). Run one area with
+  `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with
+  `nix develop "path:$PWD" -c bash tests/gate/run.sh`.
+- `tests/gate/run.sh`: builds the root library and runs each discovered `tests/*/run.sh` area
+  except itself.
