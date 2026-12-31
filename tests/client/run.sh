@@ -7,7 +7,7 @@
 # With no arguments it runs every scenario plus the compiler-resolved import closure check.
 # Scenarios: finite, stream-pair, tls-trusted, api-version, tls-unknown-ca, tls-wrong-host,
 # cancel-opening, cancel-pending-head, early-scope-exit, deadline-race, one-post, cleanup-once,
-# closure.
+# credential-refusal, finite-limit, refused-admission, closure.
 set -euo pipefail
 export LC_ALL=C
 
@@ -30,7 +30,7 @@ trap cleanup EXIT
 
 all_scenarios=(finite stream-pair tls-trusted api-version tls-unknown-ca tls-wrong-host
   cancel-opening cancel-pending-head early-scope-exit deadline-race one-post cleanup-once
-  closure)
+  credential-refusal finite-limit refused-admission closure)
 if [[ $# -eq 0 ]]; then
   scenarios=("${all_scenarios[@]}")
 else
@@ -42,7 +42,8 @@ needs_closure=no
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
     finite|stream-pair|tls-trusted|api-version|tls-unknown-ca|tls-wrong-host|cancel-opening|\
-      cancel-pending-head|early-scope-exit|deadline-race|one-post|cleanup-once) needs_check=yes ;;
+      cancel-pending-head|early-scope-exit|deadline-race|one-post|cleanup-once|\
+      credential-refusal|finite-limit|refused-admission) needs_check=yes ;;
     closure) needs_closure=yes ;;
     *)
       printf 'FAIL %s: unknown scenario\n' "$scenario" >&2
@@ -189,7 +190,7 @@ run_scenario() {
   case "$scenario" in
     tls-unknown-ca|tls-wrong-host)
       wait_stub "$sync" tls_handshake_failures 1 ;;
-    cancel-opening|cancel-pending-head|early-scope-exit|deadline-race|cleanup-once)
+    cancel-opening|cancel-pending-head|early-scope-exit|deadline-race|cleanup-once|finite-limit)
       wait_stub "$sync" peer_closed true ;;
   esac
 
@@ -393,6 +394,91 @@ run_scenario() {
       check_eq "$report" "peer_closed" "true"
       check_request "$report" "$sync" "$port" 1 "text/event-stream" \
         "$fixtures_dir/requests/stream.json"
+      ;;
+    credential-refusal)
+      check_eq "$report" "open_result_1" "error:credential:missing"
+      check_eq "$report" "open_result_2" "error:credential:refused"
+      check_eq "$report" "credential_lookup_count_1" "1"
+      check_eq "$report" "credential_lookup_count_2" "2"
+      check_eq "$report" "credential_lookup_count" "2"
+      check_eq "$report" "handle_obtained_1" "false"
+      check_eq "$report" "handle_obtained_2" "false"
+      check_eq "$report" "handle_count" "0"
+      check_eq "$report" "cleanup_count" "0"
+      check_eq "$report" "connection_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      ;;
+    finite-limit)
+      check_eq "$report" "finite_max_response_bytes" "32"
+      check_eq "$report" "open_result" "ok:handle"
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "head_headers" "Content-Type: application/json, Content-Length: $(stat -c%s "$fixtures_dir/responses/finite.json"), Connection: close"
+      check_eq "$report" "head_content_type" "application/json"
+      check_eq "$report" "head_content_length" "$(stat -c%s "$fixtures_dir/responses/finite.json")"
+      check_eq "$report" "next_result" "error:bodyTooLarge:33"
+      check_eq "$report" "observation_outcome" "limitBreach"
+      check_eq "$report" "response_bytes" "33"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "connection_count" "1"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "peer_closed" "true"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      ;;
+    refused-admission)
+      check_eq "$report" "credential_lookup_count_before_open" "0"
+      check_eq "$report" "open_result" "error:refused:unsupported_header"
+      check_eq "$report" "refused_error_code" "unsupported_header"
+      check_eq "$report" "refused_error_param" "none"
+      check_eq "$report" "credential_lookup_count" "0"
+      check_eq "$report" "handle_count" "0"
+      check_eq "$report" "cleanup_count" "0"
+      check_eq "$report" "connection_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "error_text_header_name_absent" "true"
+      check_eq "$report" "error_text_header_value_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "control_header_name_detector" "true"
+      check_eq "$report" "control_header_value_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
       ;;
   esac
 

@@ -76,6 +76,19 @@ def exchangeErrorText : ExchangeError → String
   | .closed => "closed"
   | .wrongLane => "wrongLane"
 
+def detailedExchangeErrorText : ExchangeError → String
+  | .refused error => s!"refused:{error.code.wireName}"
+  | .credential .missing => "credential:missing"
+  | .credential .refused => "credential:refused"
+  | .bodyTooLarge bytes => s!"bodyTooLarge:{bytes}"
+  | error => exchangeErrorText error
+
+def renderErrorText (error : ExchangeError) : String :=
+  match error with
+  | .refused inner =>
+      reprStr error ++ "\n" ++ (Llm.Error.ErrorResponse.ofError inner).render
+  | _ => reprStr error
+
 def headResultText : Except ExchangeError ResponseHead → String
   | .ok head => s!"ok:{head.status}"
   | .error error => "error:" ++ exchangeErrorText error
@@ -84,6 +97,22 @@ def nextResultText : Except ExchangeError (Option ByteArray) → String
   | .ok none => "none"
   | .ok (some bytes) => s!"bytes:{bytes.size}"
   | .error error => "error:" ++ exchangeErrorText error
+
+def detailedNextResultText : Except ExchangeError (Option ByteArray) → String
+  | .ok none => "none"
+  | .ok (some bytes) => s!"bytes:{bytes.size}"
+  | .error error => "error:" ++ detailedExchangeErrorText error
+
+def containsSubstr (hay needle : String) : Bool :=
+  (hay.splitOn needle).length > 1
+
+def headersText (headers : List (String × String)) : String :=
+  String.intercalate ", " (headers.map fun (name, value) => s!"{name}: {value}")
+
+def headerValue? (headers : List (String × String)) (wanted : String) : Option String :=
+  match headers.find? (fun (name, _) => name.toLower == wanted.toLower) with
+  | some (_, value) => some value
+  | none => none
 
 def prefixMatch (full chunk : ByteArray) : Bool :=
   decide (chunk.size > 0) && decide (chunk.size <= full.size) &&
@@ -105,13 +134,18 @@ def requestInput (body : ByteArray) : Llm.Request.RequestInput :=
     nativeHeaders := []
   }
 
-def makeStore (lookups : IO.Ref Nat) :
+def makeStore (scenario : String) (lookups : IO.Ref Nat) :
     Llm.Deployment.CredentialRef → IO (Except CredentialError Llm.DeepSeek.Credential) :=
   fun _ => do
-    lookups.modify (fun n => n + 1)
-    match Llm.DeepSeek.Credential.ofSecret "sk-synthetic-client-test" with
-    | .ok credential => pure (.ok credential)
-    | .error _ => pure (.error .refused)
+    let current ← lookups.get
+    let attempt := current + 1
+    lookups.set attempt
+    if scenario == "credential-refusal" then
+      if attempt == 1 then pure (.error .missing) else pure (.error .refused)
+    else
+      match Llm.DeepSeek.Credential.ofSecret "sk-synthetic-client-test" with
+      | .ok credential => pure (.ok credential)
+      | .error _ => pure (.error .refused)
 
 structure CheckInput where
   scenario : String
@@ -125,6 +159,19 @@ structure CheckInput where
   streamResponse : ByteArray
   errorResponse : ByteArray
   lookups : IO.Ref Nat
+
+def baseMarkerEntries (port : Nat) (input : CheckInput) :
+    List (String × String × String) :=
+  let requestText := (String.fromUTF8? input.finiteRequest).getD ""
+  let responseText := (String.fromUTF8? input.finiteResponse).getD ""
+  let url := s!"https://127.0.0.1:{port}"
+  [
+    ("url", url, url),
+    ("secret", "sk-synthetic-client-test", "Authorization: Bearer sk-synthetic-client-test"),
+    ("request_body", "Synthetic finite client request.", requestText),
+    ("response_payload", "chatcmpl-syn-finite-1", responseText),
+    ("provider_prose", "Synthetic finite answer.", responseText)
+  ]
 
 def makeRegistry (port : Nat) : Except Llm.Error.Error Llm.Deployment.DeploymentRegistry := do
   let id ← Llm.Deployment.DeploymentId.ofString "deepseek-synthetic"
@@ -193,6 +240,22 @@ private def inspect (client : Client 256) (input : Llm.Request.RequestInput) :
 def quiet (failures : IO.Ref (Array String)) (label : String) (condition : Bool) :
     LeanIn.Task.Async Unit :=
   expect failures label condition
+
+def emitMarkerChecks (failures : IO.Ref (Array String)) (rendered : String)
+    (entries : List (String × String × String)) : LeanIn.Task.Async Unit := do
+  let checks := entries.map fun (label, marker, control) =>
+    (label, !containsSubstr rendered marker, containsSubstr control marker)
+  for (label, absent, controlFound) in checks do
+    emit s!"error_text_{label}_absent" (toString absent)
+    emit s!"control_{label}_detector" (toString controlFound)
+    quiet failures s!"error_text_{label}_absent" absent
+    quiet failures s!"control_{label}_detector" controlFound
+  emit "prose_markers_absent" (toString (checks.all fun (_, absent, _) => absent))
+  emit "prose_marker_controls" (toString (checks.all fun (_, _, controlFound) => controlFound))
+  quiet failures "prose_markers_absent"
+    (checks.all fun (_, absent, _) => absent)
+  quiet failures "prose_marker_controls"
+    (checks.all fun (_, _, controlFound) => controlFound)
 
 def runFiniteScenario (client : Client 256) (input : CheckInput)
     (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
@@ -634,6 +697,155 @@ def runCleanupOnceScenario (client : Client 256) (input : CheckInput)
       quiet failures "cleanup-once credential_lookup_count=1"
         ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
 
+def runCredentialRefusalScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let inputValue := requestInput input.finiteRequest
+  let firstResult ← Client.openExchange client inputValue
+  let lookupsAfterFirst ← LeanIn.Task.Async.ofIO input.lookups.get
+  emit "credential_lookup_count_1" (toString lookupsAfterFirst)
+  emit "handle_obtained_1" (toString (match firstResult with | .ok _ => true | .error _ => false))
+  let firstText :=
+    match firstResult with
+    | .ok _ => "ok:handle"
+    | .error error => "error:" ++ detailedExchangeErrorText error
+  emit "open_result_1" firstText
+  quiet failures "credential-refusal attempt 1 returns credential:missing"
+    (firstText == "error:credential:missing")
+  quiet failures "credential-refusal lookup count after attempt 1"
+    (lookupsAfterFirst == 1)
+  let secondResult ← Client.openExchange client inputValue
+  let lookupsAfterSecond ← LeanIn.Task.Async.ofIO input.lookups.get
+  emit "credential_lookup_count_2" (toString lookupsAfterSecond)
+  emit "handle_obtained_2" (toString (match secondResult with | .ok _ => true | .error _ => false))
+  let secondText :=
+    match secondResult with
+    | .ok _ => "ok:handle"
+    | .error error => "error:" ++ detailedExchangeErrorText error
+  emit "open_result_2" secondText
+  quiet failures "credential-refusal attempt 2 returns credential:refused"
+    (secondText == "error:credential:refused")
+  quiet failures "credential-refusal lookup count after attempt 2"
+    (lookupsAfterSecond == 2)
+  emit "result_calls" "0"
+  emit "handle_count" "0"
+  emit "cleanup_count" "0"
+  emit "credential_lookup_count" (toString lookupsAfterSecond)
+  quiet failures "credential-refusal credential_lookup_count=2"
+    (lookupsAfterSecond == 2)
+  let rendered :=
+    (match firstResult with
+     | .ok _ => ""
+     | .error error => renderErrorText error) ++ "\n" ++
+    (match secondResult with
+     | .ok _ => ""
+     | .error error => renderErrorText error)
+  emitMarkerChecks failures rendered (baseMarkerEntries input.port input)
+
+def runFiniteLimitScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let limit := 32
+  emit "finite_max_response_bytes" (toString limit)
+  match ← Client.openExchange client (requestInput input.finiteRequest) with
+  | .error error =>
+      emit "open_result" ("error:" ++ detailedExchangeErrorText error)
+      noteFailure failures s!"finite-limit open error: {reprStr error}"
+  | .ok handle =>
+      emit "open_result" "ok:handle"
+      match ← ExchangeHandle.head handle with
+      | .error error =>
+          emit "head_result" ("error:" ++ detailedExchangeErrorText error)
+          noteFailure failures s!"finite-limit head error: {reprStr error}"
+      | .ok head =>
+          emit "head_status" (toString head.status)
+          emit "head_headers" (headersText head.headers)
+          emit "head_content_type" ((headerValue? head.headers "content-type").getD "none")
+          emit "head_content_length" ((headerValue? head.headers "content-length").getD "none")
+          quiet failures "finite-limit head_status=200" (head.status == 200)
+          quiet failures "finite-limit head content-type"
+            (headerValue? head.headers "content-type" == some "application/json")
+          quiet failures "finite-limit head content-length"
+            (headerValue? head.headers "content-length" == some (toString input.finiteResponse.size))
+          match ← drain handle ByteArray.empty with
+          | .ok _ =>
+              emit "next_result" "none"
+              noteFailure failures "finite-limit next did not cross the bound"
+          | .error error =>
+              let nextText := "error:" ++ detailedExchangeErrorText error
+              emit "next_result" nextText
+              quiet failures "finite-limit next error bodyTooLarge (limit+1)"
+                (nextText == "error:bodyTooLarge:33")
+              let first ← ExchangeHandle.result handle
+              let second ← ExchangeHandle.result handle
+              let cleanup ← ExchangeHandle.cleanupCount handle
+              emit "observation_outcome" (outcomeText first.outcome)
+              emit "response_bytes" (toString first.responseBytes)
+              emit "terminal_observations" (toString (distinctObservations first second))
+              emit "result_calls" "2"
+              emit "cleanup_count" (toString cleanup)
+              emit "credential_lookup_count" (toString (← LeanIn.Task.Async.ofIO input.lookups.get))
+              quiet failures "finite-limit observation_outcome=limitBreach"
+                (outcomeText first.outcome == "limitBreach")
+              quiet failures "finite-limit response_bytes=limit+1"
+                (first.responseBytes == limit + 1)
+              quiet failures "finite-limit terminal_observations=1"
+                (distinctObservations first second == 1)
+              quiet failures "finite-limit cleanup_count=1" (cleanup == 1)
+              quiet failures "finite-limit credential_lookup_count=1"
+                ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
+              let rendered := renderErrorText error ++ "\n" ++ reprStr first ++ "\n" ++
+                reprStr second
+              emitMarkerChecks failures rendered (baseMarkerEntries input.port input)
+
+def runRefusedAdmissionScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let beforeOpen ← LeanIn.Task.Async.ofIO input.lookups.get
+  emit "credential_lookup_count_before_open" (toString beforeOpen)
+  quiet failures "refused-admission lookup count before open=0" (beforeOpen == 0)
+  let refusedInput : Llm.Request.RequestInput := {
+    provider := Llm.Deployment.ProviderId.deepSeek
+    operation := .chatCompletions
+    body := input.finiteRequest
+    nativeHeaders := [("X-Synthetic-Caller", "synthetic-header-value")]
+  }
+  match ← Client.openExchange client refusedInput with
+  | .ok _ =>
+      emit "open_result" "ok:handle"
+      emit "handle_count" "1"
+      noteFailure failures "refused-admission open returned a handle"
+  | .error error =>
+      emit "open_result" ("error:" ++ detailedExchangeErrorText error)
+      let closedCode :=
+        match error with
+        | .refused inner => some inner.code.wireName
+        | _ => none
+      let closedParam :=
+        match error with
+        | .refused inner =>
+            match inner.param with
+            | some value => value
+            | none => "none"
+        | _ => "none"
+      emit "refused_error_code" (closedCode.getD "none")
+      emit "refused_error_param" closedParam
+      emit "handle_count" "0"
+      quiet failures "refused-admission returns refused with closed code"
+        (match error with
+         | .refused inner =>
+             inner.code == .unsupportedHeader && inner.param == none
+         | _ => false)
+      emit "cleanup_count" "0"
+      emit "credential_lookup_count"
+        (toString (← LeanIn.Task.Async.ofIO input.lookups.get))
+      quiet failures "refused-admission lookup count stays 0"
+        ((← LeanIn.Task.Async.ofIO input.lookups.get) == 0)
+      let entries := baseMarkerEntries input.port input ++ [
+        ("header_name", "X-Synthetic-Caller",
+          "X-Synthetic-Caller: synthetic-header-value"),
+        ("header_value", "synthetic-header-value",
+          "X-Synthetic-Caller: synthetic-header-value")
+      ]
+      emitMarkerChecks failures (renderErrorText error) entries
+
 end Scenario
 
 def readBytes (path : String) : IO ByteArray :=
@@ -651,9 +863,10 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         deployments := deployments
         requestLimits := {}
         streamLimits := {}
-        finiteMaxResponseBytes := 1048576
+        finiteMaxResponseBytes :=
+          if input.scenario == "finite-limit" then 32 else 1048576
         maxResponseBytes := 1048576
-        credentialStore := makeStore input.lookups
+        credentialStore := makeStore input.scenario input.lookups
         hooks := hooks
         clock := clock
         caFile := some input.caFile
@@ -683,6 +896,12 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         | "one-post" => Scenario.runOnePostScenario client input failures
         | "cleanup-once" =>
             Scenario.runCleanupOnceScenario client input failures
+        | "credential-refusal" =>
+            Scenario.runCredentialRefusalScenario client input failures
+        | "finite-limit" =>
+            Scenario.runFiniteLimitScenario client input failures
+        | "refused-admission" =>
+            Scenario.runRefusedAdmissionScenario client input failures
         | _ => noteFailure failures s!"unknown scenario {input.scenario}"
       let _ ← LeanIn.Runtime.runCarriers executor 1 driver
       let failed ← failures.get
