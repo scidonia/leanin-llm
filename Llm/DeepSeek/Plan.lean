@@ -34,6 +34,11 @@ private def mkCredential (secret : String) : Credential := by
   unfold Credential
   exact { secretValue := secret }
 
+private def credentialSecret (credential : Credential) : String := by
+  unfold Credential at credential
+  have impl : CredentialImpl := credential
+  exact impl.secretValue
+
 namespace Credential
 
 /-- Validate a credential secret, rejecting empty values, CR, LF, NUL, whitespace or any
@@ -53,6 +58,9 @@ end Credential
 
 /-- The opaque planned exchange, re-exported from `Llm.Request`. -/
 abbrev ExchangePlan := Llm.Request.ExchangePlan
+
+/-- The opaque upstream request, re-exported from `Llm.Request`. -/
+abbrev UpstreamRequest := Llm.Request.UpstreamRequest
 
 /-- The payload-free summary of the admitted request the plan was built from. -/
 def summary (plan : ExchangePlan) : RequestSummary := Llm.Request.planSummary plan
@@ -96,5 +104,35 @@ planning. -/
 def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
     Except Error ExchangePlan :=
   Llm.Request.plan registry request
+
+private def originAuthority (origin : Origin) : String :=
+  let rendered := Origin.render origin
+  String.ofList (rendered.toList.drop "https://".length)
+
+/-- Build a fresh opaque upstream request for a planned DeepSeek exchange. Every call builds a new
+allowlisted header list from the plan and the credential: `Host` (canonical origin authority),
+`Authorization`, `Content-Type: application/json`, `Content-Length` (exact body byte count) and
+the mode-appropriate `Accept` header. The request targets the provider-owned path
+`/chat/completions` with no query and carries the admitted body bytes unchanged; the credential
+is never stored in the plan or an error. -/
+def buildUpstreamRequest (plan : ExchangePlan) (credential : Credential) :
+    Except Error UpstreamRequest := do
+  let secret := credentialSecret credential
+  if !isValidCredentialSecret secret then
+    throw { code := .invalidCredential }
+  let host := originAuthority (Llm.Request.planOrigin plan)
+  let contentLength := toString (Llm.Request.planBodyBytesCount plan)
+  let accept :=
+    match Llm.Request.planMode plan with
+    | .stream => "text/event-stream"
+    | .finite => "application/json"
+  let headers : List (String × String) := [
+    ("Host", host),
+    ("Authorization", Credential.authorizationHeaderValue credential),
+    ("Content-Type", "application/json"),
+    ("Content-Length", contentLength),
+    ("Accept", accept)
+  ]
+  Llm.Request.assembleUpstream plan "/chat/completions" none headers
 
 end Llm.DeepSeek

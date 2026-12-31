@@ -50,11 +50,13 @@ private def mkValidatedRequest (summaryValue : RequestSummary) (bodyValue : Byte
   unfold ValidatedRequest
   exact { summaryValue := summaryValue, bodyValue := bodyValue }
 
-/-- The payload-free summary of an admitted request. -/
-def summary (request : ValidatedRequest) : RequestSummary := by
+private def validatedRequestImpl (request : ValidatedRequest) : ValidatedRequestImpl := by
   unfold ValidatedRequest at request
-  have impl : ValidatedRequestImpl := request
-  exact impl.summaryValue
+  exact request
+
+/-- The payload-free summary of an admitted request. -/
+def summary (request : ValidatedRequest) : RequestSummary :=
+  (validatedRequestImpl request).summaryValue
 
 private structure ExchangePlanImpl where
   requestValue : ValidatedRequest
@@ -118,6 +120,124 @@ def planApiVersion (plan : ExchangePlan) : Option String :=
 /-- The non-secret credential reference of the deployment selected for a plan. -/
 def planCredentialRef (plan : ExchangePlan) : CredentialRef :=
   (exchangePlanImpl plan).deploymentValue.credentialRef
+
+private def isHeaderNameChar (c : Char) : Bool :=
+  let n := c.toNat
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
+    || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\''
+    || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_'
+    || c == '`' || c == '|' || c == '~'
+
+private def isHeaderValueChar (c : Char) : Bool :=
+  let n := c.toNat
+  n == 9 || (32 ≤ n && n ≤ 126)
+
+private def isPathChar (c : Char) : Bool :=
+  let n := c.toNat
+  33 ≤ n && n ≤ 126 && c != '?' && c != '#'
+
+private def isQueryChar (c : Char) : Bool :=
+  let n := c.toNat
+  33 ≤ n && n ≤ 126 && c != '#'
+
+private def isValidPath (path : String) : Bool :=
+  !path.isEmpty && path.startsWith "/" && path.length ≤ 4096
+    && path.toList.all isPathChar
+
+private def isValidQuery : Option String → Bool
+  | none => true
+  | some query => !query.isEmpty && query.length ≤ 4096 && query.toList.all isQueryChar
+
+private def isValidHeaderName (name : String) : Bool :=
+  !name.isEmpty && name.length ≤ 256 && name.toList.all isHeaderNameChar
+
+private def isValidHeaderValue (value : String) : Bool :=
+  value.length ≤ 8192 && value.toList.all isHeaderValueChar
+
+private def validateHeaders (headers : List (String × String)) : Except Error Unit :=
+  if headers.length > 128 then
+    .error { code := .invalidHeaderValue, param := some "headers" }
+  else
+    match headers.find? (fun (name, value) =>
+        !isValidHeaderName name || !isValidHeaderValue value) with
+    | none => .ok ()
+    | some (name, _) =>
+        if !isValidHeaderName name then
+          .error { code := .invalidHeaderValue, param := some "headerName" }
+        else
+          .error { code := .invalidHeaderValue, param := some name }
+
+private structure UpstreamRequestImpl where
+  methodValue : String
+  originValue : String
+  pathValue : String
+  queryValue : Option String
+  headersValue : List (String × String)
+  bodyValue : ByteArray
+
+/-- An opaque freshly assembled upstream request carrying the sealed admitted body bytes and an
+allowlisted header list. Built only by `Request.assembleUpstream`; the body bytes are readable
+only through the read-only `bodyBytes` accessor of this outbound request. -/
+@[irreducible] def UpstreamRequest : Type := UpstreamRequestImpl
+
+private def mkUpstreamRequest (methodValue : String) (originValue : String) (pathValue : String)
+    (queryValue : Option String) (headersValue : List (String × String))
+    (bodyValue : ByteArray) : UpstreamRequest := by
+  unfold UpstreamRequest
+  exact {
+    methodValue := methodValue
+    originValue := originValue
+    pathValue := pathValue
+    queryValue := queryValue
+    headersValue := headersValue
+    bodyValue := bodyValue
+  }
+
+private def upstreamRequestImpl (request : UpstreamRequest) : UpstreamRequestImpl := by
+  unfold UpstreamRequest at request
+  exact request
+
+/-- The HTTP method of an assembled upstream request, always `"POST"`. -/
+def method (request : UpstreamRequest) : String :=
+  (upstreamRequestImpl request).methodValue
+
+/-- The canonical origin the upstream request is addressed to. -/
+def origin (request : UpstreamRequest) : String :=
+  (upstreamRequestImpl request).originValue
+
+/-- The provider-owned request path of an assembled upstream request. -/
+def path (request : UpstreamRequest) : String :=
+  (upstreamRequestImpl request).pathValue
+
+/-- The optional query of an assembled upstream request. -/
+def query (request : UpstreamRequest) : Option String :=
+  (upstreamRequestImpl request).queryValue
+
+/-- The allowlisted header list of an assembled upstream request, in its emitted order. -/
+def headers (request : UpstreamRequest) : List (String × String) :=
+  (upstreamRequestImpl request).headersValue
+
+/-- The admitted native request body bytes of an assembled upstream request, unchanged from
+admission. -/
+def bodyBytes (request : UpstreamRequest) : ByteArray :=
+  (upstreamRequestImpl request).bodyValue
+
+/-- Assemble a fresh opaque upstream request from a plan, a provider-owned path, an optional query
+and an allowlisted header list. Validates the path, query and headers, takes the origin from the
+plan's deployment and attaches the plan's sealed admitted body bytes unchanged. -/
+def assembleUpstream (plan : ExchangePlan) (path : String) (query : Option String)
+    (headers : List (String × String)) : Except Error UpstreamRequest := do
+  if !isValidPath path then
+    throw { code := .invalidParameter, param := some "path" }
+  if !isValidQuery query then
+    throw { code := .invalidParameter, param := some "query" }
+  match validateHeaders headers with
+  | .error error => throw error
+  | .ok () => pure ()
+  let planImpl := exchangePlanImpl plan
+  let requestImpl := validatedRequestImpl planImpl.requestValue
+  pure (mkUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
+    path query headers requestImpl.bodyValue)
 
 /-- Plan a DeepSeek exchange: require the DeepSeek provider and Chat Completions operation,
 look up the deployment by `(provider, operation, requestedModel)`, refuse a missing deployment

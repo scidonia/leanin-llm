@@ -55,4 +55,58 @@ for check in ${checks[@]+"${checks[@]}"}; do
   fi
 done
 
+opaque_dir="$script_dir/opaque"
+if [[ -f "$opaque_dir/positive-control.lean" ]]; then
+  if ! positive_output="$(lake env lean --run "$opaque_dir/positive-control.lean")"; then
+    printf 'FAIL %s: opaque positive control: %s\n' "$area" \
+      "$opaque_dir/positive-control.lean" >&2
+    exit 1
+  fi
+  if [[ "$positive_output" != "opaque-ok" ]]; then
+    printf 'FAIL %s: opaque positive control marker: expected opaque-ok, got %s\n' \
+      "$area" "$positive_output" >&2
+    exit 1
+  fi
+fi
+
+if [[ -d "$opaque_dir/negative" ]]; then
+  shopt -s nullglob
+  negative_probes=("$opaque_dir"/negative/*.lean)
+  shopt -u nullglob
+  for probe in ${negative_probes[@]+"${negative_probes[@]}"}; do
+    set +e
+    diagnostic="$(lake env lean "$probe" 2>&1)"
+    probe_status=$?
+    set -e
+    if [[ "$probe_status" -eq 0 ]]; then
+      printf 'FAIL %s: opaque negative probe compiled: %s\n' "$area" "$probe" >&2
+      exit 1
+    fi
+    if [[ -z "$diagnostic" ]]; then
+      printf 'FAIL %s: opaque negative probe produced no diagnostic: %s\n' \
+        "$area" "$probe" >&2
+      exit 1
+    fi
+    if grep -qi 'unknown module' <<<"$diagnostic"; then
+      printf 'FAIL %s: opaque negative probe reported unknown module: %s\n' \
+        "$area" "$probe" >&2
+      exit 1
+    fi
+    for root in 'Unknown identifier `Llm.Request`' 'Unknown identifier `Llm.DeepSeek`' \
+        'Unknown identifier `Llm.Deployment`' 'Unknown identifier `Llm`'; do
+      if grep -Fq -- "$root" <<<"$diagnostic"; then
+        printf 'FAIL %s: opaque negative probe reported %s: %s\n' \
+          "$area" "$root" "$probe" >&2
+        exit 1
+      fi
+    done
+    expected="$(sed -n 's/^-- *expect: *//p' "$probe" | head -n 1)"
+    if [[ -n "$expected" ]] && ! grep -Fq -- "$expected" <<<"$diagnostic"; then
+      printf 'FAIL %s: opaque negative probe %s did not name expected construct %s\n' \
+        "$area" "$probe" "$expected" >&2
+      exit 1
+    fi
+  done
+fi
+
 printf 'PASS %s\n' "$area"
