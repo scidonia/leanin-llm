@@ -46,8 +46,9 @@ gateway is built.
 - **M0 — Pure DeepSeek core and fixtures.** The root library admits strict bounded DeepSeek Chat
   Completions requests, preserves native bytes through an opaque plan and fresh allowlisted upstream
   request, observes bounded SSE streams retaining partial facts, estimates versioned prices and
-  settles one first-wins attempt outcome, with synthetic fixtures and a passing core check. The
-  core check also provides the gate script that runs each discovered `tests/*/run.sh` area.
+  settles one first-wins attempt outcome, with synthetic fixtures, a passing core check
+  (`tests/core/run.sh`), and a gate script (`tests/gate/run.sh`) that builds the root library and
+  runs each discovered `tests/*/run.sh` area except itself.
 - **M1 — Direct LeanIn client.** Builds on CORE1. A LeanIn program with no HTTP server submits
   native DeepSeek JSON, handles a finite response, streams a second response, observes usage and
   obtains one terminal observation, with loopback TLS acceptance/refusal, cancellation during
