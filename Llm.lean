@@ -4,6 +4,7 @@ import Llm.Json
 import Llm.Deployment
 import Llm.Request
 import Llm.DeepSeek
+import Llm.DeepSeek.Plan
 
 /-!
 # `Llm`

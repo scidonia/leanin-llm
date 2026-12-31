@@ -56,6 +56,93 @@ def summary (request : ValidatedRequest) : RequestSummary := by
   have impl : ValidatedRequestImpl := request
   exact impl.summaryValue
 
+private structure ExchangePlanImpl where
+  requestValue : ValidatedRequest
+  deploymentValue : Deployment
+  upstreamModelValue : String
+
+/-- An opaque planned exchange binding the admitted request, the selected deployment and the
+resolved upstream model. Built only by `Request.plan`; it exposes read-only accessors and no
+body-byte accessor. -/
+@[irreducible] def ExchangePlan : Type := ExchangePlanImpl
+
+private def mkExchangePlan (requestValue : ValidatedRequest) (deploymentValue : Deployment)
+    (upstreamModelValue : String) : ExchangePlan := by
+  unfold ExchangePlan
+  exact {
+    requestValue := requestValue
+    deploymentValue := deploymentValue
+    upstreamModelValue := upstreamModelValue
+  }
+
+private def exchangePlanImpl (plan : ExchangePlan) : ExchangePlanImpl := by
+  unfold ExchangePlan at plan
+  exact plan
+
+/-- The payload-free summary of the admitted request a plan was built from. -/
+def planSummary (plan : ExchangePlan) : RequestSummary :=
+  summary (exchangePlanImpl plan).requestValue
+
+/-- The identifier of the deployment selected for a plan. -/
+def planDeploymentId (plan : ExchangePlan) : DeploymentId :=
+  (exchangePlanImpl plan).deploymentValue.id
+
+/-- The requested model of a planned exchange. -/
+def planRequestedModel (plan : ExchangePlan) : String :=
+  (summary (exchangePlanImpl plan).requestValue).requestedModel
+
+/-- The resolved upstream model of a planned exchange. -/
+def planUpstreamModel (plan : ExchangePlan) : String :=
+  (exchangePlanImpl plan).upstreamModelValue
+
+/-- The response delivery mode of a planned exchange. -/
+def planMode (plan : ExchangePlan) : Mode :=
+  (summary (exchangePlanImpl plan).requestValue).mode
+
+/-- The explicit usage role of the deployment selected for a plan. -/
+def planUsageRole (plan : ExchangePlan) : UsageRole :=
+  (exchangePlanImpl plan).deploymentValue.usageRole
+
+/-- The byte count of the admitted native request body of a plan. -/
+def planBodyBytesCount (plan : ExchangePlan) : Nat :=
+  (summary (exchangePlanImpl plan).requestValue).bodyBytesCount
+
+/-- The canonical origin of the deployment selected for a plan. -/
+def planOrigin (plan : ExchangePlan) : Origin :=
+  (exchangePlanImpl plan).deploymentValue.origin
+
+/-- The optional API version of the deployment selected for a plan. -/
+def planApiVersion (plan : ExchangePlan) : Option String :=
+  (exchangePlanImpl plan).deploymentValue.apiVersion
+
+/-- The non-secret credential reference of the deployment selected for a plan. -/
+def planCredentialRef (plan : ExchangePlan) : CredentialRef :=
+  (exchangePlanImpl plan).deploymentValue.credentialRef
+
+/-- Plan a DeepSeek exchange: require the DeepSeek provider and Chat Completions operation,
+look up the deployment by `(provider, operation, requestedModel)`, refuse a missing deployment
+or a rewritten upstream model, and resolve an absent `upstreamModel` to `requestedModel`. No
+credential is touched by planning and no body bytes leave the module. -/
+def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
+    Except Error ExchangePlan := do
+  let requestSummary := summary request
+  if requestSummary.provider != ProviderId.deepSeek then
+    throw { code := .unsupportedParameter, param := some "provider" }
+  match requestSummary.operation with
+  | .chatCompletions => pure ()
+  | _ => throw { code := .unsupportedParameter, param := some "operation" }
+  match DeploymentRegistry.lookup registry requestSummary.provider
+      requestSummary.operation requestSummary.requestedModel with
+  | none => throw { code := .deploymentNotFound }
+  | some deployment =>
+      let resolved ←
+        match deployment.upstreamModel with
+        | none => pure requestSummary.requestedModel
+        | some candidate =>
+            if candidate == requestSummary.requestedModel then pure candidate
+            else throw { code := .modelRewriteUnsupported }
+      pure (mkExchangePlan request deployment resolved)
+
 private def admitDeepSeek (limits : RequestLimits) (input : RequestInput) :
     Except Error ValidatedRequest := do
   match input.operation with
