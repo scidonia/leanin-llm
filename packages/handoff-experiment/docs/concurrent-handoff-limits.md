@@ -1,9 +1,10 @@
 # Concurrent handoff limits in the pinned streaming route
 
 This experiment pins `sc-http-lean` `v0.37.0` (`packages/http-server-leanin`, tag `v0.37.0`)
-with `leanin` `v0.37.0`. Under that pinned public surface, concurrent handoff is deferred and
-the shared sweep is single-request-only: it must not be used for concurrent gateway traffic.
-No isolated reclamation is claimed for overlapping exchanges.
+with `leanin` `v0.37.0`. Under that pinned public surface, this experiment's shared sweep is
+single-request-only: it must not be used for concurrent traffic, and no isolated reclamation is
+claimed for overlapping exchanges. The gateway package instead owns each exchange with an
+independently expiring pending-handoff entry and keeps the route callback a no-op.
 
 ## Why the pinned surface cannot identify one exchange
 
@@ -61,14 +62,17 @@ was reaped; in this experiment the late producer returns normally after `enterPr
 it, rather than failing visibly, and the route completes B with an empty body. That is the
 current limitation, not a supported handoff for the overlapping request.
 
-## Deferred work and use constraints
+## Use constraints and successor
 
-- Concurrent handoff is deferred. The shared sweep is single-request-only and must not be used
-  for concurrent gateway traffic.
-- No isolated reclamation is claimed; callback ordering is not identity.
-- A request-specific release hook on the pinned streaming route, or an independently expiring
-  claim that does not reap unrelated live exchanges, is future work. The draft request in
-  [upstream-request.md](upstream-request.md) describes a request-scoped pre-head cancellation
-  and observation signal that would be needed for that follow-up.
-- The current single-request head-failure behavior (H1/H2) and streaming wire framing (W1/W2)
-  remain the only checked behaviors on this pinned surface.
+- This experiment's shared sweep is single-request-only and must not be used for concurrent
+  traffic. No isolated reclamation is claimed for the shared sweep; callback ordering is not
+  identity.
+- The gateway package owns handler-to-producer handoff per exchange with an independently
+  expiring pending-handoff entry (`LlmGatewayLeanin.Handoff.HandoffOwner`); a failed head write
+  for one connection does not reap an unrelated concurrent exchange, and the pinned
+  `onBodyFailure` callback remains a no-op.
+- The single-request head-failure behavior (H1/H2) and streaming wire framing (W1/W2) remain the
+  only checked behaviors on this experiment's pinned surface.
+- A request-specific release hook on the pinned streaming route remains future upstream work.
+  The draft request in [upstream-request.md](upstream-request.md) describes a request-scoped
+  pre-head cancellation and observation signal for that follow-up.
