@@ -6,7 +6,9 @@
 #
 # With no arguments it runs every scenario plus the compiler-resolved import closure check.
 # Scenarios: finite, finite-no-usage, finite-tool-call-no-text, finite-error-object,
-# finite-malformed-empty, finite-malformed-invalid, finite-non-200-error, stream-pair, tls-trusted,
+# finite-malformed-empty, finite-malformed-invalid, finite-non-200-error,
+# stream-pending-limit-exact-plus-one, stream-pending-limit-crossing-chunk,
+# stream-observation-cap, stream-pair, tls-trusted,
 # api-version, tls-unknown-ca, tls-wrong-host, cancel-opening, cancel-pending-head,
 # early-scope-exit, deadline-race, one-post, cleanup-once, credential-refusal, finite-limit,
 # refused-admission, closure.
@@ -18,6 +20,11 @@ repo_root="$(cd -- "$script_dir/../.." && pwd -P)"
 client_dir="$repo_root/tests/client"
 pkg_dir="$repo_root/packages/client-leanin"
 fixtures_dir="$client_dir/fixtures"
+stream_usage_event='data: {"model":"deepseek-chat","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}'
+stream_usage_event_bytes=$(( ${#stream_usage_event} + 2 ))
+pending_event_limit=160
+pending_breach_expected="pendingEventBytes:$((pending_event_limit + 1)):$pending_event_limit"
+hard_breach_prefix_bytes=$(( stream_usage_event_bytes + pending_event_limit ))
 
 tmp_dir="$(mktemp -d)"
 stub_pid=""
@@ -32,6 +39,8 @@ trap cleanup EXIT
 
 all_scenarios=(finite finite-no-usage finite-tool-call-no-text finite-error-object
   finite-malformed-empty finite-malformed-invalid finite-non-200-error
+  stream-pending-limit-exact-plus-one stream-pending-limit-crossing-chunk
+  stream-observation-cap
   stream-pair tls-trusted api-version tls-unknown-ca tls-wrong-host
   cancel-opening cancel-pending-head early-scope-exit deadline-race one-post cleanup-once
   credential-refusal finite-limit refused-admission closure)
@@ -47,6 +56,8 @@ for scenario in "${scenarios[@]}"; do
   case "$scenario" in
     finite|finite-no-usage|finite-tool-call-no-text|finite-error-object|\
       finite-malformed-empty|finite-malformed-invalid|finite-non-200-error|\
+      stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
+      stream-observation-cap|\
       stream-pair|tls-trusted|api-version|tls-unknown-ca|tls-wrong-host|cancel-opening|\
       cancel-pending-head|early-scope-exit|deadline-race|one-post|cleanup-once|\
       credential-refusal|finite-limit|refused-admission) needs_check=yes ;;
@@ -228,7 +239,9 @@ run_scenario() {
   case "$scenario" in
     tls-unknown-ca|tls-wrong-host)
       wait_stub "$sync" tls_handshake_failures 1 ;;
-    cancel-opening|cancel-pending-head|early-scope-exit|deadline-race|cleanup-once|finite-limit)
+    cancel-opening|cancel-pending-head|early-scope-exit|deadline-race|cleanup-once|finite-limit|\
+      stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
+      stream-observation-cap)
       wait_stub "$sync" peer_closed true ;;
   esac
 
@@ -296,6 +309,117 @@ run_scenario() {
     finite-non-200-error)
       check_finite_classification "$report" "$sync" "$port" "503" "providerError:503" \
         "none" "$fixtures_dir/responses/finite_error_object.json" "provider_message"
+      ;;
+    stream-pending-limit-exact-plus-one)
+      check_eq "$report" "open_result" "ok:handle"
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "pre_breach_delivered_bytes" "$hard_breach_prefix_bytes"
+      check_eq "$report" "pre_breach_prefix_match" "true"
+      check_eq "$report" "pre_breach_next_error" "false"
+      check_eq "$report" "live_after_exact" "true"
+      check_eq "$report" "delivered_bytes" "$hard_breach_prefix_bytes"
+      check_eq "$report" "delivered_matches_prefix" "true"
+      check_eq "$report" "breach_next_matches_pending" "true"
+      check_eq "$report" "subsequent_next_matches_pending" "true"
+      check_eq "$report" "observation_outcome" "limitBreach"
+      check_eq "$report" "outcome_breach" "$pending_breach_expected"
+      check_eq "$report" "observation_response_bytes" "$hard_breach_prefix_bytes"
+      check_eq "$report" "usage_availability" "partial"
+      check_eq "$report" "usage_input" "11"
+      check_eq "$report" "usage_output" "7"
+      check_eq "$report" "usage_total" "18"
+      check_eq "$report" "observed_model" "deepseek-chat"
+      check_eq "$report" "sse_events" "1"
+      check_eq "$report" "trailing_usage" "true"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "late_cancel_calls" "2"
+      check_eq "$report" "late_cancel_preserved" "true"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "peer_closed" "true"
+      check_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/requests/stream.json"
+      ;;
+    stream-pending-limit-crossing-chunk)
+      check_eq "$report" "open_result" "ok:handle"
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "delivered_bytes" "$hard_breach_prefix_bytes"
+      check_eq "$report" "delivered_matches_prefix" "true"
+      check_eq "$report" "terminal_next_matches_pending" "true"
+      check_eq "$report" "subsequent_next_matches_pending" "true"
+      check_eq "$report" "observation_outcome" "limitBreach"
+      check_eq "$report" "outcome_breach" "$pending_breach_expected"
+      check_eq "$report" "observation_response_bytes" "$hard_breach_prefix_bytes"
+      check_eq "$report" "usage_availability" "partial"
+      check_eq "$report" "usage_input" "11"
+      check_eq "$report" "usage_output" "7"
+      check_eq "$report" "usage_total" "18"
+      check_eq "$report" "observed_model" "deepseek-chat"
+      check_eq "$report" "sse_events" "1"
+      check_eq "$report" "trailing_usage" "true"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "late_cancel_calls" "2"
+      check_eq "$report" "late_cancel_preserved" "true"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "open_result_2" "ok:handle"
+      check_eq "$report" "head_status_2" "200"
+      check_eq "$report" "pre_breach_delivered_bytes_2" "$hard_breach_prefix_bytes"
+      check_eq "$report" "pre_breach_prefix_match_2" "true"
+      check_eq "$report" "live_after_exact_2" "true"
+      check_eq "$report" "breach_next_matches_pending_2" "true"
+      check_eq "$report" "subsequent_next_matches_pending_2" "true"
+      check_eq "$report" "delivered_bytes_2" "$hard_breach_prefix_bytes"
+      check_eq "$report" "delivered_matches_prefix_2" "true"
+      check_eq "$report" "observation_outcome_2" "limitBreach"
+      check_eq "$report" "outcome_breach_2" "$pending_breach_expected"
+      check_eq "$report" "observation_response_bytes_2" "$hard_breach_prefix_bytes"
+      check_eq "$report" "usage_availability_2" "partial"
+      check_eq "$report" "usage_input_2" "11"
+      check_eq "$report" "usage_output_2" "7"
+      check_eq "$report" "usage_total_2" "18"
+      check_eq "$report" "observed_model_2" "deepseek-chat"
+      check_eq "$report" "sse_events_2" "1"
+      check_eq "$report" "trailing_usage_2" "true"
+      check_eq "$report" "terminal_observations_2" "1"
+      check_eq "$report" "result_calls_2" "2"
+      check_eq "$report" "late_cancel_calls_2" "2"
+      check_eq "$report" "late_cancel_preserved_2" "true"
+      check_eq "$report" "cleanup_count_2" "1"
+      check_eq "$report" "credential_lookup_count" "2"
+      check_eq "$report" "request_count" "2"
+      check_eq "$report" "connection_count" "2"
+      check_eq "$report" "peer_closed" "true"
+      check_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/requests/stream.json"
+      check_request "$report" "$sync" "$port" 2 "text/event-stream" \
+        "$fixtures_dir/requests/stream.json"
+      ;;
+    stream-observation-cap)
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "delivered_bytes" \
+        "$(stat -c%s "$fixtures_dir/responses/stream_usage.sse")"
+      check_eq "$report" "observation_outcome" "limitBreach"
+      check_eq "$report" "outcome_breach" "responseBytes:521:520"
+      check_eq "$report" "observation_response_bytes" "520"
+      check_eq "$report" "usage_availability" "partial"
+      check_eq "$report" "usage_input" "11"
+      check_eq "$report" "usage_output" "7"
+      check_eq "$report" "usage_total" "18"
+      check_eq "$report" "observed_model" "deepseek-chat"
+      check_eq "$report" "sse_events" "2"
+      check_eq "$report" "trailing_usage" "true"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "peer_closed" "true"
+      check_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/requests/stream.json"
       ;;
     stream-pair)
       check_eq "$report" "first_finite_outcome" "success"

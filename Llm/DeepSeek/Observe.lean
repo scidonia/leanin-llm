@@ -16,6 +16,14 @@ in-band error type/code (never the message or payload), and the latest cumulativ
 Nested cache and reasoning counts stay separate from input/output totals, repeated usage
 replaces rather than sums, and every observed fact is retained on truncation, breach or
 malformed events.
+
+Bound semantics: the scanner records both a pending-event breach (`StreamLimits.maxPendingEventBytes`)
+and a response-byte breach (`StreamLimits.maxResponseBytes`) as model states and stops consuming
+bytes after the first breach. In the client, a pending-event breach is a hard exchange limit
+(settled promptly; only the valid leading prefix before the offending byte is delivered), while a
+response-byte breach is observation-only (raw bytes continue to be delivered and the retained
+breach is promoted at clean end). Both bounds record `limit + 1` as the first offending byte and
+never count that byte in `observedBytes`.
 -/
 
 namespace Llm.DeepSeek
@@ -128,6 +136,17 @@ private partial def foldUntilDone (limits : StreamLimits) (impl : ObserveStateIm
         let next := foldOneChunk limits impl (ByteArray.mk #[b])
         foldUntilDone limits next rest
 
+private def nextChunkState (limits : StreamLimits) (impl : ObserveStateImpl)
+    (chunk : ByteArray) : ObserveStateImpl :=
+  if impl.facts.done then
+    impl
+  else
+    let whole := foldOneChunk limits impl chunk
+    if whole.facts.done then
+      foldUntilDone limits impl chunk.toList
+    else
+      whole
+
 /-- Fold one response chunk into the observer. Events are dispatched through the bounded SSE
 scanner; `[DONE]` sets `done` and stops consuming further events or bytes. -/
 def observeChunk (limits : StreamLimits) (state : ObserveState) (chunk : ByteArray) :
@@ -136,11 +155,38 @@ def observeChunk (limits : StreamLimits) (state : ObserveState) (chunk : ByteArr
   if impl.facts.done then
     state
   else
-    let whole := foldOneChunk limits impl chunk
-    if whole.facts.done then
-      mkObserveState (foldUntilDone limits impl chunk.toList)
-    else
-      mkObserveState whole
+    mkObserveState (nextChunkState limits impl chunk)
+
+/-- The result of folding one chunk into the observer: the updated observer state, the accepted
+leading byte count of the chunk and any limit breach now recorded. On a breach the accepted
+count is the number of bytes strictly before the first offending byte, equal to the increase in
+the scanner's `observedBytes`; the offending byte and every later byte are excluded. With no
+breach the accepted count is the chunk length (or zero when observation was already finished). -/
+structure ObserveProgress where
+  state : ObserveState
+  acceptedBytes : Nat
+  breach : Option LimitBreach
+
+/-- Fold one chunk into the observer and report how many leading bytes of the chunk were
+accepted, together with any limit breach reached during the fold. This is the pure progress
+projection of `observeChunk`: the returned state equals `observeChunk limits state chunk`, the
+accepted prefix is the bytes strictly before the first offending byte on a breach, and earlier
+usage facts remain retained on the returned state. -/
+def observeChunkProgress (limits : StreamLimits) (state : ObserveState)
+    (chunk : ByteArray) : ObserveProgress :=
+  let impl := observeStateImpl state
+  let before := (Sse.snapshot impl.sse)
+  if impl.facts.done then
+    { state := state, acceptedBytes := 0, breach := before.breach }
+  else
+    let nextImpl := nextChunkState limits impl chunk
+    let after := Sse.snapshot nextImpl.sse
+    { state := mkObserveState nextImpl
+      acceptedBytes :=
+        match after.breach with
+        | some _ => after.observedBytes - before.observedBytes
+        | none => chunk.size
+      breach := after.breach }
 
 /-- End the stream observation: finish the SSE scanner and return every observed fact, with
 usage availability derived from whether usage was observed and the stream ended cleanly with

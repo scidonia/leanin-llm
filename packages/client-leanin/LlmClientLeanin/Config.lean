@@ -43,12 +43,18 @@ credential, connection or socket. -/
 structure ClientConfig where
   /-- The validated deployment registry the core plans against. -/
   deployments : Llm.Deployment.DeploymentRegistry
-  /-- Request admission and stream observation bounds. -/
+  /-- Request admission bounds. -/
   requestLimits : Llm.Limits.RequestLimits := {}
+  /-- Stream observation bounds. In stream mode `StreamLimits.maxPendingEventBytes` is a hard
+  exchange limit: a breach settles promptly without waiting for EOF, delivers only the valid
+  leading prefix strictly before the offending byte, retains earlier usage facts and releases
+  upstream once. `StreamLimits.maxResponseBytes` is deliberately observation-only: delivery of
+  the native bytes continues, the scanner retains the breach, and clean end reports it. -/
   streamLimits : Llm.Limits.StreamLimits := {}
-  /-- Bound on the assembled finite response body. -/
+  /-- Transport-level bound on the assembled finite response body, distinct from `streamLimits`. -/
   finiteMaxResponseBytes : Nat := 1048576
-  /-- Bound on a streamed or error response body. -/
+  /-- Transport-level bound on a streamed or error response body enforced by the HTTP body
+  policy, distinct from the observation-only `StreamLimits.maxResponseBytes`. -/
   maxResponseBytes : Nat := 1048576
   /-- The credential lookup run once at dispatch with the planned credential reference. -/
   credentialStore : Llm.Deployment.CredentialRef →
