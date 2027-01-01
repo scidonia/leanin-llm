@@ -8,8 +8,10 @@
 - The same dev shell supplies `cc`, OpenSSL's headers and libraries, libuv's headers and libraries,
   and Bun for scripted native-client and upstream-stub checks.
 - `nix develop "path:$PWD" -c lake build` builds the root `Llm` library, the default target: the
-  root module `Llm` plus every module under `Llm/` picked up by the glob. Tests and every package
-  under `packages/` are outside that target unless built by name.
+  root module `Llm` and its transitive imports (the lakefile `globs` is `#[.one `Llm]`, so a
+  module under `Llm/` joins the target only when `Llm.lean` imports it; `Llm.Instrumentation` is
+  imported from `Llm.lean`). Tests and every package under `packages/` are outside that target
+  unless built by name.
 - `lake build` is compilation evidence: the package loads and its modules elaborate. It is not
   evidence that an exchange, a stream, a gateway route or a telemetry path behaves as claimed.
 - `packages/gateway-leanin` builds outside the root default target. Its library and check
@@ -23,29 +25,42 @@
 ## Layout
 
 - `Llm.lean`, `Llm/`: the pure core (provider-neutral exchange model, provider and wire-protocol
-  modules, observation, pricing inputs, errors and lifecycle transitions). It imports no LeanIn,
+  modules, observation, pricing inputs, errors, lifecycle transitions and the
+  OpenTelemetry-independent `Llm.Instrumentation` hook surface: closed payload-free facts and
+  outcomes, distinct opaque `IngressHandle`/`AttemptHandle` threaded from start to matching end,
+  `Hooks` with a no-op default and exception-contained invocation helpers). It imports no LeanIn,
   HTTP transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/gateway-leanin` is the loopback HTTP/1.1 gateway
   package (`LlmGatewayLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`
   `http-server-leanin` with no OpenTelemetry requirement. It serves finite and streaming
   (`"stream": true`, native SSE over server-owned chunked framing) DeepSeek Chat Completions
-  requests with per-exchange handoff ownership and a payload-free observer for streaming exchange
-  records; the
-  root core and `packages/client-leanin` keep no HTTP-server or gateway dependency.
+  requests with per-exchange handoff ownership, a payload-free observer for streaming exchange
+  records, and no-op-default instrumentation hooks (`ClientConfig.lifecycleHooks` and
+  `GatewayConfig.lifecycleHooks`, with `ExchangeOptions.parentIngress` carrying a caller-owned
+  ingress handle) on ingress and attempt boundaries; the
+  root core and `packages/client-leanin` keep no HTTP-server or gateway dependency, and the core,
+  client and gateway import no OpenTelemetry package.
 - `tests/`: executed behavior checks, kept outside the default library target. `tests/gateway`
   holds the gateway checks, their synthetic fixtures, the scripted Bun HTTPS upstream stub
   `tests/gateway/upstream-stub.bun.js` and the raw concurrent streaming peer
   `tests/gateway/stream-peer.bun.js`; `tests/gateway/run.sh` generates ephemeral loopback TLS
   certificates in a temporary directory outside the repository, starts the stub on loopback, runs
   `gateway-check` and `gateway-import-closure-check`, and accepts optional scenario or group names
-  (`streaming` selects the ten streaming scenarios; `closure` runs only the closure check).
-- Gateway streaming scenarios are deterministic loopback checks: stub scenario selection, body
-  gates, held sockets and mid-body resets are driven by files in a temporary sync directory, no
-  real provider, network or model is contacted, and configured exchange and handoff deadlines are
-  short test values with bounded observation waits rather than wall-clock correctness thresholds.
-  Absence assertions for terminal chunks, forbidden headers and provider markers carry affirmative
-  detector controls in the same run.
+  (`streaming` selects the ten streaming scenarios, `lifecycle` the seven gateway lifecycle-hook
+  scenarios, `stream-hooks` the ten streaming lifecycle-hook scenarios; `closure` runs only the
+  closure check). Core hook-surface and core import-closure contracts live in
+  `tests/core/contracts/c14.contract.md`, `C14a.lean` and `C14b.lean` with opaque negative handle
+  probes under `tests/core/opaque/negative`; the client area registers fourteen `record-*`
+  lifecycle-hook scenarios, and the client and gateway closure checks also prove no
+  OpenTelemetry import.
+- Gateway streaming and lifecycle-hook scenarios are deterministic loopback checks: stub scenario
+  selection, body gates, held sockets and mid-body resets are driven by files in a temporary sync
+  directory, no real provider, network or model is contacted, and configured exchange and handoff
+  deadlines are short test values with bounded observation waits rather than wall-clock
+  correctness thresholds. Absence assertions for terminal chunks, forbidden headers, provider
+  markers and payload, URL, credential or exception markers in recorded hook facts and
+  observations carry affirmative detector controls in the same run.
 
 ## Fixtures
 
