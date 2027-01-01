@@ -19,17 +19,22 @@ detected even after observation has stopped.
 Line endings may be LF, CRLF or CR-only (including CR at one chunk boundary and LF at the
 next); lines are decoded as UTF-8 only once complete, so multi-byte characters split across
 chunks join correctly and invalid UTF-8 in a line is treated as a malformed data line without
-crashing or breaching. Comments and non-data fields are ignored, multiple `data:` lines join
-with `"\n"`, and a blank line completes a non-empty event payload.
+crashing or breaching. Comments and other fields are ignored, multiple `data:` lines join
+with `"\n"`, and a blank line completes a record with non-empty data; an empty data buffer
+dispatches nothing. A record's `event:` name is preserved on the dispatched event: the last
+`event:` value before the blank line wins, with one leading space stripped, and a completed
+record resets the pending event name.
 -/
 
 namespace Llm.DeepSeek.Sse
 
 open Llm.Limits
 
-/-- A dispatched event payload: the record's `data:` lines joined with `"\n"`. -/
+/-- A dispatched event payload: the record's `data:` lines joined with `"\n"`, together with
+the record's optional `event:` name. -/
 structure SseEvent where
   data : String
+  eventName : Option String := none
 deriving DecidableEq, Repr
 
 /-- Read-only facts of a reached SSE scanner state. `observedBytes` counts bytes admitted to
@@ -49,6 +54,8 @@ private structure SseStateImpl where
   pendingLine : List UInt8
   /-- Buffered `data:` line values of the current event, reversed. -/
   pendingData : List String
+  /-- The current event's `event:` name, if any (last value before a blank line wins). -/
+  pendingEventName : Option String
   /-- Bytes buffered for the current pending event block (line and data bytes). -/
   pendingBytes : Nat
   /-- Whether the previous accepted byte was a CR whose LF continuation is still possible. -/
@@ -77,6 +84,7 @@ def empty : SseState :=
   mkSseState {
     pendingLine := []
     pendingData := []
+    pendingEventName := none
     pendingBytes := 0
     pendingCR := false
     observedBytes := 0
@@ -119,14 +127,15 @@ private def finishLine {α} (onEvent onFramedEvent : α → SseEvent → α)
   | some line =>
       if line.isEmpty then
         let data := joinDataLines st.pendingData.reverse
-        let st1 := { st0 with pendingData := [], pendingBytes := 0 }
+        let eventName := st.pendingEventName
+        let st1 := { st0 with pendingData := [], pendingEventName := none, pendingBytes := 0 }
         if data.isEmpty then
           (st1, acc)
         else if observationActive then
-          let acc1 := onEvent acc { data := data }
+          let acc1 := onEvent acc { data := data, eventName := eventName }
           ({ st1 with eventCount := st1.eventCount + 1 }, acc1)
         else
-          let acc1 := onFramedEvent acc { data := data }
+          let acc1 := onFramedEvent acc { data := data, eventName := eventName }
           (st1, acc1)
       else if line.startsWith ":" then
         (st0, acc)
@@ -134,6 +143,10 @@ private def finishLine {α} (onEvent onFramedEvent : α → SseEvent → α)
         let (field, value) := extractField line
         if field == "data" then
           ({ st0 with pendingData := (stripLeadingSpace value :: st0.pendingData) }, acc)
+        else if field == "event" then
+          let eventValue := stripLeadingSpace value
+          ({ st0 with pendingEventName :=
+              if eventValue.isEmpty then none else some eventValue }, acc)
         else
           (st0, acc)
 
@@ -213,11 +226,13 @@ def foldChunk {α} (limits : StreamLimits) (state : SseState) (acc : α)
 without dispatching. Idempotent. -/
 def finish (state : SseState) : SseState :=
   let st := sseStateImpl state
-  let hasPending := !st.pendingLine.isEmpty || !st.pendingData.isEmpty
+  let hasPending := !st.pendingLine.isEmpty || !st.pendingData.isEmpty ||
+    st.pendingEventName.isSome
   mkSseState {
     st with
     pendingLine := [],
     pendingData := [],
+    pendingEventName := none,
     pendingBytes := 0,
     pendingCR := false,
     pendingEventAtEnd := st.pendingEventAtEnd || hasPending

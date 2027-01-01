@@ -1,0 +1,1 @@
+{"model":"claude-syn-messages","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"synthetic provider counterexample prompt"}]}

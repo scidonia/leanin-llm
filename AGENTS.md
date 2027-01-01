@@ -116,6 +116,16 @@
   names and payloads.
 - Never commit a credential, token, connection string, full provider URL, customer payload or
   captured exchange carrying any of them.
+- Provider counterexample fixtures under `tests/fixtures/providers/` are hand-written synthetic
+  files grouped by provider convention (`openai_chat/`, `openai_responses/`,
+  `anthropic_messages/`, `azure/`): each group holds `options.txt`, `request.json` and a small
+  synthetic `.sse` stream. The pure core check `tests/core/scenarios/provider_wire_check.lean`
+  exercises them through the shared SSE scanner and observer framing, generic upstream
+  assembly and admission refusals, covering named SSE
+  events with no unnamed data event, streams without `[DONE]`, completion in named terminal
+  events, usage in first/last/intermediate frames, and provider options/deployment/query
+  selection outside the JSON body. They implement no provider route or protocol and add no new
+  route or protocol implementation; DeepSeek remains the only implemented provider.
 - Gateway fixtures are synthetic request and response data under `tests/gateway/fixtures`: finite
   JSON responses, streaming request bodies (`stream_true.json`, `stream_true_reasoner.json`) and
   synthetic SSE response streams under `tests/gateway/fixtures/responses`
