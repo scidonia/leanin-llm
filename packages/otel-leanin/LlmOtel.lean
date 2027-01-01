@@ -1,4 +1,6 @@
 import LlmOtel.Config
+import LlmOtel.Attributes
+import LlmOtel.Adapter
 
 /-!
 # `LlmOtel`

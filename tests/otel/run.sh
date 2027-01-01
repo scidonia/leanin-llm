@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# OTel adapter suite: package build, import-closure/manifest check, config check and isolation.
+# OTel adapter suite: package build, import-closure/manifest check, config check, span scenarios
+# and isolation.
 #
 # Invoked from the repository root inside the pinned dev shell:
 #   nix develop "path:$PWD" -c bash tests/otel/run.sh [scenario ...]
 #
 # With no arguments it runs every scenario. Scenarios:
-#   config   run the `otel-check` config validation scenario
-#   closure  build the package targets by name, run `otel-import-closure-check`, and run the
-#            existing client and gateway closure checks for core/client/gateway isolation.
+#   config      run the `otel-check` config validation scenario
+#   spans       run the `otel-check` live ingress/attempt span, handle correlation, parent/child
+#               context, duplicate/unknown handle and concurrent isolation scenario
+#   http-spans  run the `otel-check` HTTP-span deduplication scenario
+#   closure     build the package targets by name, run `otel-import-closure-check`, and run the
+#               existing client and gateway closure checks for core/client/gateway isolation.
 set -euo pipefail
 export LC_ALL=C
 
@@ -21,7 +25,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-all_scenarios=(config closure)
+all_scenarios=(config spans http-spans closure)
 if [[ $# -eq 0 ]]; then
   scenarios=("${all_scenarios[@]}")
 else
@@ -32,7 +36,7 @@ needs_check=no
 needs_closure=no
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
-    config) needs_check=yes ;;
+    config|spans|http-spans) needs_check=yes ;;
     closure) needs_closure=yes ;;
     *)
       printf 'FAIL %s: unknown scenario\n' "$scenario" >&2
@@ -51,19 +55,19 @@ fi
 
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
-    config)
-      if ! (cd "$pkg_dir" && lake exe otel-check config) >"$tmp_dir/config.out" 2>"$tmp_dir/config.err"; then
-        cat "$tmp_dir/config.out" || true
-        cat "$tmp_dir/config.err" >&2 || true
-        printf 'FAIL config: otel-check failed\n' >&2
+    config|spans|http-spans)
+      if ! (cd "$pkg_dir" && lake exe otel-check "$scenario") >"$tmp_dir/$scenario.out" 2>"$tmp_dir/$scenario.err"; then
+        cat "$tmp_dir/$scenario.out" || true
+        cat "$tmp_dir/$scenario.err" >&2 || true
+        printf 'FAIL %s: otel-check failed\n' "$scenario" >&2
         exit 1
       fi
-      cat "$tmp_dir/config.out"
-      if grep -q '^FAIL' "$tmp_dir/config.out"; then
-        printf 'FAIL config: reported assertion failure\n' >&2
+      cat "$tmp_dir/$scenario.out"
+      if grep -q '^FAIL' "$tmp_dir/$scenario.out"; then
+        printf 'FAIL %s: reported assertion failure\n' "$scenario" >&2
         exit 1
       fi
-      printf 'PASS config\n'
+      printf 'PASS %s\n' "$scenario"
       ;;
     closure)
       if ! (cd "$pkg_dir" && lake exe otel-import-closure-check); then
