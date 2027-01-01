@@ -1,4 +1,5 @@
 import Llm.Error
+import Llm.Limits
 
 /-!
 # `LlmClientLeanin.Error`
@@ -19,7 +20,8 @@ deriving DecidableEq, Repr
 
 /-- The closed error vocabulary of one exchange. Admission and planning refusals carry the pure
 core's payload-free `Llm.Error.Error`; credential, transport, protocol and lifecycle refusals
-carry only their closed kind and, for a body bound, the bounded size. No constructor carries a
+carry only their closed kind and, for a body bound, the bounded size. A stream pending-event
+limit breach carries only the core's `Llm.Limits.LimitBreach` counts. No constructor carries a
 URL, credential, request or response payload, or provider prose. -/
 inductive ExchangeError where
   | refused (error : Llm.Error.Error)
@@ -30,6 +32,7 @@ inductive ExchangeError where
   | transportFailure
   | protocolFailure
   | bodyTooLarge (bytes : Nat)
+  | limitBreach (breach : Llm.Limits.LimitBreach)
   | closed
   | wrongLane
 deriving DecidableEq, Repr

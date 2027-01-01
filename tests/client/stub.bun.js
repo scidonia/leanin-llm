@@ -20,6 +20,22 @@ const fixturesDir = path.join(import.meta.dir, "fixtures");
 const finiteResponse = fs.readFileSync(path.join(fixturesDir, "responses", "finite.json"));
 const streamResponse = fs.readFileSync(path.join(fixturesDir, "responses", "stream_usage.sse"));
 const errorResponse = fs.readFileSync(path.join(fixturesDir, "responses", "error.json"));
+const finiteNoUsageResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_no_usage.json"));
+const finiteToolCallResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_tool_call.json"));
+const finiteErrorObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_error_object.json"));
+const finiteEmptyObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_empty_object.json"));
+const finiteInvalidResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_invalid.json"));
+
+const pendingLimit = 160;
+const streamUsageEvent =
+  'data: {"model":"deepseek-chat","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}\n\n';
+const streamExactPending = "data: " + "x".repeat(pendingLimit - 6);
+const streamCrossingChunk = streamExactPending + "ZZ";
 
 const state = {
   scenario,
@@ -131,6 +147,30 @@ function chunkFrame(bytes) {
   ]);
 }
 
+function sendChunkedHead(socket) {
+  const head =
+    "HTTP/1.1 200 OK\r\n" +
+    "Content-Type: text/event-stream\r\n" +
+    "Transfer-Encoding: chunked\r\n" +
+    "Connection: close\r\n\r\n";
+  writeSocket(socket, head);
+  state.head_sent = true;
+  writeReports();
+}
+
+function writeBodyChunk(socket, text) {
+  writeSocket(socket, chunkFrame(Buffer.from(text, "utf8")));
+}
+
+async function waitForSync(syncDir, name, attempts = 1000) {
+  const file = path.join(syncDir, name);
+  for (let i = 0; i < attempts; i += 1) {
+    if (fs.existsSync(file)) return true;
+    await Bun.sleep(5);
+  }
+  return false;
+}
+
 function sendHeadAndChunk(socket) {
   const head =
     "HTTP/1.1 200 OK\r\n" +
@@ -201,6 +241,66 @@ function handleRequest(socket, request) {
     }
     return;
   }
+  if (scenario === "finite-no-usage") {
+    sendSimple(socket, 200, "application/json", finiteNoUsageResponse);
+    return;
+  }
+  if (scenario === "finite-tool-call-no-text") {
+    sendSimple(socket, 200, "application/json", finiteToolCallResponse);
+    return;
+  }
+  if (scenario === "finite-error-object") {
+    sendSimple(socket, 200, "application/json", finiteErrorObjectResponse);
+    return;
+  }
+  if (scenario === "finite-malformed-empty") {
+    sendSimple(socket, 200, "application/json", finiteEmptyObjectResponse);
+    return;
+  }
+  if (scenario === "finite-malformed-invalid") {
+    sendSimple(socket, 200, "application/json", finiteInvalidResponse);
+    return;
+  }
+  if (scenario === "finite-non-200-error") {
+    sendSimple(socket, 503, "application/json", finiteErrorObjectResponse);
+    return;
+  }
+  if (scenario === "stream-pending-limit-exact-plus-one") {
+    sendChunkedHead(socket);
+    writeBodyChunk(socket, streamUsageEvent);
+    writeBodyChunk(socket, streamExactPending);
+    (async () => {
+      if (!(await waitForSync(syncDir, "breach"))) return;
+      writeBodyChunk(socket, "y");
+      writeReports();
+    })().catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "stream-pending-limit-crossing-chunk") {
+    sendChunkedHead(socket);
+    writeBodyChunk(socket, streamUsageEvent);
+    if (number === 1) {
+      (async () => {
+        if (!(await waitForSync(syncDir, "cross1"))) return;
+        writeBodyChunk(socket, streamCrossingChunk);
+        writeReports();
+      })().catch(() => socket.destroy());
+    } else {
+      (async () => {
+        if (!(await waitForSync(syncDir, "cross2a"))) return;
+        writeBodyChunk(socket, streamExactPending);
+        writeReports();
+        if (!(await waitForSync(syncDir, "cross2b"))) return;
+        writeBodyChunk(socket, "Z");
+        writeReports();
+      })().catch(() => socket.destroy());
+    }
+    return;
+  }
+  if (scenario === "stream-observation-cap") {
+    sendStream(socket).catch(() => socket.destroy());
+    return;
+  }
   if (scenario === "one-post") {
     if (number === 1) {
       sendSimple(socket, 503, "application/json", errorResponse);
@@ -235,6 +335,7 @@ function handleRequest(socket, request) {
 function onConnection(socket) {
   state.connection_count += 1;
   writeReports();
+  socket.setNoDelay(true);
   let buffer = Buffer.alloc(0);
   let handled = false;
 

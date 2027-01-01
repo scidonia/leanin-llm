@@ -18,7 +18,6 @@ import Llm.DeepSeek
 import Llm.Lifecycle
 import LlmClientLeanin.Error
 import LlmClientLeanin.Config
-import LlmClientLeanin.FiniteObserve
 
 /-!
 # `LlmClientLeanin.Exchange`
@@ -28,7 +27,17 @@ owns its own fresh standalone and `TransportLeanin.Controls`, a mutex-guarded fi
 lifecycle, a single cached terminal observation and at most one cleanup release of the upstream
 stream and standalone. The head is separately awaitable from opening, body chunks are returned
 unchanged in order and folded once through the core SSE observer in stream mode, and a complete
-finite body is parsed by `FiniteObserve`.
+finite body is classified by the pure core's `Llm.DeepSeek.classifyFinite`.
+
+Stream cap semantics: `StreamLimits.maxPendingEventBytes` is a hard exchange limit. When a chunk
+crosses it, the observer progress API gives the accepted leading bytes strictly before the first
+offending byte; the exchange settles `.limitBreach` promptly without waiting for EOF, releases
+upstream once through cleanup, retains earlier usage facts in the terminal observation, delivers
+that valid prefix (then every later `next` returns the terminal error), and never delivers the
+offending byte or any later byte. `StreamLimits.maxResponseBytes` is deliberately
+observation-only: native bytes continue to be delivered unchanged, the observer retains the
+breach, and clean end promotes it to `.limitBreach`. `ClientConfig.maxResponseBytes` and
+`finiteMaxResponseBytes` are transport-level body bounds distinct from `StreamLimits`.
 -/
 
 namespace LlmClientLeanin
@@ -146,6 +155,7 @@ private def outcomeOfError : ExchangeError → AttemptOutcome
   | .deadline => .deadline
   | .bodyTooLarge observed =>
       .limitBreach (.responseBytes observed (if observed == 0 then 0 else observed - 1))
+  | .limitBreach breach => .limitBreach breach
   | .tlsFailure => .transportFailure
   | .transportFailure => .transportFailure
   | .protocolFailure => .transportFailure
@@ -157,7 +167,8 @@ private def errorOfOutcome : AttemptOutcome → Option ExchangeError
   | .cancelled => some .cancelled
   | .deadline => some .deadline
   | .limitBreach (.responseBytes observed _) => some (.bodyTooLarge observed)
-  | .limitBreach _ => some .protocolFailure
+  | .limitBreach (.pendingEventBytes observed limit) =>
+      some (.limitBreach (.pendingEventBytes observed limit))
   | .providerError _ _ => some .protocolFailure
   | .malformedStream => some .protocolFailure
   | .truncated => some .protocolFailure
@@ -194,7 +205,7 @@ private def claimFinish (handle : ExchangeHandle) (requested : AttemptOutcome)
         | none =>
             match state.mode with
             | .finite =>
-                { (LlmClientLeanin.FiniteObserve.malformedSnapshot ByteArray.empty) with
+                { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
                   observedBytes := state.bodyBytes }
             | .stream => Llm.DeepSeek.observeEnd state.observer
       let observation :=
@@ -355,6 +366,7 @@ private inductive NextDecision where
   | deliver
   | terminal (error : ExchangeError)
   | breach (limit : Nat)
+  | prefixBreach (breach : LimitBreach) (prefixBytes : Nat)
 
 private partial def nextEnd (handle : ExchangeHandle)
     (_stream : TransportLeanin.Client.StreamHandle) :
@@ -379,22 +391,12 @@ private partial def nextEnd (handle : ExchangeHandle)
             pure (.error final)
         | some body =>
             match state.headStatus with
-            | some 200 =>
-                match LlmClientLeanin.FiniteObserve.parseSnapshot body with
-                | .ok snapshot =>
-                    settleExchange handle .success none (some snapshot)
-                | .error _ =>
-                    let snapshot := LlmClientLeanin.FiniteObserve.malformedSnapshot body
-                    settleExchange handle .malformedStream none (some snapshot)
             | some status =>
-                let snapshot :=
-                  { (LlmClientLeanin.FiniteObserve.malformedSnapshot ByteArray.empty) with
-                    observedBytes := body.size }
-                let outcome := AttemptOutcome.providerError (some status) none
-                settleExchange handle outcome none (some snapshot)
+                let result := Llm.DeepSeek.classifyFinite status body
+                settleExchange handle result.outcome none (some result.snapshot)
             | none =>
                 let snapshot :=
-                  { (LlmClientLeanin.FiniteObserve.malformedSnapshot ByteArray.empty) with
+                  { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
                     observedBytes := body.size }
                 settleExchange handle .truncated none (some snapshot)
             pure (.ok none)
@@ -417,7 +419,7 @@ private partial def nextEnd (handle : ExchangeHandle)
                   (some snapshot)
             | some status =>
                 let fallback :=
-                  { (LlmClientLeanin.FiniteObserve.malformedSnapshot ByteArray.empty) with
+                  { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
                     observedBytes := state.bodyBytes }
                 settleExchange handle
                   (AttemptOutcome.providerError (some status) none) none (some fallback)
@@ -438,28 +440,57 @@ private def handleDataChunk (handle : ExchangeHandle) (bytes : ByteArray) :
         set { current with bodyBytes := current.bodyBytes + bytes.size }
         pure (.breach current.finiteMax)
       else
-        let observer :=
+        let progress? :=
           if current.mode == .stream && current.headStatus == some 200 then
-            Llm.DeepSeek.observeChunk current.streamLimits current.observer bytes
-          else current.observer
+            some (Llm.DeepSeek.observeChunkProgress current.streamLimits current.observer bytes)
+          else none
+        let observer :=
+          match progress? with
+          | some progress => progress.state
+          | none => current.observer
         let finiteBody :=
           if isFinite then current.finiteBody ++ bytes else current.finiteBody
         set { current with
           observer := observer
           finiteBody := finiteBody
           bodyBytes := current.bodyBytes + bytes.size }
-        pure (.deliver))
+        match progress? with
+        | some progress =>
+            match progress.breach with
+            | some breach@(.pendingEventBytes _ _) =>
+                pure (.prefixBreach breach progress.acceptedBytes)
+            | _ => pure (.deliver)
+        | none => pure (.deliver))
   match decision with
   | .terminal error => pure (.error error)
   | .breach limit =>
       let observed := limit + 1
       let snapshot :=
-        { (LlmClientLeanin.FiniteObserve.malformedSnapshot ByteArray.empty) with
+        { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
           observedBytes := observed }
       let error := ExchangeError.bodyTooLarge observed
       settleExchange handle (.limitBreach (.responseBytes observed limit))
         (some error) (some snapshot)
       pure (.error error)
+  | .prefixBreach breach prefixBytes =>
+      let error := ExchangeError.limitBreach breach
+      settleExchange handle (.limitBreach breach) (some error) none
+      let state ← LeanIn.Task.Async.ofIO (impl.state.atomically do pure (← get))
+      let deliverPrefix :=
+        match state.observation? with
+        | some observation =>
+            match observation.outcome with
+            | .limitBreach settledBreach => settledBreach == breach
+            | _ => false
+        | none => false
+      if deliverPrefix then
+        if prefixBytes == 0 then
+          pure (.error error)
+        else
+          pure (.ok (some (bytes.extract 0 prefixBytes)))
+      else
+        let final ← awaitTerminalError handle
+        pure (.error final)
   | .deliver => pure (.ok (some bytes))
 
 private partial def nextLoop (handle : ExchangeHandle)

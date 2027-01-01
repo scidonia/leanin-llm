@@ -64,6 +64,33 @@ def outcomeText : Llm.Lifecycle.AttemptOutcome → String
   | .cancelled => "cancelled"
   | .refused _ => "refused"
 
+def outcomeBreachText : Llm.Lifecycle.AttemptOutcome → String
+  | .limitBreach (.responseBytes observed limit) =>
+      s!"responseBytes:{observed}:{limit}"
+  | .limitBreach (.pendingEventBytes observed limit) =>
+      s!"pendingEventBytes:{observed}:{limit}"
+  | _ => "none"
+
+def expectedPendingBreachRepr (observed limit : Nat) : String :=
+  s!"LlmClientLeanin.ExchangeError.limitBreach (Llm.Limits.LimitBreach.pendingEventBytes {observed} {limit})"
+
+def errorReprOfResult : Except ExchangeError (Option ByteArray) → String
+  | .error error => reprStr error
+  | .ok _ => "ok"
+
+def pendingStreamLimit : Nat := 160
+
+def observationCapLimit : Nat := 520
+
+def streamUsageEventText : String :=
+  "data: {\"model\":\"deepseek-chat\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+
+def streamExactPendingText : String :=
+  "data: " ++ String.ofList (List.replicate (pendingStreamLimit - 6) 'x')
+
+def hardBreachValidPrefix : ByteArray :=
+  streamUsageEventText.toUTF8 ++ streamExactPendingText.toUTF8
+
 def exchangeErrorText : ExchangeError → String
   | .refused _ => "refused"
   | .credential _ => "credential"
@@ -75,6 +102,7 @@ def exchangeErrorText : ExchangeError → String
   | .bodyTooLarge _ => "bodyTooLarge"
   | .closed => "closed"
   | .wrongLane => "wrongLane"
+  | error => reprStr error
 
 def detailedExchangeErrorText : ExchangeError → String
   | .refused error => s!"refused:{error.code.wireName}"
@@ -118,6 +146,29 @@ def prefixMatch (full chunk : ByteArray) : Bool :=
   decide (chunk.size > 0) && decide (chunk.size <= full.size) &&
     chunk.toList == full.toList.take chunk.size
 
+private partial def readUntilLength (handle : ExchangeHandle) (target : Nat)
+    (remaining : Nat) (acc : ByteArray) :
+    LeanIn.Task.Async (ByteArray × Option ExchangeError) := do
+  if acc.size >= target || remaining == 0 then
+    pure (acc, none)
+  else
+    match ← ExchangeHandle.next handle with
+    | .error error => pure (acc, some error)
+    | .ok none => pure (acc, none)
+    | .ok (some bytes) =>
+        readUntilLength handle target (remaining - 1) (acc ++ bytes)
+
+private partial def drainUntilError (handle : ExchangeHandle) (remaining : Nat)
+    (acc : ByteArray) :
+    LeanIn.Task.Async (ByteArray × Option ExchangeError) := do
+  match remaining with
+  | 0 => pure (acc, some .protocolFailure)
+  | n + 1 =>
+      match ← ExchangeHandle.next handle with
+      | .error error => pure (acc, some error)
+      | .ok none => pure (acc, none)
+      | .ok (some bytes) => drainUntilError handle n (acc ++ bytes)
+
 def distinctObservations (first second : Llm.Lifecycle.Observation) : Nat :=
   if first == second then 1 else 2
 
@@ -158,6 +209,11 @@ structure CheckInput where
   finiteResponse : ByteArray
   streamResponse : ByteArray
   errorResponse : ByteArray
+  finiteNoUsageResponse : ByteArray
+  finiteToolCallResponse : ByteArray
+  finiteErrorObjectResponse : ByteArray
+  finiteEmptyObjectResponse : ByteArray
+  finiteInvalidResponse : ByteArray
   lookups : IO.Ref Nat
 
 def baseMarkerEntries (port : Nat) (input : CheckInput) :
@@ -297,6 +353,108 @@ def runFiniteScenario (client : Client 256) (input : CheckInput)
       quiet failures "terminal_observations=1" (distinctObservations first second == 1)
       quiet failures "cleanup_count=1" (cleanup == 1)
       quiet failures "credential_lookup_count=1" ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
+
+def finiteClassificationBody (input : CheckInput) : ByteArray :=
+  match input.scenario with
+  | "finite-no-usage" => input.finiteNoUsageResponse
+  | "finite-tool-call-no-text" => input.finiteToolCallResponse
+  | "finite-error-object" => input.finiteErrorObjectResponse
+  | "finite-malformed-empty" => input.finiteEmptyObjectResponse
+  | "finite-malformed-invalid" => input.finiteInvalidResponse
+  | "finite-non-200-error" => input.finiteErrorObjectResponse
+  | _ => input.finiteResponse
+
+def finiteClassificationExpectedOutcome (scenario : String) : String :=
+  match scenario with
+  | "finite-no-usage" => "success"
+  | "finite-tool-call-no-text" => "success"
+  | "finite-error-object" => "providerError:none:synthetic_finite_error"
+  | "finite-malformed-empty" => "malformedStream"
+  | "finite-malformed-invalid" => "malformedStream"
+  | "finite-non-200-error" => "providerError:503"
+  | _ => "success"
+
+def finiteClassificationExpectedStatus (scenario : String) : Nat :=
+  if scenario == "finite-non-200-error" then 503 else 200
+
+def finiteClassificationExpectedModel (scenario : String) : Option String :=
+  match scenario with
+  | "finite-no-usage" | "finite-tool-call-no-text" => some "deepseek-chat"
+  | _ => none
+
+def finiteClassificationMarker? (scenario : String) : Option (String × String) :=
+  match scenario with
+  | "finite-no-usage" =>
+      some ("response_marker", "Synthetic finite no-usage answer.")
+  | "finite-tool-call-no-text" =>
+      some ("response_marker", "call_synthetic_finite_1")
+  | "finite-error-object" | "finite-non-200-error" =>
+      some ("provider_message", "Synthetic finite provider error prose.")
+  | _ => none
+
+def runFiniteClassificationScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let expectedBody := finiteClassificationBody input
+  let expectedOutcome := finiteClassificationExpectedOutcome input.scenario
+  let expectedStatus := finiteClassificationExpectedStatus input.scenario
+  let expectedModel := finiteClassificationExpectedModel input.scenario
+  match ← inspect client (requestInput input.finiteRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"{input.scenario} exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == expectedBody))
+      emit "observation_outcome" (outcomeText first.outcome)
+      emit "usage_availability" (availabilityText first.usage.availability)
+      emit "usage_input" (countText first.usage.input)
+      emit "usage_output" (countText first.usage.output)
+      emit "usage_total" (countText first.usage.totalReported)
+      emit "usage_cache_read" (countText first.usage.cacheRead)
+      emit "usage_reasoning" (countText first.usage.reasoning)
+      emit "observed_model" (observationModel first)
+      emit "sse_events" (toString first.sseEvents)
+      emit "trailing_usage" (toString first.trailingUsage)
+      emit "response_bytes" (toString first.responseBytes)
+      emit "terminal_observations" (toString (distinctObservations first second))
+      emit "result_calls" "2"
+      emit "cleanup_count" (toString cleanup)
+      emit "credential_lookup_count" (toString (← LeanIn.Task.Async.ofIO input.lookups.get))
+      quiet failures s!"{input.scenario} head_status={expectedStatus}"
+        (head.status == expectedStatus)
+      quiet failures s!"{input.scenario} body_match" (body == expectedBody)
+      quiet failures s!"{input.scenario} observation_outcome={expectedOutcome}"
+        (outcomeText first.outcome == expectedOutcome)
+      quiet failures s!"{input.scenario} usage_availability=unknown"
+        (first.usage.availability == .unknown)
+      quiet failures s!"{input.scenario} usage input missing"
+        (first.usage.input == .missing)
+      quiet failures s!"{input.scenario} usage output missing"
+        (first.usage.output == .missing)
+      quiet failures s!"{input.scenario} usage total missing"
+        (first.usage.totalReported == .missing)
+      quiet failures s!"{input.scenario} usage cacheRead missing"
+        (first.usage.cacheRead == .missing)
+      quiet failures s!"{input.scenario} usage reasoning missing"
+        (first.usage.reasoning == .missing)
+      quiet failures s!"{input.scenario} observed_model"
+        (first.observedModel == expectedModel)
+      quiet failures s!"{input.scenario} sse_events=0" (first.sseEvents == 0)
+      quiet failures s!"{input.scenario} trailing_usage=false" (!first.trailingUsage)
+      quiet failures s!"{input.scenario} response_bytes=body.size"
+        (first.responseBytes == expectedBody.size)
+      quiet failures s!"{input.scenario} terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures s!"{input.scenario} cleanup_count=1" (cleanup == 1)
+      quiet failures s!"{input.scenario} credential_lookup_count=1"
+        ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
+      match finiteClassificationMarker? input.scenario with
+      | some (label, marker) =>
+          let raw := (String.fromUTF8? expectedBody).getD ""
+          let rendered :=
+            outcomeText first.outcome ++ "\n" ++ reprStr first ++ "\n" ++ reprStr second
+          emitMarkerChecks failures rendered [(label, marker, raw)]
+      | none => pure ()
 
 def runStreamPairScenario (client : Client 256) (input : CheckInput)
     (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
@@ -846,6 +1004,355 @@ def runRefusedAdmissionScenario (client : Client 256) (input : CheckInput)
       ]
       emitMarkerChecks failures (renderErrorText error) entries
 
+def optionalErrorDetailedText : Option ExchangeError → String
+  | none => "none"
+  | some error => "error:" ++ exchangeErrorText error
+
+def optionalErrorRepr : Option ExchangeError → String
+  | none => "ok"
+  | some error => reprStr error
+
+def runPendingLimitExactPlusOneScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let limit := pendingStreamLimit
+  let expectedPrefix := hardBreachValidPrefix
+  match ← Client.openExchange client (requestInput input.streamRequest)
+      { deadlineMs := some 2000 } with
+  | .error error =>
+      emit "open_result" ("error:" ++ detailedExchangeErrorText error)
+      noteFailure failures s!"exact-plus-one open error: {reprStr error}"
+  | .ok handle =>
+      emit "open_result" "ok:handle"
+      match ← ExchangeHandle.head handle with
+      | .error error =>
+          emit "head_result" ("error:" ++ detailedExchangeErrorText error)
+          noteFailure failures s!"exact-plus-one head error: {reprStr error}"
+      | .ok head =>
+          emit "head_status" (toString head.status)
+          let (preBytes, preError?) ← readUntilLength handle expectedPrefix.size 64 ByteArray.empty
+          let preCleanup ← ExchangeHandle.cleanupCount handle
+          emit "pre_breach_delivered_bytes" (toString preBytes.size)
+          emit "pre_breach_prefix_match" (toString (preBytes == expectedPrefix))
+          emit "pre_breach_next_error" (toString preError?.isSome)
+          emit "live_after_exact"
+            (toString (preCleanup == 0 && preError?.isNone && preBytes.size == expectedPrefix.size))
+          quiet failures "exact-plus-one head_status=200" (head.status == 200)
+          quiet failures "exact-plus-one pre-breach valid prefix delivered"
+            (preBytes == expectedPrefix)
+          quiet failures "exact-plus-one no pre-breach error" preError?.isNone
+          quiet failures "exact-plus-one live after exact limit" (preCleanup == 0)
+          LeanIn.Task.Async.ofIO (IO.FS.writeFile (input.syncDir ++ "/breach") "go\n")
+          let breachNext ← ExchangeHandle.next handle
+          emit "breach_next_result" (detailedNextResultText breachNext)
+          emit "breach_next_repr" (errorReprOfResult breachNext)
+          emit "breach_next_matches_pending"
+            (toString (errorReprOfResult breachNext ==
+              expectedPendingBreachRepr (limit + 1) limit))
+          let subsequentNext ← ExchangeHandle.next handle
+          emit "subsequent_next_result" (detailedNextResultText subsequentNext)
+          emit "subsequent_next_matches_pending"
+            (toString (errorReprOfResult subsequentNext ==
+              expectedPendingBreachRepr (limit + 1) limit))
+          quiet failures "exact-plus-one breach next error is limitBreach pendingEventBytes(limit+1, limit)"
+            (errorReprOfResult breachNext == expectedPendingBreachRepr (limit + 1) limit)
+          quiet failures "exact-plus-one subsequent next repeats terminal limitBreach"
+            (errorReprOfResult subsequentNext ==
+              expectedPendingBreachRepr (limit + 1) limit)
+          match breachNext with
+          | .ok _ => do
+              let _ ← ExchangeHandle.cancel handle
+              pure ()
+          | .error _ => pure ()
+          let first ← ExchangeHandle.result handle
+          let second ← ExchangeHandle.result handle
+          let _ ← ExchangeHandle.cancel handle
+          let _ ← ExchangeHandle.cancel handle
+          let afterCancel ← ExchangeHandle.result handle
+          let cleanup ← ExchangeHandle.cleanupCount handle
+          let lookupsAfter ← LeanIn.Task.Async.ofIO input.lookups.get
+          emit "delivered_bytes" (toString preBytes.size)
+          emit "delivered_matches_prefix" (toString (preBytes == expectedPrefix))
+          emit "observation_outcome" (outcomeText first.outcome)
+          emit "outcome_breach" (outcomeBreachText first.outcome)
+          emit "observation_response_bytes" (toString first.responseBytes)
+          emit "usage_availability" (availabilityText first.usage.availability)
+          emit "usage_input" (countText first.usage.input)
+          emit "usage_output" (countText first.usage.output)
+          emit "usage_total" (countText first.usage.totalReported)
+          emit "usage_cache_read" (countText first.usage.cacheRead)
+          emit "usage_reasoning" (countText first.usage.reasoning)
+          emit "observed_model" (observationModel first)
+          emit "sse_events" (toString first.sseEvents)
+          emit "trailing_usage" (toString first.trailingUsage)
+          emit "terminal_observations" (toString (distinctObservations first second))
+          emit "result_calls" "2"
+          emit "late_cancel_calls" "2"
+          emit "late_cancel_preserved" (toString (afterCancel == first && cleanup == 1))
+          emit "cleanup_count" (toString cleanup)
+          emit "credential_lookup_count" (toString lookupsAfter)
+          quiet failures "exact-plus-one outcome limitBreach pendingEventBytes(limit+1, limit)"
+            (first.outcome == .limitBreach (.pendingEventBytes (limit + 1) limit))
+          quiet failures "exact-plus-one outcome_breach"
+            (outcomeBreachText first.outcome ==
+              s!"pendingEventBytes:{limit + 1}:{limit}")
+          quiet failures "exact-plus-one responseBytes equals valid prefix size"
+            (first.responseBytes == expectedPrefix.size)
+          quiet failures "exact-plus-one usage availability partial"
+            (first.usage.availability == .partial)
+          quiet failures "exact-plus-one usage input=11"
+            (first.usage.input == .known 11)
+          quiet failures "exact-plus-one usage output=7"
+            (first.usage.output == .known 7)
+          quiet failures "exact-plus-one usage total=18"
+            (first.usage.totalReported == .known 18)
+          quiet failures "exact-plus-one observed_model deepseek-chat"
+            (first.observedModel == some "deepseek-chat")
+          quiet failures "exact-plus-one sse_events=1" (first.sseEvents == 1)
+          quiet failures "exact-plus-one trailing_usage=true" first.trailingUsage
+          quiet failures "exact-plus-one terminal_observations=1"
+            (distinctObservations first second == 1)
+          quiet failures "exact-plus-one late cancel preserves outcome"
+            (afterCancel == first && cleanup == 1)
+          quiet failures "exact-plus-one cleanup_count=1" (cleanup == 1)
+          quiet failures "exact-plus-one credential_lookup_count=1" (lookupsAfter == 1)
+
+def runPendingLimitCrossingChunkScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let limit := pendingStreamLimit
+  let usageBytes := streamUsageEventText.toUTF8
+  let expectedPrefix := hardBreachValidPrefix
+  let expectedBreach := expectedPendingBreachRepr (limit + 1) limit
+  -- Part 1: breach inside a single chunk with a valid leading prefix delivered first.
+  match ← Client.openExchange client (requestInput input.streamRequest)
+      { deadlineMs := some 2000 } with
+  | .error error =>
+      emit "open_result" ("error:" ++ detailedExchangeErrorText error)
+      noteFailure failures s!"crossing-chunk part 1 open error: {reprStr error}"
+  | .ok handle =>
+      emit "open_result" "ok:handle"
+      match ← ExchangeHandle.head handle with
+      | .error error =>
+          emit "head_result" ("error:" ++ detailedExchangeErrorText error)
+          noteFailure failures s!"crossing-chunk part 1 head error: {reprStr error}"
+      | .ok head =>
+          emit "head_status" (toString head.status)
+          quiet failures "crossing-chunk part 1 head_status=200" (head.status == 200)
+          let (pre, preError?) ← readUntilLength handle usageBytes.size 64 ByteArray.empty
+          quiet failures "crossing-chunk part 1 usage event delivered"
+            (pre == usageBytes && preError?.isNone)
+          LeanIn.Task.Async.ofIO (IO.FS.writeFile (input.syncDir ++ "/cross1") "go\n")
+          let (post, terminalError?) ← drainUntilError handle 64 ByteArray.empty
+          let delivered := pre ++ post
+          emit "delivered_bytes" (toString delivered.size)
+          emit "delivered_matches_prefix" (toString (delivered == expectedPrefix))
+          emit "terminal_next_result" (optionalErrorDetailedText terminalError?)
+          emit "terminal_next_repr" (optionalErrorRepr terminalError?)
+          emit "terminal_next_matches_pending"
+            (toString (optionalErrorRepr terminalError? == expectedBreach))
+          quiet failures "crossing-chunk part 1 delivered exactly valid prefix"
+            (delivered == expectedPrefix)
+          quiet failures "crossing-chunk part 1 terminal error is limitBreach pendingEventBytes(limit+1, limit)"
+            (optionalErrorRepr terminalError? == expectedBreach)
+          let subsequent ← ExchangeHandle.next handle
+          emit "subsequent_next_result" (detailedNextResultText subsequent)
+          emit "subsequent_next_matches_pending"
+            (toString (errorReprOfResult subsequent == expectedBreach))
+          quiet failures "crossing-chunk part 1 subsequent next repeats terminal error"
+            (errorReprOfResult subsequent == expectedBreach)
+          let first ← ExchangeHandle.result handle
+          let second ← ExchangeHandle.result handle
+          let _ ← ExchangeHandle.cancel handle
+          let _ ← ExchangeHandle.cancel handle
+          let afterCancel ← ExchangeHandle.result handle
+          let cleanup ← ExchangeHandle.cleanupCount handle
+          emit "observation_outcome" (outcomeText first.outcome)
+          emit "outcome_breach" (outcomeBreachText first.outcome)
+          emit "observation_response_bytes" (toString first.responseBytes)
+          emit "usage_availability" (availabilityText first.usage.availability)
+          emit "usage_input" (countText first.usage.input)
+          emit "usage_output" (countText first.usage.output)
+          emit "usage_total" (countText first.usage.totalReported)
+          emit "observed_model" (observationModel first)
+          emit "sse_events" (toString first.sseEvents)
+          emit "trailing_usage" (toString first.trailingUsage)
+          emit "terminal_observations" (toString (distinctObservations first second))
+          emit "result_calls" "2"
+          emit "late_cancel_calls" "2"
+          emit "late_cancel_preserved" (toString (afterCancel == first && cleanup == 1))
+          emit "cleanup_count" (toString cleanup)
+          quiet failures "crossing-chunk part 1 outcome limitBreach pendingEventBytes(limit+1, limit)"
+            (first.outcome == .limitBreach (.pendingEventBytes (limit + 1) limit))
+          quiet failures "crossing-chunk part 1 outcome_breach"
+            (outcomeBreachText first.outcome ==
+              s!"pendingEventBytes:{limit + 1}:{limit}")
+          quiet failures "crossing-chunk part 1 responseBytes equals valid prefix size"
+            (first.responseBytes == expectedPrefix.size)
+          quiet failures "crossing-chunk part 1 usage availability partial"
+            (first.usage.availability == .partial)
+          quiet failures "crossing-chunk part 1 usage input=11"
+            (first.usage.input == .known 11)
+          quiet failures "crossing-chunk part 1 usage output=7"
+            (first.usage.output == .known 7)
+          quiet failures "crossing-chunk part 1 usage total=18"
+            (first.usage.totalReported == .known 18)
+          quiet failures "crossing-chunk part 1 observed_model deepseek-chat"
+            (first.observedModel == some "deepseek-chat")
+          quiet failures "crossing-chunk part 1 sse_events=1" (first.sseEvents == 1)
+          quiet failures "crossing-chunk part 1 trailing_usage=true" first.trailingUsage
+          quiet failures "crossing-chunk part 1 terminal_observations=1"
+            (distinctObservations first second == 1)
+          quiet failures "crossing-chunk part 1 late cancel preserves outcome"
+            (afterCancel == first && cleanup == 1)
+          quiet failures "crossing-chunk part 1 cleanup_count=1" (cleanup == 1)
+  -- Part 2: across chunks, the second chunk starts with the offending byte.
+  match ← Client.openExchange client (requestInput input.streamRequest)
+      { deadlineMs := some 2000 } with
+  | .error error =>
+      emit "open_result_2" ("error:" ++ detailedExchangeErrorText error)
+      noteFailure failures s!"crossing-chunk part 2 open error: {reprStr error}"
+  | .ok handle =>
+      emit "open_result_2" "ok:handle"
+      match ← ExchangeHandle.head handle with
+      | .error error =>
+          emit "head_result_2" ("error:" ++ detailedExchangeErrorText error)
+          noteFailure failures s!"crossing-chunk part 2 head error: {reprStr error}"
+      | .ok head =>
+          emit "head_status_2" (toString head.status)
+          quiet failures "crossing-chunk part 2 head_status=200" (head.status == 200)
+          let (pre1, pre1Error?) ← readUntilLength handle usageBytes.size 64 ByteArray.empty
+          quiet failures "crossing-chunk part 2 usage event delivered"
+            (pre1 == usageBytes && pre1Error?.isNone)
+          LeanIn.Task.Async.ofIO (IO.FS.writeFile (input.syncDir ++ "/cross2a") "go\n")
+          let (pre2, pre2Error?) ←
+            readUntilLength handle expectedPrefix.size 64 pre1
+          emit "pre_breach_delivered_bytes_2" (toString pre2.size)
+          emit "pre_breach_prefix_match_2" (toString (pre2 == expectedPrefix))
+          emit "live_after_exact_2"
+            (toString (pre2Error?.isNone && pre2.size == expectedPrefix.size))
+          quiet failures "crossing-chunk part 2 exact pending bytes delivered without breach"
+            (pre2 == expectedPrefix && pre2Error?.isNone)
+          LeanIn.Task.Async.ofIO (IO.FS.writeFile (input.syncDir ++ "/cross2b") "go\n")
+          let breachNext ← ExchangeHandle.next handle
+          emit "breach_next_result_2" (detailedNextResultText breachNext)
+          emit "breach_next_repr_2" (errorReprOfResult breachNext)
+          emit "breach_next_matches_pending_2"
+            (toString (errorReprOfResult breachNext == expectedBreach))
+          let subsequent ← ExchangeHandle.next handle
+          emit "subsequent_next_result_2" (detailedNextResultText subsequent)
+          emit "subsequent_next_matches_pending_2"
+            (toString (errorReprOfResult subsequent == expectedBreach))
+          quiet failures "crossing-chunk part 2 breaching next with empty prefix returns terminal error"
+            (errorReprOfResult breachNext == expectedBreach)
+          quiet failures "crossing-chunk part 2 subsequent next repeats terminal error"
+            (errorReprOfResult subsequent == expectedBreach)
+          match breachNext with
+          | .ok _ => do
+              let _ ← ExchangeHandle.cancel handle
+              pure ()
+          | .error _ => pure ()
+          let first ← ExchangeHandle.result handle
+          let second ← ExchangeHandle.result handle
+          let _ ← ExchangeHandle.cancel handle
+          let _ ← ExchangeHandle.cancel handle
+          let afterCancel ← ExchangeHandle.result handle
+          let cleanup ← ExchangeHandle.cleanupCount handle
+          let lookupsAfter ← LeanIn.Task.Async.ofIO input.lookups.get
+          emit "delivered_bytes_2" (toString pre2.size)
+          emit "delivered_matches_prefix_2" (toString (pre2 == expectedPrefix))
+          emit "observation_outcome_2" (outcomeText first.outcome)
+          emit "outcome_breach_2" (outcomeBreachText first.outcome)
+          emit "observation_response_bytes_2" (toString first.responseBytes)
+          emit "usage_availability_2" (availabilityText first.usage.availability)
+          emit "usage_input_2" (countText first.usage.input)
+          emit "usage_output_2" (countText first.usage.output)
+          emit "usage_total_2" (countText first.usage.totalReported)
+          emit "observed_model_2" (observationModel first)
+          emit "sse_events_2" (toString first.sseEvents)
+          emit "trailing_usage_2" (toString first.trailingUsage)
+          emit "terminal_observations_2" (toString (distinctObservations first second))
+          emit "result_calls_2" "2"
+          emit "late_cancel_calls_2" "2"
+          emit "late_cancel_preserved_2" (toString (afterCancel == first && cleanup == 1))
+          emit "cleanup_count_2" (toString cleanup)
+          emit "credential_lookup_count" (toString lookupsAfter)
+          quiet failures "crossing-chunk part 2 outcome limitBreach pendingEventBytes(limit+1, limit)"
+            (first.outcome == .limitBreach (.pendingEventBytes (limit + 1) limit))
+          quiet failures "crossing-chunk part 2 outcome_breach"
+            (outcomeBreachText first.outcome ==
+              s!"pendingEventBytes:{limit + 1}:{limit}")
+          quiet failures "crossing-chunk part 2 responseBytes equals valid prefix size"
+            (first.responseBytes == expectedPrefix.size)
+          quiet failures "crossing-chunk part 2 usage availability partial"
+            (first.usage.availability == .partial)
+          quiet failures "crossing-chunk part 2 usage input=11"
+            (first.usage.input == .known 11)
+          quiet failures "crossing-chunk part 2 usage output=7"
+            (first.usage.output == .known 7)
+          quiet failures "crossing-chunk part 2 usage total=18"
+            (first.usage.totalReported == .known 18)
+          quiet failures "crossing-chunk part 2 observed_model deepseek-chat"
+            (first.observedModel == some "deepseek-chat")
+          quiet failures "crossing-chunk part 2 sse_events=1" (first.sseEvents == 1)
+          quiet failures "crossing-chunk part 2 trailing_usage=true" first.trailingUsage
+          quiet failures "crossing-chunk part 2 terminal_observations=1"
+            (distinctObservations first second == 1)
+          quiet failures "crossing-chunk part 2 late cancel preserves outcome"
+            (afterCancel == first && cleanup == 1)
+          quiet failures "crossing-chunk part 2 cleanup_count=1" (cleanup == 1)
+          quiet failures "crossing-chunk credential_lookup_count=2" (lookupsAfter == 2)
+
+def runStreamObservationCapScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let limit := observationCapLimit
+  match ← inspect client (requestInput input.streamRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"stream-observation-cap exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == input.streamResponse))
+      emit "delivered_bytes" (toString body.size)
+      emit "observation_outcome" (outcomeText first.outcome)
+      emit "outcome_breach" (outcomeBreachText first.outcome)
+      emit "observation_response_bytes" (toString first.responseBytes)
+      emit "usage_availability" (availabilityText first.usage.availability)
+      emit "usage_input" (countText first.usage.input)
+      emit "usage_output" (countText first.usage.output)
+      emit "usage_total" (countText first.usage.totalReported)
+      emit "observed_model" (observationModel first)
+      emit "sse_events" (toString first.sseEvents)
+      emit "trailing_usage" (toString first.trailingUsage)
+      emit "terminal_observations" (toString (distinctObservations first second))
+      emit "result_calls" "2"
+      emit "cleanup_count" (toString cleanup)
+      emit "credential_lookup_count" (toString (← LeanIn.Task.Async.ofIO input.lookups.get))
+      quiet failures "stream-observation-cap head_status=200" (head.status == 200)
+      quiet failures "stream-observation-cap full native body delivered unchanged"
+        (body == input.streamResponse)
+      quiet failures "stream-observation-cap outcome limitBreach responseBytes(limit+1, limit)"
+        (first.outcome == .limitBreach (.responseBytes (limit + 1) limit))
+      quiet failures "stream-observation-cap outcome_breach"
+        (outcomeBreachText first.outcome == s!"responseBytes:{limit + 1}:{limit}")
+      quiet failures "stream-observation-cap observation responseBytes=limit"
+        (first.responseBytes == limit)
+      quiet failures "stream-observation-cap usage availability partial"
+        (first.usage.availability == .partial)
+      quiet failures "stream-observation-cap usage input=11"
+        (first.usage.input == .known 11)
+      quiet failures "stream-observation-cap usage output=7"
+        (first.usage.output == .known 7)
+      quiet failures "stream-observation-cap usage total=18"
+        (first.usage.totalReported == .known 18)
+      quiet failures "stream-observation-cap observed_model deepseek-chat"
+        (first.observedModel == some "deepseek-chat")
+      quiet failures "stream-observation-cap sse_events=2" (first.sseEvents == 2)
+      quiet failures "stream-observation-cap trailing_usage=true" first.trailingUsage
+      quiet failures "stream-observation-cap terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures "stream-observation-cap cleanup_count=1" (cleanup == 1)
+      quiet failures "stream-observation-cap credential_lookup_count=1"
+        ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
+
 end Scenario
 
 def readBytes (path : String) : IO ByteArray :=
@@ -862,7 +1369,13 @@ def runScenario (input : CheckInput) : IO UInt32 := do
       let config : ClientConfig := {
         deployments := deployments
         requestLimits := {}
-        streamLimits := {}
+        streamLimits :=
+          if input.scenario == "stream-pending-limit-exact-plus-one" ||
+              input.scenario == "stream-pending-limit-crossing-chunk" then
+            { maxPendingEventBytes := pendingStreamLimit }
+          else if input.scenario == "stream-observation-cap" then
+            { maxResponseBytes := some observationCapLimit }
+          else {}
         finiteMaxResponseBytes :=
           if input.scenario == "finite-limit" then 32 else 1048576
         maxResponseBytes := 1048576
@@ -880,6 +1393,9 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         emit "scenario" input.scenario
         match input.scenario with
         | "finite" => Scenario.runFiniteScenario client input failures
+        | "finite-no-usage" | "finite-tool-call-no-text" | "finite-error-object" |
+            "finite-malformed-empty" | "finite-malformed-invalid" | "finite-non-200-error" =>
+            Scenario.runFiniteClassificationScenario client input failures
         | "stream-pair" => Scenario.runStreamPairScenario client input failures
         | "tls-trusted" => Scenario.runTrustedOrApiVersionScenario client input failures
         | "api-version" => Scenario.runTrustedOrApiVersionScenario client input failures
@@ -902,6 +1418,12 @@ def runScenario (input : CheckInput) : IO UInt32 := do
             Scenario.runFiniteLimitScenario client input failures
         | "refused-admission" =>
             Scenario.runRefusedAdmissionScenario client input failures
+        | "stream-pending-limit-exact-plus-one" =>
+            Scenario.runPendingLimitExactPlusOneScenario client input failures
+        | "stream-pending-limit-crossing-chunk" =>
+            Scenario.runPendingLimitCrossingChunkScenario client input failures
+        | "stream-observation-cap" =>
+            Scenario.runStreamObservationCapScenario client input failures
         | _ => noteFailure failures s!"unknown scenario {input.scenario}"
       let _ ← LeanIn.Runtime.runCarriers executor 1 driver
       let failed ← failures.get
@@ -925,6 +1447,16 @@ def main (args : List String) : IO UInt32 := do
             let streamRequest ← readBytes (fixturesDir ++ "/requests/stream.json")
             let streamResponse ← readBytes (fixturesDir ++ "/responses/stream_usage.sse")
             let errorResponse ← readBytes (fixturesDir ++ "/responses/error.json")
+            let finiteNoUsageResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_no_usage.json")
+            let finiteToolCallResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_tool_call.json")
+            let finiteErrorObjectResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_error_object.json")
+            let finiteEmptyObjectResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_empty_object.json")
+            let finiteInvalidResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_invalid.json")
             let lookups ← IO.mkRef (0 : Nat)
             runScenario {
               scenario := scenario
@@ -937,6 +1469,11 @@ def main (args : List String) : IO UInt32 := do
               finiteResponse := finiteResponse
               streamResponse := streamResponse
               errorResponse := errorResponse
+              finiteNoUsageResponse := finiteNoUsageResponse
+              finiteToolCallResponse := finiteToolCallResponse
+              finiteErrorObjectResponse := finiteErrorObjectResponse
+              finiteEmptyObjectResponse := finiteEmptyObjectResponse
+              finiteInvalidResponse := finiteInvalidResponse
               lookups := lookups }
           catch error =>
             IO.eprintln s!"fixture read failed: {error}"

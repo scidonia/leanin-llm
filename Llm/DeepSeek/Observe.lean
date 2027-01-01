@@ -4,6 +4,7 @@ import Llm.Usage
 import Llm.Lifecycle
 import Llm.DeepSeek.Snapshot
 import Llm.DeepSeek.Sse
+import Llm.DeepSeek.UsageFacts
 
 /-!
 # `Llm.DeepSeek.Observe`
@@ -15,6 +16,14 @@ in-band error type/code (never the message or payload), and the latest cumulativ
 Nested cache and reasoning counts stay separate from input/output totals, repeated usage
 replaces rather than sums, and every observed fact is retained on truncation, breach or
 malformed events.
+
+Bound semantics: the scanner records both a pending-event breach (`StreamLimits.maxPendingEventBytes`)
+and a response-byte breach (`StreamLimits.maxResponseBytes`) as model states and stops consuming
+bytes after the first breach. In the client, a pending-event breach is a hard exchange limit
+(settled promptly; only the valid leading prefix before the offending byte is delivered), while a
+response-byte breach is observation-only (raw bytes continue to be delivered and the retained
+breach is promoted at clean end). Both bounds record `limit + 1` as the first offending byte and
+never count that byte in `observedBytes`.
 -/
 
 namespace Llm.DeepSeek
@@ -59,106 +68,28 @@ private def observeStateImpl (state : ObserveState) : ObserveStateImpl := by
 def observeStart : ObserveState :=
   mkObserveState {}
 
-private def maxErrorFieldChars : Nat := 256
-
-private def boundedString (value : String) : String :=
-  String.ofList (value.toList.take maxErrorFieldChars)
-
-private def isAsciiDigit (c : Char) : Bool :=
-  let n := c.toNat
-  48 ≤ n && n ≤ 57
-
-private def natOfJson? : JsonNode → Option Nat
-  | .number lexeme =>
-      if lexeme.isEmpty || !lexeme.toList.all isAsciiDigit then
-        none
-      else
-        some (lexeme.toList.foldl (fun acc c => acc * 10 + (c.toNat - 48)) 0)
-  | _ => none
-
-private def countOfJson? (node : Option JsonNode) : Count :=
-  match node with
-  | some n =>
-      match natOfJson? n with
-      | some value => .known value
-      | none => .missing
-  | none => .missing
-
-private def findMember (name : String) (members : List (String × JsonNode)) :
-    Option JsonNode :=
-  match members.find? (fun (key, _) => key == name) with
-  | some (_, value) => some value
-  | none => none
-
-private def parseUsageObject (members : List (String × JsonNode)) : UsageReport :=
-  let input := countOfJson? (findMember "prompt_tokens" members)
-  let output := countOfJson? (findMember "completion_tokens" members)
-  let totalReported := countOfJson? (findMember "total_tokens" members)
-  let cacheRead := countOfJson? (findMember "prompt_cache_hit_tokens" members)
-  let reasoning :=
-    match findMember "completion_tokens_details" members with
-    | some (.object details) => countOfJson? (findMember "reasoning_tokens" details)
-    | _ => .missing
-  let nativeExtras :=
-    match findMember "prompt_cache_miss_tokens" members with
-    | some node =>
-        match natOfJson? node with
-        | some value => [("prompt_cache_miss_tokens", value)]
-        | none => []
-    | none => []
-  {
-    availability := .unknown
-    input := input
-    output := output
-    totalReported := totalReported
-    cacheRead := cacheRead
-    cacheWrite := .missing
-    reasoning := reasoning
-    nativeExtras := nativeExtras
-  }
-
 private def hasEmptyChoices (members : List (String × JsonNode)) : Bool :=
   match findMember "choices" members with
   | none => true
   | some (.array []) => true
   | some _ => false
 
-private def latestFinishReason (members : List (String × JsonNode))
-    (current : Option String) : Option String :=
-  match findMember "choices" members with
-  | some (.array items) =>
-      items.foldl (fun acc item =>
-        match item with
-        | .object choice =>
-            match findMember "finish_reason" choice with
-            | some (.string value) => some value
-            | _ => acc
-        | _ => acc) current
-  | _ => current
-
 private def processChunkObject (facts : ObserveFacts)
     (members : List (String × JsonNode)) : ObserveFacts :=
   let facts1 := { facts with jsonEventCount := facts.jsonEventCount + 1 }
   let facts2 :=
-    match findMember "model" members with
-    | some (.string model) => { facts1 with observedModel := some model }
-    | _ => facts1
+    match observedModelOf members with
+    | some model => { facts1 with observedModel := some model }
+    | none => facts1
   let facts3 := { facts2 with finishReason := latestFinishReason members facts2.finishReason }
   let facts4 :=
     match findMember "error" members with
     | some (.object errorMembers) =>
-        let errorType :=
-          match findMember "type" errorMembers with
-          | some (.string value) => some (boundedString value)
-          | _ => facts3.errorEventType
-        let errorCode :=
-          match findMember "code" errorMembers with
-          | some (.string value) => some (boundedString value)
-          | _ => facts3.errorEventCode
+        let fields := extractErrorFields errorMembers facts3.errorEventType facts3.errorEventCode
         { facts3 with
           sawErrorEvent := true,
-          errorEventType := errorType,
-          errorEventCode := errorCode }
+          errorEventType := fields.errorType,
+          errorEventCode := fields.errorCode }
     | _ => facts3
   match findMember "usage" members with
   | some (.object usageMembers) =>
@@ -205,6 +136,17 @@ private partial def foldUntilDone (limits : StreamLimits) (impl : ObserveStateIm
         let next := foldOneChunk limits impl (ByteArray.mk #[b])
         foldUntilDone limits next rest
 
+private def nextChunkState (limits : StreamLimits) (impl : ObserveStateImpl)
+    (chunk : ByteArray) : ObserveStateImpl :=
+  if impl.facts.done then
+    impl
+  else
+    let whole := foldOneChunk limits impl chunk
+    if whole.facts.done then
+      foldUntilDone limits impl chunk.toList
+    else
+      whole
+
 /-- Fold one response chunk into the observer. Events are dispatched through the bounded SSE
 scanner; `[DONE]` sets `done` and stops consuming further events or bytes. -/
 def observeChunk (limits : StreamLimits) (state : ObserveState) (chunk : ByteArray) :
@@ -213,11 +155,38 @@ def observeChunk (limits : StreamLimits) (state : ObserveState) (chunk : ByteArr
   if impl.facts.done then
     state
   else
-    let whole := foldOneChunk limits impl chunk
-    if whole.facts.done then
-      mkObserveState (foldUntilDone limits impl chunk.toList)
-    else
-      mkObserveState whole
+    mkObserveState (nextChunkState limits impl chunk)
+
+/-- The result of folding one chunk into the observer: the updated observer state, the accepted
+leading byte count of the chunk and any limit breach now recorded. On a breach the accepted
+count is the number of bytes strictly before the first offending byte, equal to the increase in
+the scanner's `observedBytes`; the offending byte and every later byte are excluded. With no
+breach the accepted count is the chunk length (or zero when observation was already finished). -/
+structure ObserveProgress where
+  state : ObserveState
+  acceptedBytes : Nat
+  breach : Option LimitBreach
+
+/-- Fold one chunk into the observer and report how many leading bytes of the chunk were
+accepted, together with any limit breach reached during the fold. This is the pure progress
+projection of `observeChunk`: the returned state equals `observeChunk limits state chunk`, the
+accepted prefix is the bytes strictly before the first offending byte on a breach, and earlier
+usage facts remain retained on the returned state. -/
+def observeChunkProgress (limits : StreamLimits) (state : ObserveState)
+    (chunk : ByteArray) : ObserveProgress :=
+  let impl := observeStateImpl state
+  let before := (Sse.snapshot impl.sse)
+  if impl.facts.done then
+    { state := state, acceptedBytes := 0, breach := before.breach }
+  else
+    let nextImpl := nextChunkState limits impl chunk
+    let after := Sse.snapshot nextImpl.sse
+    { state := mkObserveState nextImpl
+      acceptedBytes :=
+        match after.breach with
+        | some _ => after.observedBytes - before.observedBytes
+        | none => chunk.size
+      breach := after.breach }
 
 /-- End the stream observation: finish the SSE scanner and return every observed fact, with
 usage availability derived from whether usage was observed and the stream ended cleanly with
