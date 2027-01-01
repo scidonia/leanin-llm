@@ -30,6 +30,7 @@ structure ObserveSnapshot where
   errorEventType : Option String
   errorEventCode : Option String
   pendingEventAtEnd : Bool
+  observationTruncated : Bool
 deriving DecidableEq, Repr
 
 end Llm.DeepSeek

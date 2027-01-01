@@ -431,51 +431,92 @@ releases its permit so a sibling streaming request still succeeds.
 
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-pending-limit`
 
-### GS7 — The observation-only response byte bound continues full delivery and retains the response breach in one exchange record without truncating bytes
+### GS7 — The observation-only response byte bound stops observation and exposes truncation separately from verified completion while continuing full delivery
 
 **Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
 loopback HTTPS upstream stub, and the route's exchange observer, driven by
 `tests/gateway/run.sh`.
 
-**Boundary.** Raw downstream streaming response bytes and terminal chunk, the stub's recorded
-request count and upstream request, and the observer's recorded exchange list.
+**Boundary.** Raw loopback streaming response bytes (status line, headers, decoded chunked
+body, terminal chunk), the stub's recorded request count and upstream request, and the
+observer's recorded exchange list.
 
 **Given.** A route is configured with `exchangeDeadlineMs := 5000`, `maxInFlight := 1`,
 `streamLimits := { maxPendingEventBytes := 1048576, maxResponseBytes := some 588 }` and an
 exchange observer recording each terminal exchange. The request fixture is
-`requests/stream_true.json`; the response fixture is `responses/stream_success.sse` (`602`
-bytes) under stub scenario `stream-success` with
-`X-Request-Id: synthetic-request-id-stream` and the forbidden headers. Rows `first` and
-`second` each send one normal streaming request. The detector control calls core
-`Llm.DeepSeek.observeChunk { maxResponseBytes := some 4 }` on `"data: x\n\n"` and
-`Llm.DeepSeek.classifyCleanEnd` and expects `.limitBreach (.responseBytes 5 4)`.
+`requests/stream_true.json`; the response fixture `responses/stream_success.sse` is `602`
+bytes with `[DONE]` present after the `588`-byte observation bound. Stub scenario
+`stream-success` returns that fixture under chunked HTTP/1.1 framing with the forbidden
+headers and `X-Request-Id: synthetic-request-id-stream`. Rows `first` and `second` each send
+one normal streaming request. The detector controls check that `[DONE]` is present in the
+fixture and absent in its first `588` bytes, and call core
+`Llm.DeepSeek.observeChunk { maxPendingEventBytes := 1048576, maxResponseBytes := some 588 }`
+on the whole fixture followed by `Llm.DeepSeek.observeEnd`, expecting
+`observationTruncated == true`, `breach == none`, `done == true`,
+`Llm.DeepSeek.classifyCleanEnd` `.success`, `observedBytes == 588`, `eventCount == 2`, and
+usage availability `.partial` with input `.known 11`, output `.known 7` and total reported
+`.known 18`.
 
 **When.** `gateway-check` sends the `requests/stream_true.json` request twice under stub
 scenario `stream-success` and evaluates the core response-bound detector control.
 
 **Then.** Each row establishes these relations:
 
-1. The response returns status `200` with complete chunked framing, a terminal chunk, and
-   decoded response body bytes equal all `602` bytes of `responses/stream_success.sse`
-   byte-for-byte with exactly one `X-Request-Id: synthetic-request-id-stream`, so the
-   observation-only bound truncates no bytes.
+1. The response returns head present, status `200`, `Content-Type: text/event-stream`,
+   `Transfer-Encoding` containing `chunked`, a terminal chunk, and decoded response body
+   bytes equal all `602` bytes of `responses/stream_success.sse` byte-for-byte with exactly
+   one `X-Request-Id: synthetic-request-id-stream`, so the observation-only bound truncates
+   no delivered bytes.
 1. Credential lookup count and stub request count each increase by exactly `1`, and the
    captured upstream request is a single `POST /chat/completions` with `Accept:
-   text/event-stream` and body bytes equal `requests/stream_true.json` byte-for-byte.
-1. Exactly one record is added per row whose observation outcome is
-   `.limitBreach (.responseBytes 589 588)`, delivery is `.delivered`, `upstreamCompleted ==
-   false`, `observation.responseBytes == 588`, `sseEvents == 2`, and usage availability is
-   `.partial` with input `.known 11`, output `.known 7` and total reported `.known 18`, with no
-   second provider observation.
-1. The core detector control reports `.limitBreach (.responseBytes 5 4)`.
+   text/event-stream`, the five-header upstream request relation and body bytes equal
+   `requests/stream_true.json` byte-for-byte.
+1. Exactly one record is added per row (record count delta `1`) whose observation outcome is
+   `.success`, `observation.observationTruncated == true`, delivery is `.delivered`,
+   `upstreamCompleted == true`, `observation.responseBytes == 588`, `sseEvents == 2`, and
+   usage availability is `.partial` with input `.known 11`, output `.known 7` and total
+   reported `.known 18`.
+1. The detector controls report `[DONE]` present in `responses/stream_success.sse` and absent
+   in its first `588` bytes; the core observer control reports `observationTruncated == true`,
+   `breach == none`, `done == true`, `classifyCleanEnd` `.success`,
+   `observedBytes == 588`, `eventCount == 2` and usage availability `.partial` with input
+   `.known 11`, output `.known 7` and total reported `.known 18`.
 
-**Why.** The configured maximum response byte count is observed and recorded as a breach while
-the native SSE response remains fully delivered under chunked framing, preserving the delivery
-outcome and accumulated usage exactly once.
+**Why.** The configured observation-only response byte budget stops optional event and usage
+observation and is exposed separately as `observation.observationTruncated == true` while the
+native SSE response remains fully delivered under chunked framing; verified `[DONE]`
+completion after the budget still classifies the exchange as success with
+`upstreamCompleted == true` and delivery `.delivered`, preserving the recorded bound byte
+count and retained partial usage exactly once. The updated core detector control proves
+observation truncation separate from verified `[DONE]` completion.
 
 **Scenarios and group.** `stream-response-bound`; group `streaming`.
 
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-response-bound`
+
+**Reachability.** `red` at base `2d8efc7c789e67789a8581a817c8c6505f0c8bcc`: the public
+streaming route, `StreamLimits.maxResponseBytes` and the exchange observer exist at that
+revision, but the base promotes the response-byte budget into a terminal limit breach and
+stops consuming bytes at the breach, so it never recognizes `[DONE]` after the bound or
+records verified completion. Base observation (isolated `git archive` copy of the base
+revision with only the new-field `observationTruncated` reads/emissions/assertions omitted;
+the focused three-scenario command exited `1` with `failed_assertions=32`): the
+`stream-response-bound.done_marker_*` controls pass while
+`stream-response-bound.hard_breach_absent_control`,
+`stream-response-bound.verified_done_control`,
+`stream-response-bound.classify_success_control`,
+`stream-response-bound.first.observation_success`,
+`stream-response-bound.first.upstream_completed`,
+`stream-response-bound.second.observation_success` and
+`stream-response-bound.second.upstream_completed` fail; the base core control reports a
+breach instead of `none` with `done == false`, and each row emits
+`stream_response_bound_<row>_record=delivered:limitBreach:Llm.Limits.LimitBreach.responseBytes 589 588`
+with `stream_response_bound_<row>_upstream_completed=false` and
+`stream_response_bound_<row>_response_bytes=588`, while still delivering all `602` bytes.
+Because the base `Llm.Lifecycle.Observation` lacks `observationTruncated`, the base
+observation omits only that new-field exposure; the exposure itself is classified separately
+as `new surface` in GS13, while this contract's red rests on the base-present behaviour
+fields above.
 
 ### GS8 — An early client close cancels the streaming exchange promptly, records closedEarly delivery with partial usage, and returns the permit for a later completed exchange
 
@@ -655,3 +696,340 @@ the next streaming exchange.
 **Scenarios and group.** `stream-deadline-races`; group `streaming`.
 
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-deadline-races`
+
+### GS11 — A hard pending-event limit stays active after observation truncation, delivers only the accepted prefix, records one pending-breach exchange and leaves sibling capacity on the same route
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's scenario-local exchange observer, driven by
+`tests/gateway/run.sh`.
+
+**Boundary.** Raw downstream response head bytes, decoded bytes, terminal chunk and connection
+close; the stub's recorded request fields `request_<n>_peer_closed` and
+`request_<n>_stub_ended`; the observer's recorded exchange list and the core observer
+detector controls.
+
+**Given.** Rows `single`, `split` and `tie` each run on their own route instance with
+`exchangeDeadlineMs := 5000`, `maxInFlight := 1`, transport `maxResponseBytes := 4096` and
+a scenario-local observer recording each terminal exchange: `single` and `split` use
+`streamLimits := { maxResponseBytes := some 8, maxPendingEventBytes := 12 }`, and `tie` uses
+`streamLimits := { maxResponseBytes := some 12, maxPendingEventBytes := 12 }`. The request
+fixture is `requests/stream_true.json`. The response fixture
+`responses/stream_limit_observation.sse` is exactly `13` bytes `data: 1234567` with no
+trailing line break; the accepted prefix is its first `12` bytes `data: 123456`. Stub
+scenario `stream-observation-pending-single` writes the chunked `200 text/event-stream` head
+and the whole `13`-byte fixture in one chunk and holds the socket open (up to `8000` ms);
+`stream-observation-pending-tie` writes the same head and whole fixture in one chunk and
+holds the socket open; `stream-observation-pending-split` writes the head and the first `8`
+bytes, waits for the sync file `observe-pending-split-release` (bounded `4000` ms), then
+writes the remaining `5` bytes and holds the socket open (up to `8000` ms). The `split` client
+reads incrementally with predicate `decoded ==` the first `8` bytes, writes the release file
+when reached while keeping the connection open (`closeOnReach = false`) under a `4000` ms
+read bound; the `single` and `tie` clients use a bounded `4000` ms exchange read. The
+detector controls check that the fixture has size `13` and bytes equal `data: 1234567`, that
+the sibling fixture has size `14` and bytes equal `data: [DONE]\n\n`; call
+`Llm.DeepSeek.observeChunkProgress { maxResponseBytes := some 8, maxPendingEventBytes := 12 }`
+on the observation fixture expecting breach `.pendingEventBytes 13 12` with accepted bytes
+`12` and its `observeEnd` snapshot reporting `observationTruncated == true` and
+`observedBytes == 8`; call
+`Llm.DeepSeek.observeChunkProgress { maxResponseBytes := some 12, maxPendingEventBytes := 12 }`
+expecting breach `.pendingEventBytes 13 12` with an `observeEnd` snapshot reporting
+`observationTruncated == false` and `observedBytes == 12`; and exercise the terminal-chunk
+detector on synthetic chunked responses with and without the terminal chunk
+(`5\r\nhello\r\n0\r\n\r\n` and `5\r\nhello\r\n`). The sibling request on the row's same route
+uses stub scenario `stream-observation-pending-sibling`, returning the `14`-byte
+`responses/stream_observation_sibling.sse` (`data: [DONE]\n\n`) under chunked framing with
+`X-Request-Id: synthetic-request-id-observation-sibling` and the unchanged
+`requests/stream_true.json` body.
+
+**When.** `gateway-check` sends each row's streaming `requests/stream_true.json` request under
+its scenario, waits for its terminal record and stub peer-close fields, and then sends one
+sibling streaming request on the same route.
+
+**Then.** Each row and its sibling request establish these relations:
+
+1. Each row returns head present, status `200`, `Transfer-Encoding` containing `chunked`,
+   decoded bytes exactly the `12`-byte prefix `data: 123456` (decoded size `12`), no terminal
+   chunk and an incomplete chunked stream, so no offending byte or clean downstream terminator
+   is delivered.
+1. For each row the stub records `request_<n>_peer_closed=true` and
+   `request_<n>_stub_ended=false`: the gateway closed the upstream peer while the stub held
+   the socket open and the stub never ended it.
+1. Each row increases credential lookup count by exactly `1` and stub request count by exactly
+   `1`, with one captured upstream `POST /chat/completions` carrying `Accept:
+   text/event-stream`, the five-header upstream request relation and body bytes equal
+   `requests/stream_true.json` byte-for-byte.
+1. The observer adds exactly one record per row (record count delta `1`): observation outcome
+   `.limitBreach (.pendingEventBytes 13 12)`, delivery `.limitBreach (.pendingEventBytes 13 12)`,
+   `upstreamCompleted == false`, `observation.responseBytes == 8` for `single` and `split` or
+   `12` for `tie`, and `observation.observationTruncated == true` for `single` and `split` or
+   `false` for `tie` — observation truncation is true where the `maxResponseBytes := some 8`
+   budget truncated observation and false where the pending limit tied at byte `12` without
+   truncation.
+1. The detector controls report the pending-event breach `.pendingEventBytes 13 12` with
+   accepted bytes `12` and `observationTruncated == true` with `observedBytes == 8` for the
+   8-byte budget, the same pending breach with `observationTruncated == false` and
+   `observedBytes == 12` for the 12-byte budget; the terminal-chunk detector control reports
+   head present, terminal chunk, complete body and decoded `hello` for `HTTP/1.1 200 OK` with
+   `Transfer-Encoding: chunked` and `5\r\nhello\r\n0\r\n\r\n`, and head present, no terminal
+   chunk, incomplete body and decoded `hello` for the same head with `5\r\nhello\r\n`.
+1. The sibling request on the same route returns head present, status `200`, chunked framing,
+   a terminal chunk and decoded bytes equal the `14`-byte
+   `responses/stream_observation_sibling.sse` byte-for-byte with exactly one `X-Request-Id:
+   synthetic-request-id-observation-sibling`; it increases credential lookup count and stub
+   request count by exactly `1` with the same upstream `POST /chat/completions` relation; and
+   adds one new record (delta `1`) with observation outcome `.success`, delivery `.delivered`,
+   `upstreamCompleted == true`, `observation.observationTruncated == true`,
+   `observation.responseBytes == 8` (`single`/`split`) or `12` (`tie`),
+   `observation.sseEvents == 0` and usage availability `.unknown`.
+
+**Why.** Once the observation-only response budget stops observation, the hard pending-event
+limit must remain active: the exchange delivers only the framed prefix strictly before the
+first offending byte, fails without a clean downstream terminator, closes its upstream peer
+without the stub ending the socket, records one pending-breach exchange whose truncation is
+exposed separately (true for the 8-byte budget, false at the 12-byte tie), and returns the
+bounded permit for a sibling streaming request that succeeds while still exposing its own
+observation truncation.
+
+**Scenarios and group.** `stream-observation-pending-limit`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-observation-pending-limit`
+
+**Reachability.** `red` at base `2d8efc7c789e67789a8581a817c8c6505f0c8bcc`: the public
+streaming route, per-row `StreamLimits` fields, the scripted stub scenarios and exchange
+observer exist at that revision, but the base scanner checks the response-byte budget first
+and stops observation at `.responseBytes 9 8` (or `.responseBytes 13 12` for `tie`) instead
+of tracking the pending-event limit after truncation; the base route has no pending-breach
+prompt settlement path, delivers all `13` bytes and waits until its exchange deadline. Base
+observation (isolated `git archive` copy of the
+base revision with only the new-field `observationTruncated` reads/emissions/assertions
+omitted, and only the base GS11 row read bounds raised from `4000` ms to `7000` ms past the
+base `5000` ms exchange deadline so the base reaches its own terminal outcome instead of a
+watchdog timeout; the focused three-scenario command exited `1` with
+`failed_assertions=32`): the detector controls fail with
+`stream-observation-pending-limit.breach_detector_control_prefix: expected 12 got 8`,
+`breach_detector_control`, `tie_breach_control`; every row emits decoded size `13` and
+`terminal_chunk=false` and fails `decoded_prefix_only`, `decoded_size`, and the record's
+`observation_limit_breach`/`delivery_limit_breach` assertions while emitting
+`stream_observation_pending_<row>_record=deadline:deadline`,
+`stream_observation_pending_<row>_response_bytes` `8`/`8`/`12` and
+`stream_observation_pending_<row>_upstream_completed=false`; each sibling record emits
+`delivered:limitBreach:Llm.Limits.LimitBreach.responseBytes 9 8` (`single`/`split`) or
+`13 12` (`tie`) and fails `sibling_observation_success` and `sibling_upstream_completed`.
+Because the base `Llm.Lifecycle.Observation` lacks `observationTruncated`, the base
+observation omits only that new-field exposure; the exposure itself is classified separately
+as `new surface` in GS13, while this contract's red rests on the base-present behaviour
+fields above.
+
+### GS12 — A clean upstream end without the provider completion marker after the observation byte budget records unverified completion as truncated and failed with no terminal chunk
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's scenario-local exchange observer, driven by
+`tests/gateway/run.sh`.
+
+**Boundary.** Raw downstream response head bytes, decoded bytes, terminal chunk and connection
+close; the stub's recorded request count and upstream request; the observer's recorded
+exchange list and the core `[DONE]` detector controls.
+
+**Given.** A route is configured with `exchangeDeadlineMs := 5000`, `maxInFlight := 1`,
+transport `maxResponseBytes := 1048576`, `streamLimits := { maxResponseBytes := some 8,
+maxPendingEventBytes := 1048576 }` and a scenario-local observer recording each terminal
+exchange. The request fixture is `requests/stream_true.json`; the response fixture
+`responses/stream_no_completion.sse` is `439` bytes (above the `8`-byte observation budget)
+and contains no `[DONE]` provider completion marker. Stub scenario
+`stream-observation-eof-unverified` sends that fixture under chunked HTTP/1.1 framing in one
+chunk and ends cleanly, so the upstream HTTP body reaches a clean EOF without the provider
+completion marker after the observation budget ran out. The detector controls assert the
+fixture size is above `8`, that `[DONE]` is absent on the fixture and present on
+`responses/stream_success.sse` under the same substring detector.
+
+**When.** `gateway-check` sends one streaming `requests/stream_true.json` request under stub
+scenario `stream-observation-eof-unverified`, reads the response, and observes the terminal
+record and settle state.
+
+**Then.** The request establishes these relations:
+
+1. The response returns head present, status `200`, `Transfer-Encoding` containing `chunked`,
+   decoded bytes equal `responses/stream_no_completion.sse` byte-for-byte (decoded size
+   `439`), no terminal chunk and an incomplete chunked stream.
+1. Credential lookup count and stub request count each increase by exactly `1`, with one
+   captured upstream `POST /chat/completions` carrying `Accept: text/event-stream`, the
+   five-header upstream request relation and body bytes equal `requests/stream_true.json`
+   byte-for-byte.
+1. Exactly one record is added (record count delta `1`) whose observation outcome is
+   `.truncated`, `observation.observationTruncated == true`, `upstreamCompleted == false`,
+   delivery is `.failed`, and `observation.responseBytes == 8`.
+1. After a `60` ms settle wait there is still one record (`before + 1`), credential lookup
+   count is `before + 1` and upstream request count is `before + 1`.
+1. Unverified completion is recorded as observation outcome `.truncated`,
+   `observation.observationTruncated == true`, `upstreamCompleted == false` and delivery
+   `.failed`, with no clean downstream terminator (no terminal chunk), because the provider
+   completion marker was never verified on the clean upstream end after the observation byte
+   budget ran out.
+
+**Why.** A clean upstream HTTP end without the provider completion marker after the
+observation-only byte budget stopped observation must not be framed as a clean completed
+response: the exchange fails without a terminal chunk, records one truncated/failed exchange
+whose truncation is exposed separately from upstream completion, and issues no retry or
+duplicate record or upstream request after settling.
+
+**Scenarios and group.** `stream-observation-eof-unverified`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-observation-eof-unverified`
+
+**Reachability.** `red` at base `2d8efc7c789e67789a8581a817c8c6505f0c8bcc`: the public
+streaming route, the scripted chunked stub scenario and the exchange observer exist at that
+revision, but the base route permits clean terminal framing on the observation-breach
+`.limitBreach (.responseBytes _ _)` path at HTTP EOF, writing a terminal chunk and
+`.delivered` delivery instead of failing without a terminator. Base observation (isolated
+`git archive` copy of the base revision with only the new-field `observationTruncated`
+reads/emissions/assertions omitted; the focused three-scenario command exited `1` with
+`failed_assertions=32`): the scenario fails its own assertions
+`stream-observation-eof-unverified.no_terminal_chunk`,
+`stream-observation-eof-unverified.incomplete`,
+`stream-observation-eof-unverified.observation_truncated_outcome` and
+`stream-observation-eof-unverified.delivery_failed`; the base emits
+`stream_observation_eof_unverified_record=delivered:limitBreach:Llm.Limits.LimitBreach.responseBytes 9 8`,
+`stream_observation_eof_unverified_upstream_completed=false` and
+`stream_observation_eof_unverified_decoded_size=439` while still writing the terminal chunk
+and delivering all `439` bytes. Because the base `Llm.Lifecycle.Observation` lacks
+`observationTruncated`, the base observation omits only that new-field exposure; the
+exposure itself is classified separately as `new surface` in GS13, while this contract's red
+rests on the base-present behaviour fields above.
+
+### GS13 — Terminal gateway exchange records expose observation truncation separately from the observation outcome, upstream completion and delivery outcome
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's exchange observer, driven by
+`tests/gateway/run.sh`; the observer receives the `Llm.Lifecycle.Observation` carried by each
+`Delivery.GatewayExchangeRecord`.
+
+**Boundary.** The `observation.observationTruncated` field on the terminal gateway exchange
+records emitted to the observer, read alongside `observation.outcome`,
+`observation.responseBytes`, `upstreamCompleted` and `delivery` across the
+`stream-response-bound`, `stream-observation-pending-limit` and
+`stream-observation-eof-unverified` scenarios.
+
+**Given.** The routes, fixtures, stub scenarios and scenario-local observers of GS7 (rows
+`first` and `second`, `maxResponseBytes := some 588`), GS11 (rows `single`, `split`, `tie`
+with the pending-event limit `12` and response budgets `8`, `8`, `12`, plus their siblings)
+and GS12 (`maxResponseBytes := some 8`, fixture without `[DONE]`).
+
+**When.** `gateway-check` runs those scenarios and reads `observation.observationTruncated`
+beside the existing observation and delivery fields of every emitted record.
+
+**Then.** The terminal gateway records establish these relations:
+
+1. Every `stream-response-bound` record has `observation.observationTruncated == true` while
+   its observation outcome is `.success`, `upstreamCompleted == true` and delivery
+   `.delivered`.
+1. The `stream-observation-eof-unverified` record has
+   `observation.observationTruncated == true` while its observation outcome is `.truncated`,
+   `upstreamCompleted == false` and delivery `.failed`.
+1. Each `stream-observation-pending-limit` row record has observation outcome
+   `.limitBreach (.pendingEventBytes 13 12)`, delivery `.limitBreach (.pendingEventBytes 13 12)`
+   and `upstreamCompleted == false`, with `observation.observationTruncated == true` for
+   `single` and `split` and `false` for `tie`; every sibling record of those rows has
+   `observation.observationTruncated == true` while its observation outcome is `.success`,
+   delivery is `.delivered` and `upstreamCompleted == true`.
+1. Across those records the truncation boolean varies independently of the observation
+   outcome, `upstreamCompleted` and `delivery`: truncation is true on successful delivered
+   records whose observation budget stopped early and false on a pending-breach record at the
+   12-byte tie, so it exposes observation truncation separately from
+   outcome/upstream completion/delivery.
+
+**Why.** Callers must be able to tell from a terminal record that optional observation stopped
+at the observation byte budget while the exchange's verified completion, terminal outcome and
+downstream delivery are reported independently; folding truncation into `outcome` or
+`responseBytes` loses the distinction between verified completion and truncated observation.
+
+**Scenarios and group.** `stream-response-bound`, `stream-observation-pending-limit`,
+`stream-observation-eof-unverified`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-response-bound stream-observation-pending-limit stream-observation-eof-unverified`
+
+**Reachability.** `new surface` at base `2d8efc7c789e67789a8581a817c8c6505f0c8bcc`: the
+intended public exposure of observation truncation on the gateway process's terminal exchange
+record does not exist at that revision under any name. No pre-fix run is made for GS13; the
+base observation below establishes the absence and the contract runs green on the final
+bytes.
+
+Absence evidence (search detector returns no matches, exit status `1`):
+
+```bash
+git grep -n -E 'observationTruncated' 2d8efc7c789e67789a8581a817c8c6505f0c8bcc -- .
+```
+
+It exits `1` with no output, covering `Llm/`, `packages/` and `tests/`. The base
+`Llm/Lifecycle.lean` Observation field listing shows the absent name directly:
+
+```bash
+git show 2d8efc7c789e67789a8581a817c8c6505f0c8bcc:Llm/Lifecycle.lean | sed -n '125,138p'
+# structure Observation where
+#   provider : ProviderId
+#   operation : Operation
+#   requestedModel : String
+#   deploymentId : Option String
+#   observedModel : Option String
+#   usageRole : UsageRole
+#   outcome : AttemptOutcome
+#   usage : UsageReport
+#   cost : Option PriceEstimate
+#   sseEvents : Nat
+#   trailingUsage : Bool
+#   responseBytes : Nat
+# deriving DecidableEq, Repr
+```
+
+The base `GatewayExchangeRecord` listing likewise exposes only the existing fields:
+
+```bash
+git show 2d8efc7c789e67789a8581a817c8c6505f0c8bcc:packages/gateway-leanin/LlmGatewayLeanin/Delivery.lean | sed -n '35,45p'
+# structure GatewayExchangeRecord where
+#   exchangeId : Nat
+#   observation : Llm.Lifecycle.Observation
+#   upstreamCompleted : Bool
+#   delivery : DeliveryOutcome
+```
+
+Detector-validity control (separate role on the same search detector): the same base
+`git grep` shape finds existing declarations and fields, exiting `0`:
+
+```bash
+git grep -n -E '\b(responseBytes|outcome|upstreamCompleted|delivery) : |def ofAttempt' 2d8efc7c789e67789a8581a817c8c6505f0c8bcc -- Llm/Lifecycle.lean packages/gateway-leanin/LlmGatewayLeanin/Delivery.lean
+```
+
+It returns `Llm/Lifecycle.lean:47: | terminal (outcome : AttemptOutcome)`,
+`Llm/Lifecycle.lean:61: outcome : AttemptOutcome`,
+`Llm/Lifecycle.lean:132: outcome : AttemptOutcome`,
+`Llm/Lifecycle.lean:137: responseBytes : Nat`, `Llm/Lifecycle.lean:146: def ofAttempt`,
+`Llm/Lifecycle.lean:150: (outcome : AttemptOutcome)`,
+`packages/gateway-leanin/LlmGatewayLeanin/Delivery.lean:42: upstreamCompleted : Bool` and
+`packages/gateway-leanin/LlmGatewayLeanin/Delivery.lean:44: delivery : DeliveryOutcome`.
+The same detector therefore reports existing fields and `Observation.ofAttempt` at the base
+where the new name reports nothing.
+
+Equivalent-exposure check: the base `Llm.Lifecycle.Observation` has `outcome` and
+`responseBytes` only for these facts. Base
+`Llm/DeepSeek/Sse.lean:122-124` records the `maxResponseBytes` budget as a
+`LimitBreach.responseBytesAt limit` breach and base `Llm/DeepSeek/Observe.lean:227-229`
+(`match snapshot.breach | some breach => .limitBreach breach`) promotes that response-cap
+breach into the terminal outcome, while base
+`Llm/DeepSeek/Observe.lean:239-242` uses the `.truncated` outcome constructor only when a
+clean end lacked `[DONE]`, never exposing observation truncation separately.
+`git grep -n 'upstreamCompleted :=' 2d8efc7c789e67789a8581a817c8c6505f0c8bcc -- packages`
+matches only `packages/gateway-leanin/LlmGatewayLeanin/Exchange.lean:145:
+upstreamCompleted := observation.outcome == .success`, so base `upstreamCompleted` is derived
+from `outcome`; base `packages/gateway-leanin/LlmGatewayLeanin/Route.lean:201` treats
+`.success | .limitBreach (.responseBytes _ _)` as the clean-end branch that writes a
+terminal chunk and `.delivered`. A broad
+`git grep -n -i 'truncat' 2d8efc7c789e67789a8581a817c8c6505f0c8bcc -- Llm packages` exits `0`
+and matches only the `AttemptOutcome.truncated` constructor at `Llm/Lifecycle.lean:34`,
+comment prose and dispatch at `Llm/DeepSeek/Observe.lean:17`, `:226`, `:242`,
+`packages/client-leanin/LlmClientLeanin/Exchange.lean:174`, `:401`, `:427`, the
+outcome-text and check-label matches at
+`packages/gateway-leanin/check/GatewayCheck.lean:736`, `:2224` and
+`packages/handoff-experiment/HandoffExperiment/Wire.lean:28`; none is a separate
+observation-truncation field or accessor. No other name exposes observation truncation on
+the gateway record, and no cut is staged; the contract runs green on the final bytes, where
+`Llm.Lifecycle.Observation` gains `observationTruncated` (copied by `Observation.ofAttempt`)
+and the gateway records carry it through `observation`.

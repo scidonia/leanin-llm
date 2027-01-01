@@ -8,7 +8,7 @@
 # Scenarios: finite, finite-no-usage, finite-tool-call-no-text, finite-error-object,
 # finite-malformed-empty, finite-malformed-invalid, finite-non-200-error,
 # stream-pending-limit-exact-plus-one, stream-pending-limit-crossing-chunk,
-# stream-observation-cap, stream-pair, tls-trusted,
+# stream-observation-pending-limit, stream-observation-cap, stream-pair, tls-trusted,
 # api-version, tls-unknown-ca, tls-wrong-host, cancel-opening, cancel-pending-head,
 # early-scope-exit, deadline-race, one-post, cleanup-once, credential-refusal, finite-limit,
 # refused-admission, closure.
@@ -25,6 +25,9 @@ stream_usage_event_bytes=$(( ${#stream_usage_event} + 2 ))
 pending_event_limit=160
 pending_breach_expected="pendingEventBytes:$((pending_event_limit + 1)):$pending_event_limit"
 hard_breach_prefix_bytes=$(( stream_usage_event_bytes + pending_event_limit ))
+observation_pending_breach_expected="pendingEventBytes:13:12"
+observation_pending_prefix_bytes=12
+observation_pending_first8_bytes=8
 
 tmp_dir="$(mktemp -d)"
 stub_pid=""
@@ -40,7 +43,7 @@ trap cleanup EXIT
 all_scenarios=(finite finite-no-usage finite-tool-call-no-text finite-error-object
   finite-malformed-empty finite-malformed-invalid finite-non-200-error
   stream-pending-limit-exact-plus-one stream-pending-limit-crossing-chunk
-  stream-observation-cap
+  stream-observation-pending-limit stream-observation-cap
   stream-pair tls-trusted api-version tls-unknown-ca tls-wrong-host
   cancel-opening cancel-pending-head early-scope-exit deadline-race one-post cleanup-once
   credential-refusal finite-limit refused-admission closure)
@@ -57,7 +60,7 @@ for scenario in "${scenarios[@]}"; do
     finite|finite-no-usage|finite-tool-call-no-text|finite-error-object|\
       finite-malformed-empty|finite-malformed-invalid|finite-non-200-error|\
       stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
-      stream-observation-cap|\
+      stream-observation-pending-limit|stream-observation-cap|\
       stream-pair|tls-trusted|api-version|tls-unknown-ca|tls-wrong-host|cancel-opening|\
       cancel-pending-head|early-scope-exit|deadline-race|one-post|cleanup-once|\
       credential-refusal|finite-limit|refused-admission) needs_check=yes ;;
@@ -241,7 +244,7 @@ run_scenario() {
       wait_stub "$sync" tls_handshake_failures 1 ;;
     cancel-opening|cancel-pending-head|early-scope-exit|deadline-race|cleanup-once|finite-limit|\
       stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
-      stream-observation-cap)
+      stream-observation-pending-limit|stream-observation-cap)
       wait_stub "$sync" peer_closed true ;;
   esac
 
@@ -397,14 +400,61 @@ run_scenario() {
       check_request "$report" "$sync" "$port" 2 "text/event-stream" \
         "$fixtures_dir/requests/stream.json"
       ;;
+    stream-observation-pending-limit)
+      for row in single split tie; do
+        check_eq "$report" "open_result_${row}" "ok:handle"
+        check_eq "$report" "head_status_${row}" "200"
+        check_eq "$report" "delivered_bytes_${row}" "$observation_pending_prefix_bytes"
+        check_eq "$report" "delivered_matches_prefix_${row}" "true"
+        check_eq "$report" "terminal_next_matches_pending_${row}" "true"
+        check_eq "$report" "subsequent_next_matches_pending_${row}" "true"
+        check_eq "$report" "observation_outcome_${row}" "limitBreach"
+        check_eq "$report" "outcome_breach_${row}" "$observation_pending_breach_expected"
+        check_eq "$report" "terminal_observations_${row}" "1"
+        check_eq "$report" "result_calls_${row}" "2"
+        check_eq "$report" "late_cancel_calls_${row}" "2"
+        check_eq "$report" "late_cancel_preserved_${row}" "true"
+        check_eq "$report" "cleanup_count_${row}" "1"
+        check_eq "$report" "credential_lookup_count_${row}" "1"
+        check_eq "$report" "peer_closed_${row}" "true"
+      done
+      check_eq "$report" "pre_breach_delivered_bytes_split" \
+        "$observation_pending_first8_bytes"
+      check_eq "$report" "pre_breach_prefix_match_split" "true"
+      check_eq "$report" "pre_breach_next_error_split" "false"
+      check_eq "$report" "live_after_chunk_split" "true"
+      check_eq "$report" "observation_response_bytes_single" "8"
+      check_eq "$report" "observation_response_bytes_split" "8"
+      check_eq "$report" "observation_response_bytes_tie" "12"
+      check_eq "$report" "observation_truncated_single" "true"
+      check_eq "$report" "observation_truncated_split" "true"
+      check_eq "$report" "observation_truncated_tie" "false"
+      check_eq "$report" "connection_count" "3"
+      check_eq "$report" "request_count" "3"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "peer_closed" "true"
+      check_eq "$report" "socket_end_calls" "0"
+      check_eq "$report" "head_sent" "true"
+      check_eq "$report" "bytes_after_close" "0"
+      check_eq "$report" "request_1_peer_closed" "true"
+      check_eq "$report" "request_2_peer_closed" "true"
+      check_eq "$report" "request_3_peer_closed" "true"
+      check_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/requests/stream.json"
+      check_request "$report" "$sync" "$port" 2 "text/event-stream" \
+        "$fixtures_dir/requests/stream.json"
+      check_request "$report" "$sync" "$port" 3 "text/event-stream" \
+        "$fixtures_dir/requests/stream.json"
+      ;;
     stream-observation-cap)
       check_eq "$report" "head_status" "200"
       check_eq "$report" "body_match" "true"
       check_eq "$report" "delivered_bytes" \
         "$(stat -c%s "$fixtures_dir/responses/stream_usage.sse")"
-      check_eq "$report" "observation_outcome" "limitBreach"
-      check_eq "$report" "outcome_breach" "responseBytes:521:520"
+      check_eq "$report" "observation_outcome" "success"
+      check_eq "$report" "outcome_breach" "none"
       check_eq "$report" "observation_response_bytes" "520"
+      check_eq "$report" "observation_truncated" "true"
       check_eq "$report" "usage_availability" "partial"
       check_eq "$report" "usage_input" "11"
       check_eq "$report" "usage_output" "7"

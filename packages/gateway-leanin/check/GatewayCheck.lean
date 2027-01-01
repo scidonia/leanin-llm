@@ -164,6 +164,12 @@ private partial def waitForPath (path : String) : Nat → IO Bool
         IO.sleep 5
         waitForPath path n
 
+private def waitForStubField (ctx : CheckState) (number : Nat) (field expected : String)
+    (attempts : Nat) : IO Bool :=
+  waitForCondition (do
+    let value ← stubField ctx number field
+    pure (value == expected)) attempts
+
 private def removeIfExists (path : String) : IO Unit := do
   if ← System.FilePath.pathExists path then
     try IO.FS.removeFile path catch _ => pure ()
@@ -2169,17 +2175,301 @@ private def scenarioStreamPendingLimit (ctx : CheckState) : IO Unit := do
     expectNat ctx "stream-pending-limit.limit_breach_records_retained" 2
       limitRecords.size
 
+private def scenarioStreamObservationPendingLimit (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let observationFixture ← bodyFixture ctx "responses/stream_limit_observation.sse"
+  let expectedPrefix := observationFixture.extract 0 12
+  let expectedFirst8 := observationFixture.extract 0 8
+  let siblingFixture ← bodyFixture ctx "responses/stream_observation_sibling.sse"
+  let body ← bodyFixture ctx "stream_true.json"
+  expectNat ctx "stream-observation-pending-limit.fixture_size" 13
+    observationFixture.size
+  expect ctx "stream-observation-pending-limit.fixture_bytes"
+    (observationFixture == "data: 1234567".toUTF8)
+  expectNat ctx "stream-observation-pending-limit.sibling_fixture_size" 14
+    siblingFixture.size
+  expect ctx "stream-observation-pending-limit.sibling_fixture_bytes"
+    (siblingFixture == "data: [DONE]\n\n".toUTF8)
+  let pendingControl := Llm.DeepSeek.observeChunkProgress
+    { maxResponseBytes := some 8, maxPendingEventBytes := 12 }
+    Llm.DeepSeek.observeStart observationFixture
+  expect ctx "stream-observation-pending-limit.breach_detector_control"
+    (pendingControl.breach == some (.pendingEventBytes 13 12))
+  expectNat ctx "stream-observation-pending-limit.breach_detector_control_prefix" 12
+    pendingControl.acceptedBytes
+  let pendingControlSnap := Llm.DeepSeek.observeEnd pendingControl.state
+  expect ctx "stream-observation-pending-limit.breach_detector_control_truncated"
+    pendingControlSnap.observationTruncated
+  expectNat ctx "stream-observation-pending-limit.breach_detector_control_observed_bytes" 8
+    pendingControlSnap.observedBytes
+  let tieControl := Llm.DeepSeek.observeChunkProgress
+    { maxResponseBytes := some 12, maxPendingEventBytes := 12 }
+    Llm.DeepSeek.observeStart observationFixture
+  expect ctx "stream-observation-pending-limit.tie_breach_control"
+    (tieControl.breach == some (.pendingEventBytes 13 12))
+  let tieControlSnap := Llm.DeepSeek.observeEnd tieControl.state
+  expect ctx "stream-observation-pending-limit.tie_not_truncated_control"
+    (!tieControlSnap.observationTruncated)
+  expectNat ctx "stream-observation-pending-limit.tie_observed_bytes_control" 12
+    tieControlSnap.observedBytes
+  let terminalControl := parseStreamResponse
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".toUTF8
+  expect ctx "stream-observation-pending-limit.terminal_chunk_detector_control"
+    (terminalControl.headPresent && terminalControl.terminalChunk &&
+      terminalControl.complete && terminalControl.decoded == "hello".toUTF8)
+  let absentControl := parseStreamResponse
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".toUTF8
+  expect ctx "stream-observation-pending-limit.terminal_chunk_absent_detector_control"
+    (absentControl.headPresent && !absentControl.terminalChunk &&
+      !absentControl.complete && absentControl.decoded == "hello".toUTF8)
+  let rows : List (String × String × Option Nat × Nat × Bool) := [
+    ("single", "stream-observation-pending-single", some 8, 8, true),
+    ("split", "stream-observation-pending-split", some 8, 8, true),
+    ("tie", "stream-observation-pending-tie", some 12, 12, false)]
+  for (row, scenario, responseLimit, expectedResponseBytes, expectedTruncated) in rows do
+    withRoute ctx {
+        exchangeDeadlineMs := 5000
+        maxInFlight := 1
+        maxResponseBytes := 4096
+        streamLimits := { maxResponseBytes := responseLimit, maxPendingEventBytes := 12 }
+        onExchange := some (fun record =>
+          records.modify fun current => current.push record) }
+        fun port => do
+      removeIfExists (ctx.syncDir ++ "/observe-pending-split-release")
+      setScenario ctx scenario
+      let before ← snapshot ctx
+      let beforeRecords ← records.get
+      let request := rawRequestAtPort ctx port body
+      let response ←
+        if scenario == "stream-observation-pending-split" then
+          match ← tcpIncrementalRawBounded port request
+              (fun decoded => decoded == expectedFirst8)
+              (IO.FS.writeFile (ctx.syncDir ++ "/observe-pending-split-release") "go\n")
+              false 4000 with
+          | some (.ok bytes) => pure (parseStreamResponse bytes)
+          | some (.error detail) =>
+              recordFailure ctx
+                s!"stream-observation-pending-limit.{row}.transport: {detail}"
+              pure {}
+          | none =>
+              recordFailure ctx s!"stream-observation-pending-limit.{row}.settle_timeout"
+              pure {}
+        else
+          match ← tcpExchangeRawBounded port request 4000 with
+          | some (.ok bytes) => pure (parseStreamResponse bytes)
+          | some (.error detail) =>
+              recordFailure ctx
+                s!"stream-observation-pending-limit.{row}.transport: {detail}"
+              pure {}
+          | none =>
+              recordFailure ctx s!"stream-observation-pending-limit.{row}.settle_timeout"
+              pure {}
+      let label := "stream-observation-pending-limit." ++ row
+      expect ctx (label ++ ".head_present") response.headPresent
+      expectNat ctx (label ++ ".status") 200 response.status
+      expect ctx (label ++ ".chunked")
+        (containsSubstr response.transferEncoding "chunked")
+      expect ctx (label ++ ".decoded_prefix_only") (response.decoded == expectedPrefix)
+      expectNat ctx (label ++ ".decoded_size") 12 response.decoded.size
+      expect ctx (label ++ ".no_terminal_chunk") (!response.terminalChunk)
+      expect ctx (label ++ ".incomplete") (!response.complete)
+      emit s!"stream_observation_pending_{row}_decoded_size"
+        (toString response.decoded.size)
+      emit s!"stream_observation_pending_{row}_terminal_chunk"
+        (toString response.terminalChunk)
+      expectDispatched ctx label before
+      checkUpstreamRequest ctx label (before.2 + 1) body "text/event-stream"
+      let observed ← waitForCondition
+        (do pure ((← records.get).size >= beforeRecords.size + 1)) 400
+      expect ctx (label ++ ".record_observed") observed
+      let afterRecords ← records.get
+      expectNat ctx (label ++ ".record_count_delta") 1
+        (afterRecords.size - beforeRecords.size)
+      match afterRecords.toList.reverse with
+      | record :: _ =>
+          let breach := Llm.Limits.LimitBreach.pendingEventBytes 13 12
+          expect ctx (label ++ ".observation_limit_breach")
+            (record.observation.outcome == .limitBreach breach)
+          expect ctx (label ++ ".delivery_limit_breach")
+            (record.delivery == Delivery.DeliveryOutcome.limitBreach breach)
+          expect ctx (label ++ ".upstream_not_completed") (!record.upstreamCompleted)
+          expectNat ctx (label ++ ".observation_response_bytes") expectedResponseBytes
+            record.observation.responseBytes
+          expect ctx (label ++ ".observation_truncated")
+            (record.observation.observationTruncated == expectedTruncated)
+          emit s!"stream_observation_pending_{row}_record"
+            (deliveryOutcomeText record.delivery ++ ":" ++
+              observationOutcomeText record.observation.outcome)
+          emit s!"stream_observation_pending_{row}_response_bytes"
+            (toString record.observation.responseBytes)
+          emit s!"stream_observation_pending_{row}_truncated"
+            (toString record.observation.observationTruncated)
+          emit s!"stream_observation_pending_{row}_upstream_completed"
+            (toString record.upstreamCompleted)
+      | [] => recordFailure ctx (label ++ ".record_missing")
+      let peerClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 200
+      expect ctx (label ++ ".upstream_peer_closed") peerClosed
+      expectEq ctx (label ++ ".stub_never_ended") "false"
+        (← stubField ctx (before.2 + 1) "stub_ended")
+      emit s!"stream_observation_pending_{row}_peer_closed" (toString peerClosed)
+      setScenario ctx "stream-observation-pending-sibling"
+      let siblingBefore ← snapshot ctx
+      let siblingRecords ← records.get
+      let sibling ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port body)
+      assertStreamSuccess ctx (label ++ ".sibling") sibling siblingFixture
+        (expectedRequestId? := some "synthetic-request-id-observation-sibling")
+      expectDispatched ctx (label ++ ".sibling") siblingBefore
+      checkUpstreamRequest ctx (label ++ ".sibling") (siblingBefore.2 + 1) body
+        "text/event-stream"
+      let siblingRecorded ← waitForCondition
+        (do pure ((← records.get).size >= siblingRecords.size + 1)) 400
+      expect ctx (label ++ ".sibling_recorded") siblingRecorded
+      let finalRecords ← records.get
+      expectNat ctx (label ++ ".sibling_record_delta") 1
+        (finalRecords.size - siblingRecords.size)
+      match finalRecords.toList.reverse with
+      | record :: _ =>
+          expect ctx (label ++ ".sibling_observation_success")
+            (record.observation.outcome == .success)
+          expect ctx (label ++ ".sibling_delivery_delivered")
+            (record.delivery == .delivered)
+          expect ctx (label ++ ".sibling_upstream_completed")
+            record.upstreamCompleted
+          expect ctx (label ++ ".sibling_observation_truncated")
+            record.observation.observationTruncated
+          expectNat ctx (label ++ ".sibling_response_bytes") expectedResponseBytes
+            record.observation.responseBytes
+          expectNat ctx (label ++ ".sibling_sse_events") 0
+            record.observation.sseEvents
+          expect ctx (label ++ ".sibling_usage_unknown")
+            (record.observation.usage.availability == .unknown)
+          emit s!"stream_observation_pending_{row}_sibling_record"
+            (deliveryOutcomeText record.delivery ++ ":" ++
+              observationOutcomeText record.observation.outcome)
+          emit s!"stream_observation_pending_{row}_sibling_truncated"
+            (toString record.observation.observationTruncated)
+          emit s!"stream_observation_pending_{row}_sibling_upstream_completed"
+            (toString record.upstreamCompleted)
+          emit s!"stream_observation_pending_{row}_sibling_response_bytes"
+            (toString record.observation.responseBytes)
+          emit s!"stream_observation_pending_{row}_sibling_sse_events"
+            (toString record.observation.sseEvents)
+          emit s!"stream_observation_pending_{row}_sibling_decoded_size"
+            (toString sibling.decoded.size)
+          emit s!"stream_observation_pending_{row}_sibling_terminal_chunk"
+            (toString sibling.terminalChunk)
+      | [] => recordFailure ctx (label ++ ".sibling_record_missing")
+
+private def scenarioStreamObservationEofUnverified (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let fixture ← bodyFixture ctx "responses/stream_no_completion.sse"
+  let successFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let body ← bodyFixture ctx "stream_true.json"
+  expect ctx "stream-observation-eof-unverified.fixture_size_above_budget"
+    (fixture.size > 8)
+  expect ctx "stream-observation-eof-unverified.done_marker_absent"
+    (!decodedContainsAscii "[DONE]" fixture)
+  expect ctx "stream-observation-eof-unverified.done_marker_detector_control"
+    (decodedContainsAscii "[DONE]" successFixture)
+  withRoute ctx {
+      exchangeDeadlineMs := 5000
+      maxInFlight := 1
+      maxResponseBytes := 1048576
+      streamLimits := { maxResponseBytes := some 8, maxPendingEventBytes := 1048576 }
+      onExchange := some (fun record =>
+        records.modify fun current => current.push record) }
+      fun port => do
+    setScenario ctx "stream-observation-eof-unverified"
+    let before ← snapshot ctx
+    let beforeRecords ← records.get
+    let request := rawRequestAtPort ctx port body
+    let response ←
+      match ← tcpExchangeRawBounded port request 4000 with
+      | some (.ok bytes) => pure (parseStreamResponse bytes)
+      | some (.error detail) =>
+          recordFailure ctx s!"stream-observation-eof-unverified.transport: {detail}"
+          pure {}
+      | none =>
+          recordFailure ctx "stream-observation-eof-unverified.settle_timeout"
+          pure {}
+    let label := "stream-observation-eof-unverified"
+    expect ctx (label ++ ".head_present") response.headPresent
+    expectNat ctx (label ++ ".status") 200 response.status
+    expect ctx (label ++ ".chunked")
+      (containsSubstr response.transferEncoding "chunked")
+    expect ctx (label ++ ".decoded_bytes_equal_stub_sent") (response.decoded == fixture)
+    expectNat ctx (label ++ ".decoded_size") fixture.size response.decoded.size
+    expect ctx (label ++ ".no_terminal_chunk") (!response.terminalChunk)
+    expect ctx (label ++ ".incomplete") (!response.complete)
+    expectDispatched ctx label before
+    checkUpstreamRequest ctx label (before.2 + 1) body "text/event-stream"
+    let observed ← waitForCondition
+      (do pure ((← records.get).size >= beforeRecords.size + 1)) 400
+    expect ctx (label ++ ".record_observed") observed
+    let afterRecords ← records.get
+    expectNat ctx (label ++ ".record_count_delta") 1
+      (afterRecords.size - beforeRecords.size)
+    match afterRecords.toList.reverse with
+    | record :: _ =>
+        expect ctx (label ++ ".observation_truncated_outcome")
+          (record.observation.outcome == .truncated)
+        expect ctx (label ++ ".observation_truncated_flag")
+          record.observation.observationTruncated
+        expect ctx (label ++ ".upstream_not_completed") (!record.upstreamCompleted)
+        expect ctx (label ++ ".delivery_failed")
+          (record.delivery == Delivery.DeliveryOutcome.failed)
+        expectNat ctx (label ++ ".observation_response_bytes") 8
+          record.observation.responseBytes
+        emit "stream_observation_eof_unverified_record"
+          (deliveryOutcomeText record.delivery ++ ":" ++
+            observationOutcomeText record.observation.outcome)
+        emit "stream_observation_eof_unverified_truncated"
+          (toString record.observation.observationTruncated)
+        emit "stream_observation_eof_unverified_upstream_completed"
+          (toString record.upstreamCompleted)
+        emit "stream_observation_eof_unverified_decoded_size"
+          (toString response.decoded.size)
+    | [] => recordFailure ctx (label ++ ".record_missing")
+    IO.sleep 60
+    let settledRecords ← records.get
+    expectNat ctx (label ++ ".record_count_after_settle")
+      (beforeRecords.size + 1) settledRecords.size
+    expectNat ctx (label ++ ".credential_lookup_count_after_settle")
+      (before.1 + 1) (← ctx.lookups.get)
+    expectNat ctx (label ++ ".upstream_request_count_after_settle")
+      (before.2 + 1) (← stubRequestCount ctx)
+
 private def scenarioStreamResponseBound (ctx : CheckState) : IO Unit := do
   ctx.storeMode.set "ok"
   let bound : Nat := 588
   let fixture ← bodyFixture ctx "responses/stream_success.sse"
   let body ← bodyFixture ctx "stream_true.json"
-  let controlOutcome :=
-    let state := Llm.DeepSeek.observeChunk { maxResponseBytes := some 4 }
-      Llm.DeepSeek.observeStart "data: x\n\n".toUTF8
-    Llm.DeepSeek.classifyCleanEnd (Llm.DeepSeek.observeEnd state)
-  expect ctx "stream-response-bound.breach_detector_control"
-    (controlOutcome == .limitBreach (.responseBytes 5 4))
+  expect ctx "stream-response-bound.done_marker_present"
+    (decodedContainsAscii "[DONE]" fixture)
+  expect ctx "stream-response-bound.done_marker_after_bound"
+    (!decodedContainsAscii "[DONE]" (fixture.extract 0 bound))
+  let controlSnap :=
+    Llm.DeepSeek.observeEnd
+      (Llm.DeepSeek.observeChunk
+        { maxPendingEventBytes := 1048576, maxResponseBytes := some bound }
+        Llm.DeepSeek.observeStart fixture)
+  expect ctx "stream-response-bound.observation_truncated_control"
+    controlSnap.observationTruncated
+  expect ctx "stream-response-bound.hard_breach_absent_control"
+    (controlSnap.breach == none)
+  expect ctx "stream-response-bound.verified_done_control" controlSnap.done
+  expect ctx "stream-response-bound.classify_success_control"
+    (Llm.DeepSeek.classifyCleanEnd controlSnap == .success)
+  expectNat ctx "stream-response-bound.observed_bytes_control" bound
+    controlSnap.observedBytes
+  expectNat ctx "stream-response-bound.event_count_control" 2 controlSnap.eventCount
+  expect ctx "stream-response-bound.usage_partial_control"
+    (controlSnap.usage.availability == .partial &&
+      controlSnap.usage.input == .known 11 &&
+      controlSnap.usage.output == .known 7 &&
+      controlSnap.usage.totalReported == .known 18)
   withRoute ctx {
       exchangeDeadlineMs := 5000
       maxInFlight := 1
@@ -2193,6 +2483,7 @@ private def scenarioStreamResponseBound (ctx : CheckState) : IO Unit := do
       let label := "stream-response-bound." ++ row
       assertStreamSuccess ctx label response fixture
         (expectedRequestId? := some "synthetic-request-id-stream")
+      expect ctx (label ++ ".full_bytes_delivered") (response.decoded == fixture)
       expectDispatched ctx label before
       checkUpstreamRequest ctx label (before.2 + 1) body "text/event-stream"
       let observed ← waitForCondition
@@ -2203,13 +2494,14 @@ private def scenarioStreamResponseBound (ctx : CheckState) : IO Unit := do
         (afterRecords.size - beforeRecords.size)
       match afterRecords.toList.reverse with
       | record :: _ =>
-          let breach := Llm.Limits.LimitBreach.responseBytes (bound + 1) bound
-          expect ctx (label ++ ".observation_response_breach")
-            (record.observation.outcome == .limitBreach breach)
+          expect ctx (label ++ ".observation_success")
+            (record.observation.outcome == .success)
+          expect ctx (label ++ ".observation_truncated")
+            record.observation.observationTruncated
           expect ctx (label ++ ".delivery_delivered")
             (record.delivery == .delivered)
-          expect ctx (label ++ ".upstream_not_completed")
-            (!record.upstreamCompleted)
+          expect ctx (label ++ ".upstream_completed")
+            record.upstreamCompleted
           expectNat ctx (label ++ ".observation_response_bytes") bound
             record.observation.responseBytes
           expectNat ctx (label ++ ".sse_events") 2 record.observation.sseEvents
@@ -2221,8 +2513,15 @@ private def scenarioStreamResponseBound (ctx : CheckState) : IO Unit := do
             (record.observation.usage.output == .known 7)
           expect ctx (label ++ ".usage_total_known")
             (record.observation.usage.totalReported == .known 18)
-          expect ctx (label ++ ".bytes_not_truncated")
-            (response.decoded == fixture)
+          emit s!"stream_response_bound_{row}_record"
+            (deliveryOutcomeText record.delivery ++ ":" ++
+              observationOutcomeText record.observation.outcome)
+          emit s!"stream_response_bound_{row}_truncated"
+            (toString record.observation.observationTruncated)
+          emit s!"stream_response_bound_{row}_upstream_completed"
+            (toString record.upstreamCompleted)
+          emit s!"stream_response_bound_{row}_response_bytes"
+            (toString record.observation.responseBytes)
       | [] => recordFailure ctx (label ++ ".record_missing")
 
 private def scenarioStreamEarlyClose (ctx : CheckState) : IO Unit := do
@@ -2723,6 +3022,8 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "stream-sibling-isolation" => scenarioStreamSiblingIsolation ctx
   | "stream-late-claim" => scenarioStreamLateClaim ctx
   | "stream-pending-limit" => scenarioStreamPendingLimit ctx
+  | "stream-observation-pending-limit" => scenarioStreamObservationPendingLimit ctx
+  | "stream-observation-eof-unverified" => scenarioStreamObservationEofUnverified ctx
   | "stream-response-bound" => scenarioStreamResponseBound ctx
   | "stream-early-close" => scenarioStreamEarlyClose ctx
   | "stream-delivery-distinction" => scenarioStreamDeliveryDistinction ctx
@@ -2757,7 +3058,8 @@ private def individualScenarios : List String := [
   "capacity",
   "stream-parity", "stream-tool-fragments", "stream-precommit-errors",
   "stream-sibling-isolation", "stream-late-claim",
-  "stream-pending-limit", "stream-response-bound", "stream-early-close",
+  "stream-pending-limit", "stream-observation-pending-limit",
+  "stream-observation-eof-unverified", "stream-response-bound", "stream-early-close",
   "stream-delivery-distinction", "stream-deadline-races"
 ]
 
@@ -2793,6 +3095,7 @@ private def expandScenario (name : String) : List String :=
   | "body-deadline" => ["body-read-deadline-stalled", "body-read-deadline-control"]
   | "streaming" => ["stream-parity", "stream-tool-fragments", "stream-precommit-errors",
       "stream-sibling-isolation", "stream-late-claim", "stream-pending-limit",
+      "stream-observation-pending-limit", "stream-observation-eof-unverified",
       "stream-response-bound", "stream-early-close", "stream-delivery-distinction",
       "stream-deadline-races"]
   | "all" => individualScenarios

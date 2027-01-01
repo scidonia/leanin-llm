@@ -32,10 +32,14 @@ pinned server's `.streaming` plan with the positive response header allowlist an
 chunked framing. A pre-commit failure returns the same closed sanitised provider-shaped finite
 error as the finite route with no streaming commitment. On a `200` streaming head the opened
 exchange is deposited in the per-exchange `Handoff` owner; the producer claims it once, forwards
-each native upstream chunk unchanged to the response sink, calls `sink.end` on a clean upstream
-end, and throws on any failure so the pinned contained failure path closes without a synthetic
-terminal chunk. The pinned `onBodyFailure` stays a no-op because it carries no exchange identity;
-each pending handoff expires independently.
+each native upstream chunk unchanged to the response sink, and writes the clean downstream
+terminator (`sink.end`) only when the terminal observation outcome is `.success`, meaning the
+client verified the provider completion marker on a clean upstream end. A hard pending-event
+breach writes only the accepted framed prefix and then fails with no terminal chunk, and a clean
+upstream HTTP end without a verified provider completion marker (including one after the
+observation-only response budget ran out) also fails without a terminal chunk so the pinned
+contained failure path closes the response incomplete. The pinned `onBodyFailure` stays a no-op
+because it carries no exchange identity; each pending handoff expires independently.
 -/
 
 namespace LlmGatewayLeanin
@@ -198,7 +202,7 @@ private partial def deliverClaimed (runner : Exchange.Runner) (entry : Handoff.E
         | .ok none =>
             let observation ← Exchange.Runner.result runner entry.handle
             match observation.outcome with
-            | .success | .limitBreach (.responseBytes _ _) =>
+            | .success =>
                 LeanIn.Runtime.Pinned.liftIO (ending.set true)
                 match ← sink.status with
                 | .closed =>

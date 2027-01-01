@@ -28,8 +28,11 @@ and the client performs its own one terminal cleanup. The streaming path opens o
 handle on the runner executor and hands it to the gateway's per-exchange `Handoff` owner once the
 upstream head is known. A background reaper and lazy claim/shutdown paths expire only their own
 pending entries, cancel and reap the exchange once, release the permit once and emit the single
-payload-free exchange record. Exchange failures map to the closed sanitised gateway rows:
-credential-store failures to `provider_credential_failed`, deadlines to
+payload-free exchange record. The record sets `upstreamCompleted` to `true` only when the terminal
+observation outcome is `.success` after verified provider completion; an unverified clean upstream
+end records one terminal record with `upstreamCompleted == false`, and observation truncation is
+exposed separately on the record's `observation`. Exchange failures map to the closed sanitised
+gateway rows: credential-store failures to `provider_credential_failed`, deadlines to
 `upstream_deadline_exceeded`, and every other failure to `upstream_failed`. A finite provider error
 at a safe 4xx/5xx status other than 401/403 preserves only that status and a bounded safe
 provider code-or-type, upstream 401/403 map to the gateway-side `upstream_credential_failed` row,

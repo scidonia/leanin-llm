@@ -29,15 +29,19 @@ stream and standalone. The head is separately awaitable from opening, body chunk
 unchanged in order and folded once through the core SSE observer in stream mode, and a complete
 finite body is classified by the pure core's `Llm.DeepSeek.classifyFinite`.
 
-Stream cap semantics: `StreamLimits.maxPendingEventBytes` is a hard exchange limit. When a chunk
-crosses it, the observer progress API gives the accepted leading bytes strictly before the first
-offending byte; the exchange settles `.limitBreach` promptly without waiting for EOF, releases
-upstream once through cleanup, retains earlier usage facts in the terminal observation, delivers
-that valid prefix (then every later `next` returns the terminal error), and never delivers the
-offending byte or any later byte. `StreamLimits.maxResponseBytes` is deliberately
-observation-only: native bytes continue to be delivered unchanged, the observer retains the
-breach, and clean end promotes it to `.limitBreach`. `ClientConfig.maxResponseBytes` and
-`finiteMaxResponseBytes` are transport-level body bounds distinct from `StreamLimits`.
+Stream cap semantics: `StreamLimits.maxPendingEventBytes` is a hard exchange limit that stays
+active after optional observation stops. When a chunk crosses it, the observer progress API gives
+the accepted leading framed bytes strictly before the first offending byte, including bytes
+accepted after observation truncation; the exchange settles `.limitBreach` promptly without
+waiting for EOF, releases upstream once through cleanup, retains earlier usage facts and the
+observation-truncation fact in the terminal observation, delivers that valid prefix (then every
+later `next` returns the terminal error), and never delivers the offending byte or any later byte.
+`StreamLimits.maxResponseBytes` is deliberately observation-only: native bytes continue to be
+delivered unchanged, exceeding it stops optional event dispatch and JSON/usage observation while
+lightweight framing and the hard pending-event limit continue, and clean end classifies by
+verified `[DONE]` completion (or truncation without it) while exposing observation truncation
+separately on the observation. `ClientConfig.maxResponseBytes` and `finiteMaxResponseBytes` are
+transport-level body bounds distinct from `StreamLimits`.
 -/
 
 namespace LlmClientLeanin

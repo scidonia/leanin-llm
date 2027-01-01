@@ -210,7 +210,7 @@ def expectedContractNames : List String :=
   ["c1.contract.md", "c2.contract.md", "c3.contract.md", "c4.contract.md",
    "c5.contract.md", "c6.contract.md", "c7.contract.md", "c8.contract.md",
    "c9.contract.md", "c10.contract.md", "c11.contract.md", "c12.contract.md",
-   "c13.contract.md"]
+   "c13.contract.md", "c14.contract.md"]
   ++ ["C1", "C2"].flatMap (fun p =>
       "abcde".toList.map (fun c => p ++ String.ofList [c] ++ ".lean"))
   ++ ["C3"].flatMap (fun p =>
@@ -223,7 +223,8 @@ def expectedContractNames : List String :=
       "abcdef".toList.map (fun c => p ++ String.ofList [c] ++ ".lean"))
   ++ ["C9"].flatMap (fun p =>
       "abcdefghi".toList.map (fun c => p ++ String.ofList [c] ++ ".lean"))
-  ++ ["C10a.lean", "C11a.lean", "C12a.lean", "C12b.lean", "C13a.lean"]
+  ++ ["C10a.lean", "C11a.lean", "C12a.lean", "C12b.lean", "C13a.lean",
+      "C14a.lean", "C14b.lean"]
 
 def expectedScenarioNames : List String := [
   "json_check.lean",

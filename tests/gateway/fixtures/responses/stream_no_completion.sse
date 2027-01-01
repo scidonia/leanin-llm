@@ -1,0 +1,4 @@
+data: {"id":"chatcmpl-syn-no-done","object":"chat.completion.chunk","created":1700000103,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"synthetic without completion marker"}}]}
+
+data: {"id":"chatcmpl-syn-no-done","object":"chat.completion.chunk","created":1700000103,"model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
+

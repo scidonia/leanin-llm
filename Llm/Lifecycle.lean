@@ -121,7 +121,9 @@ end AttemptState
 
 /-- A terminal observation of one attempt: provider, operation, models, deployment id, usage
 role, outcome, retained usage facts, optional cost estimate, SSE event count, trailing-usage
-flag and response byte count. It carries no request or response body, header, URL or credential. -/
+flag, response byte count and whether optional observation was truncated. Observation truncation
+is carried separately from the terminal outcome. It carries no request or response body,
+header, URL or credential. -/
 structure Observation where
   provider : ProviderId
   operation : Operation
@@ -135,6 +137,7 @@ structure Observation where
   sseEvents : Nat
   trailingUsage : Bool
   responseBytes : Nat
+  observationTruncated : Bool
 deriving DecidableEq, Repr
 
 namespace Observation
@@ -163,6 +166,7 @@ def ofAttempt
     sseEvents := snapshot.eventCount
     trailingUsage := snapshot.trailingUsage
     responseBytes := snapshot.observedBytes
+    observationTruncated := snapshot.observationTruncated
   }
 
 end Observation
