@@ -4,6 +4,7 @@ import Llm.Usage
 import Llm.Lifecycle
 import Llm.DeepSeek.Snapshot
 import Llm.DeepSeek.Sse
+import Llm.DeepSeek.UsageFacts
 
 /-!
 # `Llm.DeepSeek.Observe`
@@ -59,106 +60,28 @@ private def observeStateImpl (state : ObserveState) : ObserveStateImpl := by
 def observeStart : ObserveState :=
   mkObserveState {}
 
-private def maxErrorFieldChars : Nat := 256
-
-private def boundedString (value : String) : String :=
-  String.ofList (value.toList.take maxErrorFieldChars)
-
-private def isAsciiDigit (c : Char) : Bool :=
-  let n := c.toNat
-  48 ≤ n && n ≤ 57
-
-private def natOfJson? : JsonNode → Option Nat
-  | .number lexeme =>
-      if lexeme.isEmpty || !lexeme.toList.all isAsciiDigit then
-        none
-      else
-        some (lexeme.toList.foldl (fun acc c => acc * 10 + (c.toNat - 48)) 0)
-  | _ => none
-
-private def countOfJson? (node : Option JsonNode) : Count :=
-  match node with
-  | some n =>
-      match natOfJson? n with
-      | some value => .known value
-      | none => .missing
-  | none => .missing
-
-private def findMember (name : String) (members : List (String × JsonNode)) :
-    Option JsonNode :=
-  match members.find? (fun (key, _) => key == name) with
-  | some (_, value) => some value
-  | none => none
-
-private def parseUsageObject (members : List (String × JsonNode)) : UsageReport :=
-  let input := countOfJson? (findMember "prompt_tokens" members)
-  let output := countOfJson? (findMember "completion_tokens" members)
-  let totalReported := countOfJson? (findMember "total_tokens" members)
-  let cacheRead := countOfJson? (findMember "prompt_cache_hit_tokens" members)
-  let reasoning :=
-    match findMember "completion_tokens_details" members with
-    | some (.object details) => countOfJson? (findMember "reasoning_tokens" details)
-    | _ => .missing
-  let nativeExtras :=
-    match findMember "prompt_cache_miss_tokens" members with
-    | some node =>
-        match natOfJson? node with
-        | some value => [("prompt_cache_miss_tokens", value)]
-        | none => []
-    | none => []
-  {
-    availability := .unknown
-    input := input
-    output := output
-    totalReported := totalReported
-    cacheRead := cacheRead
-    cacheWrite := .missing
-    reasoning := reasoning
-    nativeExtras := nativeExtras
-  }
-
 private def hasEmptyChoices (members : List (String × JsonNode)) : Bool :=
   match findMember "choices" members with
   | none => true
   | some (.array []) => true
   | some _ => false
 
-private def latestFinishReason (members : List (String × JsonNode))
-    (current : Option String) : Option String :=
-  match findMember "choices" members with
-  | some (.array items) =>
-      items.foldl (fun acc item =>
-        match item with
-        | .object choice =>
-            match findMember "finish_reason" choice with
-            | some (.string value) => some value
-            | _ => acc
-        | _ => acc) current
-  | _ => current
-
 private def processChunkObject (facts : ObserveFacts)
     (members : List (String × JsonNode)) : ObserveFacts :=
   let facts1 := { facts with jsonEventCount := facts.jsonEventCount + 1 }
   let facts2 :=
-    match findMember "model" members with
-    | some (.string model) => { facts1 with observedModel := some model }
-    | _ => facts1
+    match observedModelOf members with
+    | some model => { facts1 with observedModel := some model }
+    | none => facts1
   let facts3 := { facts2 with finishReason := latestFinishReason members facts2.finishReason }
   let facts4 :=
     match findMember "error" members with
     | some (.object errorMembers) =>
-        let errorType :=
-          match findMember "type" errorMembers with
-          | some (.string value) => some (boundedString value)
-          | _ => facts3.errorEventType
-        let errorCode :=
-          match findMember "code" errorMembers with
-          | some (.string value) => some (boundedString value)
-          | _ => facts3.errorEventCode
+        let fields := extractErrorFields errorMembers facts3.errorEventType facts3.errorEventCode
         { facts3 with
           sawErrorEvent := true,
-          errorEventType := errorType,
-          errorEventCode := errorCode }
+          errorEventType := fields.errorType,
+          errorEventCode := fields.errorCode }
     | _ => facts3
   match findMember "usage" members with
   | some (.object usageMembers) =>
