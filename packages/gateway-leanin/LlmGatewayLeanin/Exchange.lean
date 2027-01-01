@@ -8,6 +8,7 @@ import LeanIn.Task.Sync
 import Std.Sync.Mutex
 import LlmClientLeanin
 import Llm.DeepSeek
+import Llm.Instrumentation
 import LlmGatewayLeanin.Config
 import LlmGatewayLeanin.Error
 import LlmGatewayLeanin.Delivery
@@ -98,6 +99,7 @@ structure Runner where
   clock : LeanIn.Runtime.Clock
   handoff : Handoff.HandoffOwner
   observer : Delivery.ExchangeObserver
+  lifecycleHooks : Llm.Instrumentation.Hooks
   reaperStop : IO.Ref Bool
   reaperTask : IO.Ref (Option (_root_.Task (Except IO.Error Unit)))
 
@@ -153,19 +155,35 @@ def emitRecordOnly (runner : Runner) (exchangeId : Nat)
     (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit :=
   emitRecord runner exchangeId observation delivery
 
-/-- Release the permit once and emit the terminal record for an exchange that was never deposited
-or whose handoff entry was already removed by a reap. -/
-private def finalizeRemoved (runner : Runner) (exchangeId : Nat)
+/-- Map a post-deposit delivery outcome to the closed gateway ingress-end outcome for a streaming
+exchange. -/
+def ingressOutcomeOfDelivery : Delivery.DeliveryOutcome → Llm.Instrumentation.IngressOutcome
+  | .delivered => .completed
+  | .closedEarly => .closedEarly
+  | .limitBreach _ => .limitBreach
+  | .deadline => .deadline
+  | .notRun => .cancelled
+  | .preCommitError | .failed => .failed
+
+/-- Release the permit once, emit the terminal record and end the gateway ingress boundary once
+for an exchange removed from the handoff owner or an exchange that was never deposited. The
+ingress handle travels with the removed entry, so a repeated finalize or reap cannot end it a
+second time. -/
+private def finalizeRemoved (runner : Runner)
+    (ingressHandle : Llm.Instrumentation.IngressHandle) (exchangeId : Nat)
     (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit := do
   release runner
   emitRecord runner exchangeId observation delivery
+  Llm.Instrumentation.Hooks.runIngressEnd runner.lifecycleHooks ingressHandle
+    { outcome := ingressOutcomeOfDelivery delivery, mode := some .stream }
 
-/-- Remove an active claimed entry, release its permit once and emit its terminal record. A
-repeated finalize or a finalize after shutdown reap is a no-op. -/
+/-- Remove an active claimed entry, release its permit once, emit its terminal record and end its
+gateway ingress boundary. Only the first remove-and-finalize wins; a repeated finalize or a
+finalize after shutdown reap is a no-op. -/
 def finalizeClaimed (runner : Runner) (handoffId : Handoff.HandoffId) (exchangeId : Nat)
     (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit := do
   match ← Handoff.finish runner.handoff handoffId with
-  | some _ => finalizeRemoved runner exchangeId observation delivery
+  | some entry => finalizeRemoved runner entry.ingressHandle exchangeId observation delivery
   | none => pure ()
 
 /-- Remove an active entry and release its permit without a record when no observation could be
@@ -179,7 +197,8 @@ private def reapEntryAsync (runner : Runner) (entry : Handoff.Entry)
     (delivery : Delivery.DeliveryOutcome) : LeanIn.Task.Async Unit := do
   let _ ← LlmClientLeanin.ExchangeHandle.cancel entry.handle
   let observation ← LlmClientLeanin.ExchangeHandle.result entry.handle
-  LeanIn.Task.Async.ofIO (finalizeRemoved runner entry.exchangeId observation delivery)
+  LeanIn.Task.Async.ofIO
+    (finalizeRemoved runner entry.ingressHandle entry.exchangeId observation delivery)
 
 private def spawnReapAsync (runner : Runner) (entry : Handoff.Entry)
     (delivery : Delivery.DeliveryOutcome) : IO Unit := do
@@ -294,6 +313,7 @@ def new (config : GatewayConfig) : IO Runner := do
     maxResponseBytes := config.maxResponseBytes
     credentialStore := safeCredentialStore config
     hooks := config.hooks
+    lifecycleHooks := config.lifecycleHooks
     clock := config.clock
     caFile := config.caFile
     serverName := config.serverName
@@ -316,6 +336,7 @@ def new (config : GatewayConfig) : IO Runner := do
     clock := config.clock
     handoff := handoff
     observer := config.onExchange
+    lifecycleHooks := config.lifecycleHooks
     reaperStop := reaperStop
     reaperTask := reaperTaskRef
   }
@@ -358,7 +379,8 @@ def shutdown (runner : Runner) : IO Unit := do
 /-- Reserve a permit, submit exactly one finite exchange job to the runner executor, and await
 its single terminal result on the calling pinned lane. A capacity refusal or spawn failure makes
 no credential lookup and no provider call. -/
-def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
+def exchange (runner : Runner) (input : Llm.Request.RequestInput)
+    (parentIngress : Option Llm.Instrumentation.IngressHandle := none) :
     LeanIn.Runtime.Pinned (Except GatewayError LlmClientLeanin.FiniteResult) := do
   let reserved ← LeanIn.Runtime.Pinned.liftIO (tryReserve runner)
   if !reserved then
@@ -373,7 +395,7 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
     let job : LeanIn.Task.Async Unit := do
       let body : LeanIn.Task.Async Unit := do
         let result ← LlmClientLeanin.Client.runFinite runner.client input
-          { deadlineMs := some deadlineMs }
+          { deadlineMs := some deadlineMs, parentIngress := parentIngress }
         let mapped : Except GatewayError LlmClientLeanin.FiniteResult :=
           match result with
           | .ok finite => .ok finite
@@ -460,7 +482,8 @@ def reapExpiredClaim (runner : Runner) (entry : Handoff.Entry)
     (delivery : Delivery.DeliveryOutcome) : LeanIn.Runtime.Pinned Unit := do
   cancel runner entry.handle
   let observation ← result runner entry.handle
-  LeanIn.Runtime.Pinned.liftIO (finalizeRemoved runner entry.exchangeId observation delivery)
+  LeanIn.Runtime.Pinned.liftIO
+    (finalizeRemoved runner entry.ingressHandle entry.exchangeId observation delivery)
 
 end Runner
 

@@ -301,6 +301,66 @@ function handleRequest(socket, request) {
     sendStream(socket).catch(() => socket.destroy());
     return;
   }
+  if (scenario === "record-stream" || scenario === "record-limit-breach") {
+    sendStream(socket).catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "record-concurrent") {
+    if (request.body.toString("utf8").includes('"stream":true')) {
+      sendStream(socket).catch(() => socket.destroy());
+    } else {
+      sendSimple(socket, 200, "application/json", finiteResponse);
+    }
+    return;
+  }
+  if (scenario === "record-cancel-opening" || scenario === "record-tls-failure") {
+    return;
+  }
+  if (scenario === "record-early-scope-exit") {
+    sendHeadAndChunk(socket);
+    return;
+  }
+  if (scenario === "record-deadline") {
+    if (number === 1) return;
+    sendSimple(socket, 200, "application/json", finiteResponse);
+    return;
+  }
+  if (scenario === "record-malformed-failure") {
+    sendSimple(socket, 200, "application/json", finiteInvalidResponse);
+    return;
+  }
+  if (scenario === "record-parent-ingress") {
+    if (number === 1) {
+      sendSimple(socket, 200, "application/json", finiteResponse);
+    } else {
+      sendStream(socket).catch(() => socket.destroy());
+    }
+    return;
+  }
+  if (scenario === "record-noop-parity") {
+    if (number <= 2) {
+      sendSimple(socket, 200, "application/json", finiteResponse);
+    } else {
+      sendStream(socket).catch(() => socket.destroy());
+    }
+    return;
+  }
+  if (scenario === "record-payload-free") {
+    if (number === 1) {
+      sendSimple(socket, 200, "application/json", finiteResponse);
+    } else {
+      sendStream(socket).catch(() => socket.destroy());
+    }
+    return;
+  }
+  if (scenario === "record-containment") {
+    if (number <= 6) {
+      sendSimple(socket, 200, "application/json", finiteResponse);
+    } else {
+      sendStream(socket).catch(() => socket.destroy());
+    }
+    return;
+  }
   if (scenario === "one-post") {
     if (number === 1) {
       sendSimple(socket, 503, "application/json", errorResponse);

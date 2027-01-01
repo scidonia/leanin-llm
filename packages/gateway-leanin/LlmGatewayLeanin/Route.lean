@@ -7,6 +7,7 @@ import LeanIn.Task.Basic
 import Llm.Lifecycle
 import Llm.Request
 import Llm.Deployment
+import Llm.Instrumentation
 import LlmGatewayLeanin.Config
 import LlmGatewayLeanin.Error
 import LlmGatewayLeanin.Delivery
@@ -119,6 +120,41 @@ private def mapHeadStatusError (status : Nat) (body : ByteArray)
       | .providerError none _ => providerErrorForStatus status body
       | _ => .upstreamFailed
   | none => providerErrorForStatus status body
+
+/-- Map a gateway error observed before delivery to the closed ingress-end outcome. -/
+private def gatewayIngressOutcome : GatewayError → Llm.Instrumentation.IngressOutcome
+  | .upstreamDeadlineExceeded => .deadline
+  | _ => .failed
+
+/-- Map a finite exchange result and its mapped response outcome to the closed ingress-end
+outcome: an accepted response is `completed`, a deadline `deadline`, a cancellation `cancelled`,
+and any other gateway error `failed`. -/
+private def finiteIngressOutcome
+    (result : Except GatewayError LlmClientLeanin.FiniteResult) :
+    Llm.Instrumentation.IngressOutcome :=
+  match result with
+  | .error error => gatewayIngressOutcome error
+  | .ok finite =>
+      match finite.observation.outcome with
+      | .deadline => .deadline
+      | .cancelled => .cancelled
+      | .success =>
+          match Exchange.mapFiniteResult finite with
+          | .ok _ => .completed
+          | .error _ => .failed
+      | _ => .failed
+
+/-- Map a pre-commit streaming failure's mapped error and optional terminal observation to the
+closed ingress-end outcome: a deadline observation or error is `deadline`, otherwise `failed`. -/
+private def preCommitIngressOutcome (error : GatewayError)
+    (observation? : Option Llm.Lifecycle.Observation) :
+    Llm.Instrumentation.IngressOutcome :=
+  match observation? with
+  | some observation =>
+      match observation.outcome with
+      | .deadline => .deadline
+      | _ => gatewayIngressOutcome error
+  | none => gatewayIngressOutcome error
 
 private def mapNonSse200Error (observation? : Option Llm.Lifecycle.Observation) : GatewayError :=
   match observation? with
@@ -254,29 +290,41 @@ private def streamProducer (runner : Exchange.Runner) (handoffId : Handoff.Hando
   | .claimed entry =>
       deliverClaimed runner entry sink
 
-private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInput) :
+private def handleStreaming (ctx : RouteContext)
+    (ingressHandle : Llm.Instrumentation.IngressHandle)
+    (input : Llm.Request.RequestInput) :
     LeanIn.Runtime.Pinned HttpServerLeanin.ResponsePlan := do
   let config := ctx.config
+  let hooks := config.lifecycleHooks
   let runner := ctx.runner
   let startNs ← LeanIn.Runtime.Pinned.liftIO config.clock.now
   let deadlineNs := startNs + config.exchangeDeadlineMs * 1000000
   let reserved ← LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.tryReserve runner)
   if !reserved then
+    LeanIn.Runtime.Pinned.liftIO
+      (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+        { outcome := .failed, mode := some .stream })
     pure (errorPlan .upstreamFailed)
   else do
     match ← LeanIn.Runtime.Pinned.liftIO (Handoff.reserve runner.handoff) with
     | none =>
         LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+        LeanIn.Runtime.Pinned.liftIO
+          (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+            { outcome := .failed, mode := some .stream })
         pure (errorPlan .upstreamFailed)
     | some handoffId =>
         let exchangeId ← LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.nextExchangeId runner)
         let nowNs ← LeanIn.Runtime.Pinned.liftIO config.clock.now
         let remainingMs := if deadlineNs > nowNs then (deadlineNs - nowNs) / 1000000 else 0
         match ← Exchange.Runner.openStreaming runner input
-            { deadlineMs := some remainingMs } with
+            { deadlineMs := some remainingMs, parentIngress := some ingressHandle } with
         | .error error =>
             LeanIn.Runtime.Pinned.liftIO (Handoff.cancelReservation runner.handoff handoffId)
             LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+            LeanIn.Runtime.Pinned.liftIO
+              (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+                { outcome := gatewayIngressOutcome error, mode := some .stream })
             pure (errorPlan error)
         | .ok handle =>
             match ← Exchange.Runner.awaitHead runner handle with
@@ -292,7 +340,12 @@ private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInp
                     LeanIn.Runtime.Pinned.liftIO
                       (Exchange.Runner.emitRecordOnly runner exchangeId observation delivery)
                 | none => pure ()
-                pure (errorPlan (Exchange.mapClientError error))
+                let mapped := Exchange.mapClientError error
+                LeanIn.Runtime.Pinned.liftIO
+                  (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+                    { outcome := preCommitIngressOutcome mapped observation?
+                      mode := some .stream })
+                pure (errorPlan mapped)
             | .ok head =>
                 if head.status != 200 then
                     let body ← drainStreamPinned runner handle config.maxResponseBytes ByteArray.empty
@@ -307,6 +360,10 @@ private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInp
                             .preCommitError)
                     | none => pure ()
                     let mapped := mapHeadStatusError head.status body observation?
+                    LeanIn.Runtime.Pinned.liftIO
+                      (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+                        { outcome := preCommitIngressOutcome mapped observation?
+                          mode := some .stream })
                     pure (errorPlanWithHeaders mapped (some head.headers))
                 else if !isValidStreamHead head.headers then
                     let _ ← drainStreamPinned runner handle config.maxResponseBytes ByteArray.empty
@@ -320,11 +377,15 @@ private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInp
                           (Exchange.Runner.emitRecordOnly runner exchangeId observation
                             .preCommitError)
                     | none => pure ()
-                    pure (errorPlanWithHeaders (mapNonSse200Error observation?)
-                      (some head.headers))
+                    let mapped := mapNonSse200Error observation?
+                    LeanIn.Runtime.Pinned.liftIO
+                      (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+                        { outcome := preCommitIngressOutcome mapped observation?
+                          mode := some .stream })
+                    pure (errorPlanWithHeaders mapped (some head.headers))
                 else do
                     let deposited ← LeanIn.Runtime.Pinned.liftIO
-                      (Handoff.deposit runner.handoff handoffId exchangeId handle)
+                      (Handoff.deposit runner.handoff handoffId exchangeId handle ingressHandle)
                     if !deposited then
                         let observation? ← Exchange.Runner.observationOf runner handle
                         LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
@@ -334,6 +395,10 @@ private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInp
                               (Exchange.Runner.emitRecordOnly runner exchangeId observation
                                 .preCommitError)
                         | none => pure ()
+                        LeanIn.Runtime.Pinned.liftIO
+                          (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+                            { outcome := preCommitIngressOutcome .upstreamFailed observation?
+                              mode := some .stream })
                         pure (errorPlanWithHeaders .upstreamFailed (some head.headers))
                     else do
                         LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.reapExpiredAsync runner)
@@ -350,14 +415,29 @@ private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInp
 private def handleRequest (ctx : RouteContext)
     (request : HttpServerLeanin.PinnedStreamingRequest) :
     LeanIn.Runtime.Pinned HttpServerLeanin.ResponsePlan := do
+  let hooks := ctx.config.lifecycleHooks
+  let ingressHandle ← LeanIn.Runtime.Pinned.liftIO
+    (Llm.Instrumentation.Hooks.runIngressStart hooks { surface := .gateway })
   match Policy.checkHead ctx.config request.head with
-  | .error error => pure (errorPlan error)
+  | .error error =>
+      LeanIn.Runtime.Pinned.liftIO
+        (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+          { outcome := .refused, mode := none })
+      pure (errorPlan error)
   | .ok () =>
       match ← Body.readBounded request.body ctx.config.requestLimits.maxBodyBytes with
-      | .error bodyError => pure (errorPlan (Body.toGatewayError bodyError))
+      | .error bodyError =>
+          LeanIn.Runtime.Pinned.liftIO
+            (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+              { outcome := .refused, mode := none })
+          pure (errorPlan (Body.toGatewayError bodyError))
       | .ok bodyBytes =>
           match Policy.admitAndPlan ctx.config bodyBytes with
-          | .error error => pure (errorPlan error)
+          | .error error =>
+              LeanIn.Runtime.Pinned.liftIO
+                (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+                  { outcome := .refused, mode := none })
+              pure (errorPlan error)
           | .ok plan =>
               let input : Llm.Request.RequestInput := {
                 provider := Llm.Deployment.ProviderId.deepSeek
@@ -367,10 +447,13 @@ private def handleRequest (ctx : RouteContext)
               }
               match Llm.DeepSeek.mode plan with
               | .finite =>
-                  let result ← Exchange.Runner.exchange ctx.runner input
+                  let result ← Exchange.Runner.exchange ctx.runner input (some ingressHandle)
+                  LeanIn.Runtime.Pinned.liftIO
+                    (Llm.Instrumentation.Hooks.runIngressEnd hooks ingressHandle
+                      { outcome := finiteIngressOutcome result, mode := some .finite })
                   pure (resultPlan result)
               | .stream =>
-                  handleStreaming ctx input
+                  handleStreaming ctx ingressHandle input
 
 private def handler (_ctx : RouteContext) :
     HttpServerLeanin.PinnedResponsePlanHandler RouteContext :=

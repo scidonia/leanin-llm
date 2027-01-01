@@ -1,4 +1,5 @@
 import LeanIn.Runtime.Clock
+import Llm.Instrumentation
 import LlmClientLeanin
 import Std.Sync.Mutex
 
@@ -36,6 +37,8 @@ structure Entry where
   exchangeId : Nat
   /-- The direct client exchange handle owned across the handoff. -/
   handle : LlmClientLeanin.ExchangeHandle
+  /-- The gateway ingress boundary handle owned by the depositing request. -/
+  ingressHandle : Llm.Instrumentation.IngressHandle
   /-- Whether the entry is pending producer entry or claimed. -/
   phase : Phase
   /-- The absolute expiry on the configured clock, in nanoseconds. -/
@@ -98,7 +101,8 @@ def cancelReservation (owner : HandoffOwner) (id : HandoffId) : IO Unit :=
 /-- Deposit the opened exchange under `id`, recording its absolute expiry from the configured
 clock. Returns `false` when the reservation is unknown or the owner stopped accepting work. -/
 def deposit (owner : HandoffOwner) (id : HandoffId) (exchangeId : Nat)
-    (handle : LlmClientLeanin.ExchangeHandle) : IO Bool := do
+    (handle : LlmClientLeanin.ExchangeHandle)
+    (ingressHandle : Llm.Instrumentation.IngressHandle) : IO Bool := do
   let now ← owner.clock.now
   let expiryNs := now + owner.handoffDeadlineMs * 1000000
   owner.state.atomically do
@@ -115,6 +119,7 @@ def deposit (owner : HandoffOwner) (id : HandoffId) (exchangeId : Nat)
           id := id
           exchangeId := exchangeId
           handle := handle
+          ingressHandle := ingressHandle
           phase := .pending
           expiryNs := expiryNs
         }

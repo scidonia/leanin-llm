@@ -4,6 +4,7 @@ import LeanIn.Runtime.Basic
 import LeanIn.Task.Basic
 import Llm.DeepSeek
 import Llm.Deployment
+import Llm.Instrumentation
 import Llm.Request
 import LlmClientLeanin.Error
 import LlmClientLeanin.Config
@@ -17,8 +18,11 @@ The owner-bound client value and its exchange entry points. A client holds only 
 executor and the trusted `ClientConfig`; no connection, credential or mutable exchange state is
 shared between exchanges. `openExchange` admits, plans, looks up the credential exactly once at
 dispatch, builds a fresh upstream request, converts it with `Wire` and starts one exchange with
-its own fresh standalone and controls. `runFinite` reads a bounded finite response to its one
-terminal observation, and `withExchange` brackets a streaming exchange with cancellation.
+its own fresh standalone and controls. Unless the options carry a caller-owned parent ingress
+handle, `openExchange` starts a client ingress boundary at entry and ends it as refused on any
+pre-dispatch error, or hands it to the exchange for its terminal end. `runFinite` reads a bounded
+finite response to its one terminal observation, and `withExchange` brackets a streaming exchange
+with cancellation.
 -/
 
 namespace LlmClientLeanin
@@ -45,35 +49,68 @@ def new {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : ClientCon
     Client cap :=
   mkClient { executor := executor, config := config }
 
-/-- Open one exchange: admit, plan, look up the credential once at dispatch, build a fresh
-upstream request, convert it to `Http.Request` and start one exchange with fresh per-exchange
-controls. -/
+/-- End an owned direct-client ingress boundary as refused on a pre-dispatch error return. When
+the caller supplied the parent ingress handle, the client owns no ingress boundary and ends
+nothing. -/
+private def endRefusedIngress (config : ClientConfig)
+    (ingressHandle : Llm.Instrumentation.IngressHandle) (ownsIngress : Bool) :
+    LeanIn.Task.Async Unit := do
+  if ownsIngress then
+    LeanIn.Task.Async.ofIO
+      (Llm.Instrumentation.Hooks.runIngressEnd config.lifecycleHooks ingressHandle
+        { outcome := .refused, mode := none })
+  else
+    pure ()
+
+/-- Open one exchange: start or adopt the ingress boundary, admit, plan, look up the credential
+once at dispatch, build a fresh upstream request, convert it to `Http.Request` and start one
+exchange with fresh per-exchange controls. -/
 def openExchange {cap : Nat} (client : Client cap) (input : Llm.Request.RequestInput)
     (options : ExchangeOptions := {}) :
     LeanIn.Task.Async (Except ExchangeError ExchangeHandle) := do
   let impl := clientImpl client
   let config := impl.config
+  let (ingressHandle, ownsIngress) ←
+    match options.parentIngress with
+    | some parent => pure (parent, false)
+    | none => do
+        let started ← LeanIn.Task.Async.ofIO
+          (Llm.Instrumentation.Hooks.runIngressStart config.lifecycleHooks
+            { surface := .client })
+        pure (started, true)
   match Llm.DeepSeek.admit config.requestLimits input with
-  | .error error => pure (.error (.refused error))
+  | .error error => do
+      endRefusedIngress config ingressHandle ownsIngress
+      pure (.error (.refused error))
   | .ok admitted =>
       match Llm.DeepSeek.plan config.deployments admitted with
-      | .error error => pure (.error (.refused error))
+      | .error error => do
+          endRefusedIngress config ingressHandle ownsIngress
+          pure (.error (.refused error))
       | .ok plan =>
           let credentialResult ← LeanIn.Task.Async.ofIO
             (config.credentialStore (Llm.DeepSeek.credentialRef plan))
           match credentialResult with
-          | .error error => pure (.error (.credential error))
+          | .error error => do
+              endRefusedIngress config ingressHandle ownsIngress
+              pure (.error (.credential error))
           | .ok credential =>
               match Llm.DeepSeek.buildUpstreamRequest plan credential with
-              | .error error => pure (.error (.refused error))
+              | .error error => do
+                  endRefusedIngress config ingressHandle ownsIngress
+                  pure (.error (.refused error))
               | .ok upstream =>
                   let deploymentOrigin :=
                     Llm.Deployment.Origin.render (Llm.DeepSeek.origin plan)
                   match Wire.requestFromUpstream deploymentOrigin upstream with
-                  | .error error => pure (.error error)
+                  | .error error => do
+                      endRefusedIngress config ingressHandle ownsIngress
+                      pure (.error error)
                   | .ok request =>
                       match Http.Client.Origin.ofUrl? request.url with
-                      | none => pure (.error .protocolFailure)
+                      | none => do
+                          endRefusedIngress config ingressHandle ownsIngress
+                          pure (.error .protocolFailure)
                       | some origin =>
                           let summary := Llm.DeepSeek.summary plan
                           let deploymentId := Llm.DeepSeek.deploymentId plan
@@ -81,6 +118,7 @@ def openExchange {cap : Nat} (client : Client cap) (input : Llm.Request.RequestI
                           let mode := Llm.DeepSeek.mode plan
                           let handle ← Exchange.start impl.executor config summary
                             deploymentId usageRole mode origin request options
+                            ingressHandle ownsIngress
                           pure (.ok handle)
 
 private partial def drainFinite (handle : ExchangeHandle) (acc : ByteArray) :
