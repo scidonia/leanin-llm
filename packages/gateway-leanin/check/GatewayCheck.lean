@@ -2970,6 +2970,231 @@ private def expectExceptionMarkersAbsent (ctx : CheckState) (label : String)
   for marker in exceptionMarkers do
     expect ctx (label ++ ".marker_absent." ++ marker) (!containsSubstr text marker)
 
+/-! ## Streaming lifecycle scenario helpers -/
+
+private def streamHeadersText (response : StreamParsedResponse) : String :=
+  String.intercalate "\n" (response.headers.map fun (name, value) => name ++ ": " ++ value)
+
+private def expectStreamAttemptFacts (ctx : CheckState) (label : String)
+    (facts : Llm.Instrumentation.AttemptFacts)
+    (expectedParent : Option Llm.Instrumentation.IngressHandle)
+    (deploymentId : String := "deepseek-chat-main") : IO Unit := do
+  expect ctx (label ++ ".provider") (facts.provider == Llm.Deployment.ProviderId.deepSeek)
+  expect ctx (label ++ ".operation") (facts.operation == .chatCompletions)
+  expect ctx (label ++ ".mode_stream") (facts.mode == .stream)
+  expect ctx (label ++ ".usage_role_owner") (facts.usageRole == .owner)
+  expect ctx (label ++ ".deployment_id") (facts.deploymentId == some deploymentId)
+  expect ctx (label ++ ".parent") (facts.parent == expectedParent)
+
+private def expectStreamSuccessObservation (ctx : CheckState) (label : String)
+    (observation : Llm.Lifecycle.Observation) (streamBody : ByteArray) : IO Unit := do
+  expect ctx (label ++ ".outcome_success") (observation.outcome == .success)
+  expect ctx (label ++ ".provider")
+    (observation.provider == Llm.Deployment.ProviderId.deepSeek)
+  expect ctx (label ++ ".operation") (observation.operation == .chatCompletions)
+  expectEq ctx (label ++ ".requested_model") "deepseek-chat" observation.requestedModel
+  expect ctx (label ++ ".deployment_id")
+    (observation.deploymentId == some "deepseek-chat-main")
+  expect ctx (label ++ ".observed_model")
+    (observation.observedModel == some "deepseek-chat")
+  expect ctx (label ++ ".usage_role") (observation.usageRole == .owner)
+  expect ctx (label ++ ".usage_availability")
+    (observation.usage.availability == .complete)
+  expect ctx (label ++ ".usage_input") (observation.usage.input == .known 11)
+  expect ctx (label ++ ".usage_output") (observation.usage.output == .known 7)
+  expect ctx (label ++ ".usage_total_reported")
+    (observation.usage.totalReported == .known 18)
+  expectNat ctx (label ++ ".sse_events") 3 observation.sseEvents
+  expectNat ctx (label ++ ".response_bytes") streamBody.size observation.responseBytes
+
+private def expectStreamPartialObservation (ctx : CheckState) (label : String)
+    (observation : Llm.Lifecycle.Observation)
+    (input output total : Nat) : IO Unit := do
+  expect ctx (label ++ ".usage_partial")
+    (observation.usage.availability == .partial)
+  expect ctx (label ++ ".usage_input_known")
+    (observation.usage.input == .known input)
+  expect ctx (label ++ ".usage_output_known")
+    (observation.usage.output == .known output)
+  expect ctx (label ++ ".usage_total_known")
+    (observation.usage.totalReported == .known total)
+
+private def expectStreamPairAt (ctx : CheckState) (label : String) (log : HookLog)
+    (index : Nat) (expectedOutcome : Llm.Instrumentation.IngressOutcome)
+    (deploymentId : String := "deepseek-chat-main") : IO Unit := do
+  let (istartFacts, istartHandle) := ingressStartAt log index
+  let (iendHandle, iendFacts) := ingressEndAt log index
+  let (astartFacts, astartHandle) := attemptStartAt log index
+  let (aendHandle, _aendObs) := attemptEndAt log index
+  expect ctx (label ++ ".ingress_surface_gateway") (istartFacts.surface == .gateway)
+  expect ctx (label ++ ".ingress_start_handle_present") (ingressTokenPresent istartHandle)
+  expectStreamAttemptFacts ctx (label ++ ".attempt_start") astartFacts (some istartHandle)
+    deploymentId
+  expect ctx (label ++ ".attempt_handle_present") (attemptTokenPresent astartHandle)
+  expect ctx (label ++ ".attempt_handle_distinct_from_ingress")
+    (Llm.Instrumentation.AttemptHandle.token? astartHandle !=
+      Llm.Instrumentation.IngressHandle.token? istartHandle)
+  expect ctx (label ++ ".attempt_end_handle_matches") (aendHandle == astartHandle)
+  expect ctx (label ++ ".ingress_end_handle_matches") (iendHandle == istartHandle)
+  expect ctx (label ++ ".ingress_end_handle_token")
+    ((Llm.Instrumentation.IngressHandle.token? iendHandle ==
+        Llm.Instrumentation.IngressHandle.token? istartHandle) &&
+      ingressTokenPresent istartHandle)
+  expectIngressEnd ctx (label ++ ".ingress_end_facts") iendFacts expectedOutcome
+    (some .stream)
+
+private def expectStreamSinglePair (ctx : CheckState) (label : String) (log : HookLog)
+    (expectedOutcome : Llm.Instrumentation.IngressOutcome)
+    (deploymentId : String := "deepseek-chat-main") : IO Unit := do
+  expect ctx (label ++ ".events_order")
+    (log.events.toList == ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+  expectNat ctx (label ++ ".ingress_start_count") 1 log.ingressStarts.size
+  expectNat ctx (label ++ ".attempt_start_count") 1 log.attemptStarts.size
+  expectNat ctx (label ++ ".attempt_end_count") 1 log.attemptEnds.size
+  expectNat ctx (label ++ ".ingress_end_count") 1 log.ingressEnds.size
+  expectNat ctx (label ++ ".client_surface_ingress_count") 0
+    (log.ingressStarts.toList.filter fun entry => entry.1.surface == .client).length
+  expectStreamPairAt ctx label log 0 expectedOutcome deploymentId
+  let (_istartFacts, istartHandle) := ingressStartAt log 0
+  let (_astartFacts, astartHandle) := attemptStartAt log 0
+  let (aendHandle, _aendObs) := attemptEndAt log 0
+  expect ctx (label ++ ".ordering")
+    (chainOrdered (ingressStartIndex? log istartHandle)
+      (attemptStartIndexByParent? log istartHandle)
+      (attemptEndIndex? log astartHandle)
+      (ingressEndIndex? log istartHandle))
+  expect ctx (label ++ ".attempt_end_handle_ordering")
+    (chainOrdered (ingressStartIndex? log istartHandle)
+      (attemptStartIndex? log astartHandle)
+      (attemptEndIndex? log aendHandle)
+      (ingressEndIndex? log istartHandle))
+
+private def expectHookLogUnchanged (ctx : CheckState) (label : String)
+    (rec : HookRecorder) (log : HookLog) (settleMs : Nat := 60) : IO Unit := do
+  IO.sleep settleMs.toUInt32
+  let settled ← rec.log.get
+  expect ctx (label ++ ".no_extra_events_after_settle")
+    (settled.events.size == log.events.size &&
+     settled.ingressStarts.size == log.ingressStarts.size &&
+     settled.ingressEnds.size == log.ingressEnds.size &&
+     settled.attemptStarts.size == log.attemptStarts.size &&
+     settled.attemptEnds.size == log.attemptEnds.size)
+
+private def waitHookIngressEnds (rec : HookRecorder) (target : Nat) : IO Unit := do
+  let _ ← waitForCondition (do
+    let current ← rec.log.get
+    pure (current.ingressEnds.size >= target)) 600
+  pure ()
+
+private def expectStreamExceptionMarkersAbsent (ctx : CheckState) (label : String)
+    (log : HookLog) (response : StreamParsedResponse) : IO Unit := do
+  let text := hookRendered log ++ "\n" ++ (String.fromUTF8? response.decoded).getD "" ++
+    "\n" ++ streamHeadersText response
+  expectExceptionMarkersAbsent ctx label text
+
+private def attemptStartForDeployment (log : HookLog) (deploymentId : String) :
+    Option (Llm.Instrumentation.AttemptFacts × Llm.Instrumentation.AttemptHandle) :=
+  log.attemptStarts.toList.find? fun entry => entry.1.deploymentId == some deploymentId
+
+private def ingressEndForHandle (log : HookLog) (handle : Llm.Instrumentation.IngressHandle) :
+    Option (Llm.Instrumentation.IngressHandle × Llm.Instrumentation.IngressEndFacts) :=
+  log.ingressEnds.toList.find? fun entry => entry.1 == handle
+
+private def attemptEndForHandle (log : HookLog)
+    (handle : Llm.Instrumentation.AttemptHandle) :
+    Option (Llm.Instrumentation.AttemptHandle × Llm.Lifecycle.Observation) :=
+  log.attemptEnds.toList.find? fun entry => entry.1 == handle
+
+private def recordForDelivery (records : Array Delivery.GatewayExchangeRecord)
+    (delivery : Delivery.DeliveryOutcome) : Option Delivery.GatewayExchangeRecord :=
+  records.toList.find? fun record => record.delivery == delivery
+
+private def recordForModel (records : Array Delivery.GatewayExchangeRecord)
+    (requestedModel : String) : Option Delivery.GatewayExchangeRecord :=
+  records.toList.find? fun record =>
+    record.observation.requestedModel == requestedModel
+
+private def expectTwoStreamHookPairs (ctx : CheckState) (label : String)
+    (log : HookLog) : IO Unit := do
+  let ingressStarts := log.ingressStarts.toList
+  let attemptStarts := log.attemptStarts.toList
+  let attemptEnds := log.attemptEnds.toList
+  let ingressEnds := log.ingressEnds.toList
+  expectNat ctx (label ++ ".ingress_start_count") 2 ingressStarts.length
+  expectNat ctx (label ++ ".ingress_end_count") 2 ingressEnds.length
+  expectNat ctx (label ++ ".attempt_start_count") 2 attemptStarts.length
+  expectNat ctx (label ++ ".attempt_end_count") 2 attemptEnds.length
+  expect ctx (label ++ ".ingress_surface_gateway")
+    (ingressStarts.all fun entry => entry.1.surface == .gateway)
+  let ingressHandles := ingressStarts.map fun entry => entry.2
+  let attemptHandles := attemptStarts.map fun entry => entry.2
+  let startTokens : List (Option USize) :=
+    (ingressHandles.map fun handle => Llm.Instrumentation.IngressHandle.token? handle) ++
+    (attemptHandles.map fun handle => Llm.Instrumentation.AttemptHandle.token? handle)
+  expect ctx (label ++ ".start_tokens_pairwise_distinct")
+    (optionTokensDistinct startTokens)
+  expect ctx (label ++ ".ingress_start_handles_present")
+    (ingressHandles.all ingressTokenPresent)
+  expect ctx (label ++ ".attempt_start_handles_present")
+    (attemptHandles.all attemptTokenPresent)
+  let parents := attemptStarts.map fun entry => entry.1.parent
+  expect ctx (label ++ ".parent_bijection")
+    (parents.length == 2 && parents.all (fun parent => parent.isSome) &&
+     ingressHandles.all (fun handle => countInList parents (some handle) == 1) &&
+     parents.all (fun parent =>
+       match parent with
+       | some handle => ingressHandles.contains handle
+       | none => false))
+  expect ctx (label ++ ".ingress_end_bijection")
+    (listBijection ingressHandles (ingressEnds.map fun entry => entry.1))
+  expect ctx (label ++ ".attempt_end_bijection")
+    (listBijection attemptHandles (attemptEnds.map fun entry => entry.1))
+  expect ctx (label ++ ".no_end_before_own_start")
+    (ingressHandles.all fun handle =>
+      match ingressStartIndex? log handle, ingressEndIndex? log handle with
+      | some startIndex, some endIndex => startIndex < endIndex
+      | _, _ => false)
+
+private def checkStreamHookPair (ctx : CheckState) (label : String) (log : HookLog)
+    (ingressHandles : List Llm.Instrumentation.IngressHandle)
+    (finalRecords : Array Delivery.GatewayExchangeRecord)
+    (deploymentId requestedModel : String)
+    (expectedOutcome : Llm.Instrumentation.IngressOutcome)
+    (expectedDelivery : Delivery.DeliveryOutcome) : IO Unit := do
+  match attemptStartForDeployment log deploymentId with
+  | none => recordFailure ctx (label ++ ".attempt_start_missing")
+  | some (facts, attemptHandle) =>
+      expect ctx (label ++ ".parent_present") facts.parent.isSome
+      match facts.parent with
+      | none => recordFailure ctx (label ++ ".parent_missing")
+      | some parentHandle =>
+          expect ctx (label ++ ".parent_is_gateway_ingress")
+            (ingressHandles.contains parentHandle)
+          expectStreamAttemptFacts ctx (label ++ ".attempt_start") facts
+            (some parentHandle) deploymentId
+          expect ctx (label ++ ".attempt_handle_present")
+            (attemptTokenPresent attemptHandle)
+          expect ctx (label ++ ".ordering")
+            (chainOrdered (ingressStartIndex? log parentHandle)
+              (attemptStartIndexByParent? log parentHandle)
+              (attemptEndIndex? log attemptHandle)
+              (ingressEndIndex? log parentHandle))
+          match ingressEndForHandle log parentHandle with
+          | none => recordFailure ctx (label ++ ".ingress_end_missing")
+          | some (_endHandle, endFacts) =>
+              expectIngressEnd ctx (label ++ ".ingress_end_facts") endFacts
+                expectedOutcome (some .stream)
+          match attemptEndForHandle log attemptHandle with
+          | none => recordFailure ctx (label ++ ".attempt_end_missing")
+          | some (_attemptEndHandle, observation) =>
+              expectEq ctx (label ++ ".observation_requested_model") requestedModel
+                observation.requestedModel
+              match recordForModel finalRecords requestedModel with
+              | none => recordFailure ctx (label ++ ".record_missing")
+              | some record =>
+                  expect ctx (label ++ ".record_delivery")
+                    (record.delivery == expectedDelivery)
+
 private def withConfig (ctx : CheckState) (config : GatewayConfig)
     (action : Nat → IO Unit) : IO Unit := do
   let server ← Route.start config 0 2
@@ -4099,6 +4324,1544 @@ private def scenarioRecordPayloadFree (ctx : CheckState) : IO Unit := do
       expect ctx s!"record-payload-free.benign_present.{label}"
         (strings.any fun text => containsSubstr text value)
 
+private def scenarioStreamRecordDelivered (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-delivered"
+  ctx.storeMode.set "ok"
+  setScenario ctx "stream-success"
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let rec ← newHookRecorder
+  let recordedRef ← IO.mkRef ({} : StreamParsedResponse)
+  withRoute ctx { lifecycleHooks := recordingHooks rec } fun port => do
+    let before ← snapshot ctx
+    let response ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    recordedRef.set response
+    assertStreamSuccess ctx "stream-record-delivered" response streamFixture
+      (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-delivered" before
+    checkUpstreamRequest ctx "stream-record-delivered" (before.2 + 1) streamBody
+      "text/event-stream"
+  let noopRef ← IO.mkRef ({} : StreamParsedResponse)
+  withRoute ctx { lifecycleHooks := Llm.Instrumentation.Hooks.noop } fun port => do
+    let before ← snapshot ctx
+    let response ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    noopRef.set response
+    assertStreamSuccess ctx "stream-record-delivered.noop" response streamFixture
+      (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-delivered.noop" before
+    checkUpstreamRequest ctx "stream-record-delivered.noop" (before.2 + 1) streamBody
+      "text/event-stream"
+  let recorded ← recordedRef.get
+  let noop ← noopRef.get
+  expectNat ctx "stream-record-delivered.parity.status_equal" noop.status recorded.status
+  expect ctx "stream-record-delivered.parity.headers_equal"
+    (recorded.headers == noop.headers)
+  expect ctx "stream-record-delivered.parity.body_equal"
+    (recorded.decoded == noop.decoded && recorded.decoded == streamFixture)
+  expect ctx "stream-record-delivered.parity.terminal_chunk_equal"
+    (recorded.terminalChunk == noop.terminalChunk && recorded.terminalChunk)
+  waitHookIngressEnds rec 1
+  let log ← rec.log.get
+  expectStreamSinglePair ctx "stream-record-delivered" log .completed
+  let (_aendHandle, aendObs) := attemptEndAt log 0
+  expectStreamSuccessObservation ctx "stream-record-delivered.observation" aendObs
+    streamFixture
+  expectHookLogUnchanged ctx "stream-record-delivered" rec log
+  let rendered := hookRendered log
+  expect ctx "stream-record-delivered.payload_free.benign_deployment_id"
+    (containsSubstr rendered "deepseek-chat-main")
+  let requestText ← readFixtureText ctx "requests/stream_true.json"
+  let successText ← readFixtureText ctx "responses/stream_success.sse"
+  let origin := s!"https://127.0.0.1:{ctx.stubPort}"
+  let authControl := "Authorization: Bearer " ++ bearerSecret
+  let sanityEntries : List (String × String × String) := [
+    ("request_stream_marker", "stream marker", requestText),
+    ("response_stream_id", "chatcmpl-syn-stream-1", successText),
+    ("url_scheme", "https://", origin),
+    ("authorization", "Authorization", authControl),
+    ("caller_bearer", bearerSecret, authControl),
+    ("provider_secret", providerSecret, providerSecret)
+  ]
+  for entry in sanityEntries do
+    let (name, marker, control) := entry
+    expect ctx ("stream-record-delivered.payload_free." ++ name)
+      (!containsSubstr rendered marker)
+    expect ctx ("stream-record-delivered.payload_free.detector_control." ++ name)
+      (containsSubstr control marker)
+
+private def scenarioStreamRecordEarlyClose (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-early-close"
+  ctx.storeMode.set "ok"
+  setScenario ctx "stream-hold"
+  let holdFixture ← bodyFixture ctx "responses/stream_hold.sse"
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let rec ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec, exchangeDeadlineMs := 5000, maxInFlight := 1 } fun port => do
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    match ← tcpIncrementalRawBounded port (rawRequestAtPort ctx port streamBody)
+        (fun decoded => decoded == holdFixture) (pure ()) true 4000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        expect ctx "stream-record-early-close.head_present" response.headPresent
+        expectNat ctx "stream-record-early-close.status" 200 response.status
+        expect ctx "stream-record-early-close.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-early-close.decoded_hold_fixture"
+          (response.decoded == holdFixture)
+        expect ctx "stream-record-early-close.no_terminal_chunk" (!response.terminalChunk)
+        expect ctx "stream-record-early-close.incomplete" (!response.complete)
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-early-close.transport: {detail}"
+    | none => recordFailure ctx "stream-record-early-close.settle_timeout"
+    let observed ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 400
+    expect ctx "stream-record-early-close.record_observed" observed
+    let afterRecords ← ctx.records.get
+    expectNat ctx "stream-record-early-close.record_count_delta" 1
+      (afterRecords.size - beforeRecords.size)
+    match afterRecords.toList.reverse with
+    | record :: _ =>
+        emit "stream_record_early_close_record"
+          (deliveryOutcomeText record.delivery ++ ":" ++
+            observationOutcomeText record.observation.outcome)
+        expect ctx "stream-record-early-close.record.observation_cancelled"
+          (record.observation.outcome == .cancelled)
+        expect ctx "stream-record-early-close.record.delivery_closed_early"
+          (record.delivery == .closedEarly)
+        expect ctx "stream-record-early-close.record.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "stream-record-early-close.record.usage_partial"
+          (record.observation.usage.availability == .partial)
+        expect ctx "stream-record-early-close.record.usage_input_known"
+          (record.observation.usage.input == .known 5)
+        expect ctx "stream-record-early-close.record.usage_output_known"
+          (record.observation.usage.output == .known 4)
+        expect ctx "stream-record-early-close.record.usage_total_known"
+          (record.observation.usage.totalReported == .known 9)
+        expectNat ctx "stream-record-early-close.record.sse_events" 1
+          record.observation.sseEvents
+    | [] => recordFailure ctx "stream-record-early-close.record_missing"
+    expectDispatched ctx "stream-record-early-close" before
+    checkUpstreamRequest ctx "stream-record-early-close" (before.2 + 1) streamBody
+      "text/event-stream"
+    waitHookIngressEnds rec 1
+    let log ← rec.log.get
+    expectStreamSinglePair ctx "stream-record-early-close" log .closedEarly
+    let (_aendHandle, aendObs) := attemptEndAt log 0
+    expect ctx "stream-record-early-close.observation.outcome_cancelled"
+      (aendObs.outcome == .cancelled)
+    expectStreamPartialObservation ctx "stream-record-early-close.observation" aendObs 5 4 9
+    expectNat ctx "stream-record-early-close.observation.sse_events" 1 aendObs.sseEvents
+    expectHookLogUnchanged ctx "stream-record-early-close" rec log 80
+    let settledRecords ← ctx.records.get
+    expectNat ctx "stream-record-early-close.record_count_after_settle"
+      (beforeRecords.size + 1) settledRecords.size
+    setScenario ctx "stream-success"
+    let controlBefore ← snapshot ctx
+    let controlRecords ← ctx.records.get
+    let controlResponse ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    assertStreamSuccess ctx "stream-record-early-close.control" controlResponse streamFixture
+      (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-early-close.control" controlBefore
+    checkUpstreamRequest ctx "stream-record-early-close.control" (controlBefore.2 + 1)
+      streamBody "text/event-stream"
+    let controlRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= controlRecords.size + 1)) 400
+    expect ctx "stream-record-early-close.control.recorded" controlRecorded
+    waitHookIngressEnds rec 2
+    let log2 ← rec.log.get
+    expectNat ctx "stream-record-early-close.control.ingress_start_count" 2
+      log2.ingressStarts.size
+    expectNat ctx "stream-record-early-close.control.ingress_end_count" 2
+      log2.ingressEnds.size
+    expectNat ctx "stream-record-early-close.control.attempt_start_count" 2
+      log2.attemptStarts.size
+    expectNat ctx "stream-record-early-close.control.attempt_end_count" 2
+      log2.attemptEnds.size
+    expect ctx "stream-record-early-close.control.events_order"
+      (log2.events.toList ==
+        ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd",
+         "ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectEventSlice ctx "stream-record-early-close.control" log2 4
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    expectStreamPairAt ctx "stream-record-early-close.control" log2 1 .completed
+    let (_controlEndHandle, controlObs) := attemptEndAt log2 1
+    expectStreamSuccessObservation ctx "stream-record-early-close.control.observation"
+      controlObs streamFixture
+    let (_firstStartFacts, firstStartHandle) := ingressStartAt log2 0
+    let (_secondStartFacts, secondStartHandle) := ingressStartAt log2 1
+    expect ctx "stream-record-early-close.control.start_handles_distinct"
+      (Llm.Instrumentation.IngressHandle.token? secondStartHandle !=
+        Llm.Instrumentation.IngressHandle.token? firstStartHandle &&
+       ingressTokenPresent secondStartHandle)
+
+private def scenarioStreamRecordLimitBreach (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-limit-breach"
+  ctx.storeMode.set "ok"
+  setScenario ctx "stream-limit-single"
+  let limit : Nat := 64
+  let fixture ← bodyFixture ctx "responses/stream_limit_pending.sse"
+  let validPrefix := fixture.extract 0 (fixture.size - 1)
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let rec ← newHookRecorder
+  withRoute ctx {
+      lifecycleHooks := recordingHooks rec
+      exchangeDeadlineMs := 5000
+      maxInFlight := 1
+      streamLimits := { maxPendingEventBytes := limit, maxResponseBytes := some 1024 } }
+      fun port => do
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    match ← tcpExchangeRawBounded port (rawRequestAtPort ctx port streamBody) 4000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        expect ctx "stream-record-limit-breach.head_present" response.headPresent
+        expectNat ctx "stream-record-limit-breach.status" 200 response.status
+        expect ctx "stream-record-limit-breach.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-limit-breach.prefix_only"
+          (response.decoded == validPrefix)
+        expectNat ctx "stream-record-limit-breach.decoded_size" validPrefix.size
+          response.decoded.size
+        expect ctx "stream-record-limit-breach.no_terminal_chunk" (!response.terminalChunk)
+        expect ctx "stream-record-limit-breach.incomplete" (!response.complete)
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-limit-breach.transport: {detail}"
+    | none => recordFailure ctx "stream-record-limit-breach.settle_timeout"
+    expectDispatched ctx "stream-record-limit-breach" before
+    checkUpstreamRequest ctx "stream-record-limit-breach" (before.2 + 1) streamBody
+      "text/event-stream"
+    let observed ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 400
+    expect ctx "stream-record-limit-breach.record_observed" observed
+    let afterRecords ← ctx.records.get
+    expectNat ctx "stream-record-limit-breach.record_count_delta" 1
+      (afterRecords.size - beforeRecords.size)
+    let breach := Llm.Limits.LimitBreach.pendingEventBytes (limit + 1) limit
+    match afterRecords.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-limit-breach.record.observation_limit_breach"
+          (record.observation.outcome == .limitBreach breach)
+        expect ctx "stream-record-limit-breach.record.delivery_limit_breach"
+          (record.delivery == Delivery.DeliveryOutcome.limitBreach breach)
+        expect ctx "stream-record-limit-breach.record.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expectNat ctx "stream-record-limit-breach.record.observation_response_bytes"
+          validPrefix.size record.observation.responseBytes
+        expectNat ctx "stream-record-limit-breach.record.sse_events" 1
+          record.observation.sseEvents
+        expect ctx "stream-record-limit-breach.record.usage_partial"
+          (record.observation.usage.availability == .partial)
+        expect ctx "stream-record-limit-breach.record.usage_input_known"
+          (record.observation.usage.input == .known 11)
+        expect ctx "stream-record-limit-breach.record.usage_output_known"
+          (record.observation.usage.output == .known 7)
+        expect ctx "stream-record-limit-breach.record.usage_total_missing"
+          (record.observation.usage.totalReported == .missing)
+    | [] => recordFailure ctx "stream-record-limit-breach.record_missing"
+    waitHookIngressEnds rec 1
+    let log ← rec.log.get
+    expectStreamSinglePair ctx "stream-record-limit-breach" log .limitBreach
+    let (_aendHandle, aendObs) := attemptEndAt log 0
+    expect ctx "stream-record-limit-breach.observation.outcome_limit_breach"
+      (aendObs.outcome == .limitBreach breach)
+    expectNat ctx "stream-record-limit-breach.observation.response_bytes"
+      validPrefix.size aendObs.responseBytes
+    expectNat ctx "stream-record-limit-breach.observation.sse_events" 1
+      aendObs.sseEvents
+    expect ctx "stream-record-limit-breach.observation.usage_input_known"
+      (aendObs.usage.input == .known 11)
+    expect ctx "stream-record-limit-breach.observation.usage_output_known"
+      (aendObs.usage.output == .known 7)
+    expect ctx "stream-record-limit-breach.observation.usage_total_missing"
+      (aendObs.usage.totalReported == .missing)
+    expectHookLogUnchanged ctx "stream-record-limit-breach" rec log
+
+private def scenarioStreamRecordDeadline (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-deadline"
+  ctx.storeMode.set "ok"
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let holdFixture ← bodyFixture ctx "responses/stream_hold.sse"
+  let successFixture ← bodyFixture ctx "responses/stream_success.sse"
+  -- Row 1: pre-commit streaming deadline.
+  setScenario ctx "stream-slow-head"
+  let rec1 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec1, exchangeDeadlineMs := 250 }
+      fun port => do
+    let before ← snapshot ctx
+    match ← tcpExchangeRawBounded port (rawRequestAtPort ctx port streamBody) 3000 with
+    | some (.ok bytes) =>
+        let response := parseResponse bytes
+        assertStreamError ctx "stream-record-deadline.precommit" response 504
+          "upstream_deadline_exceeded" "server_error" none
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-deadline.precommit.transport: {detail}"
+    | none => recordFailure ctx "stream-record-deadline.precommit.settle_timeout"
+    expectDispatched ctx "stream-record-deadline.precommit" before
+    checkUpstreamRequest ctx "stream-record-deadline.precommit" (before.2 + 1) streamBody
+      "text/event-stream"
+    waitHookIngressEnds rec1 1
+    let log1 ← rec1.log.get
+    expectStreamSinglePair ctx "stream-record-deadline.precommit" log1 .deadline
+    let (_aendHandle1, aendObs1) := attemptEndAt log1 0
+    expect ctx "stream-record-deadline.precommit.observation_outcome_deadline"
+      (aendObs1.outcome == .deadline)
+    expectHookLogUnchanged ctx "stream-record-deadline.precommit" rec1 log1
+  -- Row 2: post-deposit streaming deadline.
+  setScenario ctx "stream-stall-body"
+  let rec2 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec2, exchangeDeadlineMs := 150, maxInFlight := 1 } fun port => do
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    match ← tcpExchangeRawBounded port (rawRequestAtPort ctx port streamBody) 3000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        expect ctx "stream-record-deadline.postdeposit.head_present" response.headPresent
+        expectNat ctx "stream-record-deadline.postdeposit.status" 200 response.status
+        expect ctx "stream-record-deadline.postdeposit.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-deadline.postdeposit.decoded_hold_fixture"
+          (response.decoded == holdFixture)
+        expect ctx "stream-record-deadline.postdeposit.no_terminal_chunk"
+          (!response.terminalChunk)
+        expect ctx "stream-record-deadline.postdeposit.incomplete" (!response.complete)
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-deadline.postdeposit.transport: {detail}"
+    | none => recordFailure ctx "stream-record-deadline.postdeposit.settle_timeout"
+    expectDispatched ctx "stream-record-deadline.postdeposit" before
+    checkUpstreamRequest ctx "stream-record-deadline.postdeposit" (before.2 + 1) streamBody
+      "text/event-stream"
+    let observed ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 400
+    expect ctx "stream-record-deadline.postdeposit.record_observed" observed
+    let afterRecords ← ctx.records.get
+    expectNat ctx "stream-record-deadline.postdeposit.record_count_delta" 1
+      (afterRecords.size - beforeRecords.size)
+    match afterRecords.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-deadline.postdeposit.record.observation_deadline"
+          (record.observation.outcome == .deadline)
+        expect ctx "stream-record-deadline.postdeposit.record.delivery_deadline"
+          (record.delivery == .deadline)
+        expect ctx "stream-record-deadline.postdeposit.record.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "stream-record-deadline.postdeposit.record.usage_partial"
+          (record.observation.usage.availability == .partial)
+        expect ctx "stream-record-deadline.postdeposit.record.usage_input_known"
+          (record.observation.usage.input == .known 5)
+        expect ctx "stream-record-deadline.postdeposit.record.usage_output_known"
+          (record.observation.usage.output == .known 4)
+        expectNat ctx "stream-record-deadline.postdeposit.record.sse_events" 1
+          record.observation.sseEvents
+        expectNat ctx "stream-record-deadline.postdeposit.record.response_bytes"
+          holdFixture.size record.observation.responseBytes
+    | [] => recordFailure ctx "stream-record-deadline.postdeposit.record_missing"
+    IO.sleep 60
+    expectNat ctx "stream-record-deadline.postdeposit.record_not_overwritten"
+      (beforeRecords.size + 1) (← ctx.records.get).size
+    waitHookIngressEnds rec2 1
+    let log ← rec2.log.get
+    expectStreamSinglePair ctx "stream-record-deadline.postdeposit" log .deadline
+    let (_aendHandle, aendObs) := attemptEndAt log 0
+    expect ctx "stream-record-deadline.postdeposit.observation_outcome_deadline"
+      (aendObs.outcome == .deadline)
+    expectHookLogUnchanged ctx "stream-record-deadline.postdeposit" rec2 log
+    setScenario ctx "stream-success"
+    let siblingBefore ← snapshot ctx
+    let siblingRecords ← ctx.records.get
+    let siblingResponse ← sendStreamRawAtPort ctx port
+      (rawRequestAtPort ctx port streamBody)
+    assertStreamSuccess ctx "stream-record-deadline.sibling" siblingResponse
+      successFixture (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-deadline.sibling" siblingBefore
+    checkUpstreamRequest ctx "stream-record-deadline.sibling" (siblingBefore.2 + 1)
+      streamBody "text/event-stream"
+    let siblingRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= siblingRecords.size + 1)) 400
+    expect ctx "stream-record-deadline.sibling.recorded" siblingRecorded
+    waitHookIngressEnds rec2 2
+    let log2 ← rec2.log.get
+    expectNat ctx "stream-record-deadline.sibling.ingress_start_count" 2
+      log2.ingressStarts.size
+    expectNat ctx "stream-record-deadline.sibling.ingress_end_count" 2
+      log2.ingressEnds.size
+    expectNat ctx "stream-record-deadline.sibling.attempt_start_count" 2
+      log2.attemptStarts.size
+    expectNat ctx "stream-record-deadline.sibling.attempt_end_count" 2
+      log2.attemptEnds.size
+    expect ctx "stream-record-deadline.sibling.events_order"
+      (log2.events.toList ==
+        ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd",
+         "ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectEventSlice ctx "stream-record-deadline.sibling" log2 4
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    expectStreamPairAt ctx "stream-record-deadline.sibling" log2 1 .completed
+    let (_siblingEndHandle, siblingObs) := attemptEndAt log2 1
+    expectStreamSuccessObservation ctx "stream-record-deadline.sibling.observation"
+      siblingObs successFixture
+
+private def scenarioStreamRecordConcurrent (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-concurrent"
+  ctx.storeMode.set "ok"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let gateNames := ["sibling-a-request", "sibling-a-head-release", "sibling-b-release",
+    "sibling-b-first-chunk-sent", "peer-b-first-chunk", "peer-a-reset", "peer-b-capture"]
+  for name in gateNames do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let rec ← newHookRecorder
+  withRoute ctx {
+      lifecycleHooks := recordingHooks rec
+      exchangeDeadlineMs := 5000
+      maxInFlight := 2
+      handoffDeadlineMs := 150
+      maxPendingHandoffs := 4 } fun port => do
+    setScenario ctx "stream-sibling"
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    let child ← IO.Process.spawn
+      { cmd := "bun"
+        args := #[peerPath, "sibling", toString port, ctx.fixturesDir, ctx.syncDir]
+        stdout := .inherit
+        stderr := .inherit }
+    let firstObserved ← waitForPath (ctx.syncDir ++ "/peer-b-first-chunk") 600
+    expect ctx "stream-record-concurrent.b_first_chunk_observed" firstObserved
+    expectNat ctx "stream-record-concurrent.records_before_a_reset" beforeRecords.size
+      (← ctx.records.get).size
+    let resetObserved ← waitForPath (ctx.syncDir ++ "/peer-a-reset") 600
+    expect ctx "stream-record-concurrent.a_reset_observed" resetObserved
+    let aReaped ← waitForCondition (do
+      let current ← ctx.records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner" &&
+          record.delivery == .notRun)) 600
+    expect ctx "stream-record-concurrent.a_reaped" aReaped
+    let recordsAfterA ← ctx.records.get
+    expectNat ctx "stream-record-concurrent.record_count_after_a"
+      (beforeRecords.size + 1) recordsAfterA.size
+    let newAfterA := (recordsAfterA.toList.drop beforeRecords.size).toArray
+    match recordForModel newAfterA "deepseek-reasoner" with
+    | some aRecord =>
+        emit "stream_record_concurrent_a_record"
+          (deliveryOutcomeText aRecord.delivery ++ ":" ++
+            observationOutcomeText aRecord.observation.outcome)
+        expect ctx "stream-record-concurrent.a_record.delivery_notRun"
+          (aRecord.delivery == .notRun)
+        expect ctx "stream-record-concurrent.a_record.observation_cancelled"
+          (aRecord.observation.outcome == .cancelled)
+        expect ctx "stream-record-concurrent.a_record.upstream_not_completed"
+          (!aRecord.upstreamCompleted)
+        expect ctx "stream-record-concurrent.a_record.usage_unknown"
+          (aRecord.observation.usage.availability == .unknown)
+    | none => recordFailure ctx "stream-record-concurrent.a_record_missing"
+    expect ctx "stream-record-concurrent.b_not_reaped_before_release"
+      ((recordForModel newAfterA "deepseek-chat").isNone)
+    IO.FS.writeFile (ctx.syncDir ++ "/sibling-b-release") "release\n"
+    let peerExit ← child.wait
+    expect ctx "stream-record-concurrent.peer_exit_zero" (peerExit == 0)
+    let captureRead ← try
+        pure (some (← IO.FS.readBinFile (ctx.syncDir ++ "/peer-b-capture")))
+      catch _ => pure none
+    match captureRead with
+    | some bytes =>
+        let parsed := parseStreamResponse bytes
+        emit "stream_record_concurrent_b_status" (toString parsed.status)
+        emit "stream_record_concurrent_b_terminal_chunk" (toString parsed.terminalChunk)
+        emit "stream_record_concurrent_b_decoded_size" (toString parsed.decoded.size)
+        assertStreamSuccess ctx "stream-record-concurrent.b" parsed streamFixture
+          (expectedRequestId? := some "synthetic-request-id-sibling")
+    | none => recordFailure ctx "stream-record-concurrent.b_capture_missing"
+    let bRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 2)) 600
+    expect ctx "stream-record-concurrent.b_recorded" bRecorded
+    let finalRecords ← ctx.records.get
+    expectNat ctx "stream-record-concurrent.record_count"
+      (beforeRecords.size + 2) finalRecords.size
+    let newFinal := (finalRecords.toList.drop beforeRecords.size).toArray
+    expectNat ctx "stream-record-concurrent.credential_lookups" (before.1 + 2)
+      (← ctx.lookups.get)
+    expectNat ctx "stream-record-concurrent.upstream_requests" (before.2 + 2)
+      (← stubRequestCount ctx)
+    checkUpstreamRequest ctx "stream-record-concurrent.b_request" (before.2 + 1) chatBody
+      "text/event-stream"
+    checkUpstreamRequest ctx "stream-record-concurrent.a_request" (before.2 + 2) reasonerBody
+      "text/event-stream"
+    match recordForModel newFinal "deepseek-chat",
+        recordForModel newFinal "deepseek-reasoner" with
+    | some chatRecord, some reasonerRecord =>
+        expect ctx "stream-record-concurrent.b_record.delivery_delivered"
+          (chatRecord.delivery == .delivered)
+        expect ctx "stream-record-concurrent.b_record.upstream_completed"
+          chatRecord.upstreamCompleted
+        expect ctx "stream-record-concurrent.b_record.observation_success"
+          (chatRecord.observation.outcome == .success)
+        expect ctx "stream-record-concurrent.b_record.usage_complete"
+          (chatRecord.observation.usage.availability == .complete)
+        expect ctx "stream-record-concurrent.b_record.usage_input_known"
+          (chatRecord.observation.usage.input == .known 11)
+        expect ctx "stream-record-concurrent.b_record.usage_output_known"
+          (chatRecord.observation.usage.output == .known 7)
+        expect ctx "stream-record-concurrent.b_record.usage_total_known"
+          (chatRecord.observation.usage.totalReported == .known 18)
+        expectNat ctx "stream-record-concurrent.b_record.sse_events" 3
+          chatRecord.observation.sseEvents
+        expect ctx "stream-record-concurrent.a_record_final.delivery_notRun"
+          (reasonerRecord.delivery == .notRun)
+        expect ctx "stream-record-concurrent.a_record_final.upstream_not_completed"
+          (!reasonerRecord.upstreamCompleted)
+        expect ctx "stream-record-concurrent.a_record_final.usage_unknown"
+          (reasonerRecord.observation.usage.availability == .unknown)
+    | _, _ => recordFailure ctx "stream-record-concurrent.records_by_model_missing"
+    waitHookIngressEnds rec 2
+    let log ← rec.log.get
+    expectTwoStreamHookPairs ctx "stream-record-concurrent" log
+    let ingressHandles := log.ingressStarts.toList.map fun entry => entry.2
+    checkStreamHookPair ctx "stream-record-concurrent.chat" log ingressHandles
+      newFinal "deepseek-chat-main" "deepseek-chat" .completed .delivered
+    checkStreamHookPair ctx "stream-record-concurrent.reasoner" log ingressHandles
+      newFinal "deepseek-reasoner-main" "deepseek-reasoner" .cancelled .notRun
+    match attemptStartForDeployment log "deepseek-chat-main" with
+    | some (_facts, attemptHandle) =>
+        match attemptEndForHandle log attemptHandle with
+        | some (_endHandle, observation) =>
+            expectStreamSuccessObservation ctx "stream-record-concurrent.chat.observation"
+              observation streamFixture
+        | none => recordFailure ctx "stream-record-concurrent.chat.observation_missing"
+    | none => recordFailure ctx "stream-record-concurrent.chat.attempt_start_missing"
+    match attemptStartForDeployment log "deepseek-reasoner-main" with
+    | some (_facts, attemptHandle) =>
+        match attemptEndForHandle log attemptHandle with
+        | some (_endHandle, observation) =>
+            expect ctx "stream-record-concurrent.reasoner.observation_outcome_cancelled"
+              (observation.outcome == .cancelled)
+            expect ctx "stream-record-concurrent.reasoner.observation_model"
+              (observation.requestedModel == "deepseek-reasoner")
+            expect ctx "stream-record-concurrent.reasoner.observation_deployment"
+              (observation.deploymentId == some "deepseek-reasoner-main")
+            expect ctx "stream-record-concurrent.reasoner.observation_usage_unknown"
+              (observation.usage.availability == .unknown)
+        | none => recordFailure ctx "stream-record-concurrent.reasoner.observation_missing"
+    | none => recordFailure ctx "stream-record-concurrent.reasoner.attempt_start_missing"
+    expectHookLogUnchanged ctx "stream-record-concurrent" rec log
+  for name in gateNames do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+
+private def scenarioStreamRecordLateClaim (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-late-claim"
+  ctx.storeMode.set "ok"
+  let offset ← IO.mkRef (0 : Nat)
+  let step ← IO.mkRef (1000000000 : Nat)
+  let base := ctx.clock
+  let jumping : LeanIn.Runtime.Clock := {
+    base with
+    now := do
+      let increment ← step.get
+      offset.modify fun current => current + increment
+      let currentOffset ← offset.get
+      let live ← base.now
+      pure (live + currentOffset) }
+  let rec ← newHookRecorder
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  withRoute ctx {
+      lifecycleHooks := recordingHooks rec
+      exchangeDeadlineMs := 600000
+      maxInFlight := 1
+      maxPendingHandoffs := 1
+      handoffDeadlineMs := 100
+      clock := some jumping } fun port => do
+    setScenario ctx "stream-late-claim"
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    match ← tcpExchangeRawBounded port (rawRequestAtPort ctx port streamBody) 4000 with
+    | none => recordFailure ctx "stream-record-late-claim.settle_timeout"
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-late-claim.transport: {detail}"
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        emit "stream_record_late_claim_status" (toString response.status)
+        emit "stream_record_late_claim_terminal_chunk" (toString response.terminalChunk)
+        emit "stream_record_late_claim_decoded_size" (toString response.decoded.size)
+        expect ctx "stream-record-late-claim.head_present" response.headPresent
+        expectNat ctx "stream-record-late-claim.status" 200 response.status
+        expect ctx "stream-record-late-claim.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-late-claim.decoded_empty" response.decoded.isEmpty
+        expect ctx "stream-record-late-claim.no_terminal_chunk" (!response.terminalChunk)
+        expect ctx "stream-record-late-claim.incomplete" (!response.complete)
+    expectNat ctx "stream-record-late-claim.credential_lookups" (before.1 + 1)
+      (← ctx.lookups.get)
+    expectNat ctx "stream-record-late-claim.upstream_requests" (before.2 + 1)
+      (← stubRequestCount ctx)
+    let observed ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 600
+    expect ctx "stream-record-late-claim.record_observed" observed
+    let afterRecords ← ctx.records.get
+    expectNat ctx "stream-record-late-claim.record_count_delta" 1
+      (afterRecords.size - beforeRecords.size)
+    let newAfter := (afterRecords.toList.drop beforeRecords.size).toArray
+    match recordForDelivery newAfter .notRun with
+    | some record =>
+        emit "stream_record_late_claim_record"
+          (deliveryOutcomeText record.delivery ++ ":" ++
+            observationOutcomeText record.observation.outcome)
+        expect ctx "stream-record-late-claim.record.observation_cancelled"
+          (record.observation.outcome == .cancelled)
+        expect ctx "stream-record-late-claim.record.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "stream-record-late-claim.record.usage_unknown"
+          (record.observation.usage.availability == .unknown)
+    | none => recordFailure ctx "stream-record-late-claim.record_missing"
+    waitHookIngressEnds rec 1
+    let log1 ← rec.log.get
+    expectStreamSinglePair ctx "stream-record-late-claim" log1 .cancelled
+    let (_aendHandle1, aendObs1) := attemptEndAt log1 0
+    expect ctx "stream-record-late-claim.observation_outcome_cancelled"
+      (aendObs1.outcome == .cancelled)
+    expectHookLogUnchanged ctx "stream-record-late-claim" rec log1 80
+    step.set 0
+    setScenario ctx "stream-success"
+    let secondBefore ← snapshot ctx
+    let secondRecords ← ctx.records.get
+    let secondResponse ← sendStreamRawAtPort ctx port
+      (rawRequestAtPort ctx port streamBody)
+    assertStreamSuccess ctx "stream-record-late-claim.subsequent" secondResponse
+      streamFixture (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-late-claim.subsequent" secondBefore
+    checkUpstreamRequest ctx "stream-record-late-claim.subsequent" (secondBefore.2 + 1)
+      streamBody "text/event-stream"
+    let secondRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= secondRecords.size + 1)) 400
+    expect ctx "stream-record-late-claim.subsequent_recorded" secondRecorded
+    let finalRecords ← ctx.records.get
+    expectNat ctx "stream-record-late-claim.final_record_count"
+      (beforeRecords.size + 2) finalRecords.size
+    let newFinal := (finalRecords.toList.drop beforeRecords.size).toArray
+    match recordForDelivery newFinal .delivered with
+    | some record =>
+        expect ctx "stream-record-late-claim.second_record.observation_success"
+          (record.observation.outcome == .success)
+        expect ctx "stream-record-late-claim.second_record.upstream_completed"
+          record.upstreamCompleted
+        expect ctx "stream-record-late-claim.second_record.usage_complete"
+          (record.observation.usage.availability == .complete)
+        expect ctx "stream-record-late-claim.second_record.usage_input_known"
+          (record.observation.usage.input == .known 11)
+        expect ctx "stream-record-late-claim.second_record.usage_output_known"
+          (record.observation.usage.output == .known 7)
+        expect ctx "stream-record-late-claim.second_record.usage_total_known"
+          (record.observation.usage.totalReported == .known 18)
+        expectNat ctx "stream-record-late-claim.second_record.sse_events" 3
+          record.observation.sseEvents
+    | none => recordFailure ctx "stream-record-late-claim.second_record_missing"
+    waitHookIngressEnds rec 2
+    let log2 ← rec.log.get
+    expectNat ctx "stream-record-late-claim.final_ingress_start_count" 2
+      log2.ingressStarts.size
+    expectNat ctx "stream-record-late-claim.final_ingress_end_count" 2
+      log2.ingressEnds.size
+    expectNat ctx "stream-record-late-claim.final_attempt_start_count" 2
+      log2.attemptStarts.size
+    expectNat ctx "stream-record-late-claim.final_attempt_end_count" 2
+      log2.attemptEnds.size
+    expect ctx "stream-record-late-claim.final_events_order"
+      (log2.events.toList ==
+        ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd",
+         "ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectEventSlice ctx "stream-record-late-claim.subsequent" log2 4
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    expectStreamPairAt ctx "stream-record-late-claim.subsequent" log2 1 .completed
+    let (_firstStartFacts, firstStartHandle) := ingressStartAt log2 0
+    let (_secondStartFacts, secondStartHandle) := ingressStartAt log2 1
+    expect ctx "stream-record-late-claim.second_start_handle_distinct"
+      (Llm.Instrumentation.IngressHandle.token? secondStartHandle !=
+        Llm.Instrumentation.IngressHandle.token? firstStartHandle &&
+       ingressTokenPresent secondStartHandle)
+    let (_secondEndHandle, secondObs) := attemptEndAt log2 1
+    expectStreamSuccessObservation ctx "stream-record-late-claim.subsequent.observation"
+      secondObs streamFixture
+    expectNat ctx "stream-record-late-claim.final_credential_lookups" (before.1 + 2)
+      (← ctx.lookups.get)
+    expectNat ctx "stream-record-late-claim.final_upstream_requests" (before.2 + 2)
+      (← stubRequestCount ctx)
+
+private def scenarioStreamRecordShutdown (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-shutdown"
+  ctx.storeMode.set "ok"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let gateNames := ["sibling-a-request", "sibling-a-head-release", "sibling-b-release",
+    "sibling-b-first-chunk-sent", "peer-b-first-chunk", "peer-a-reset", "peer-b-capture"]
+  for name in gateNames do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  for marker in exceptionMarkers do
+    expect ctx ("stream-record-shutdown.marker_detector_control." ++ marker)
+      (containsSubstr ("prefix:" ++ marker ++ ":suffix") marker)
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let rec ← newHookRecorder
+  let config ← makeConfigWith ctx {
+    exchangeDeadlineMs := 5000
+    maxInFlight := 2
+    handoffDeadlineMs := 10000
+    maxPendingHandoffs := 4
+    lifecycleHooks := recordingHooks rec }
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  setScenario ctx "stream-sibling"
+  let before ← snapshot ctx
+  let beforeRecords ← ctx.records.get
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "sibling", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let firstObserved ← waitForPath (ctx.syncDir ++ "/peer-b-first-chunk") 600
+  expect ctx "stream-record-shutdown.b_first_chunk_observed" firstObserved
+  let resetObserved ← waitForPath (ctx.syncDir ++ "/peer-a-reset") 600
+  expect ctx "stream-record-shutdown.a_reset_observed" resetObserved
+  let headReleased ← waitForPath (ctx.syncDir ++ "/sibling-a-head-release") 600
+  expect ctx "stream-record-shutdown.a_head_released" headReleased
+  IO.sleep 400
+  expectNat ctx "stream-record-shutdown.records_before_shutdown" beforeRecords.size
+    (← ctx.records.get).size
+  try
+    server.runner.shutdown
+  catch error =>
+    recordFailure ctx s!"stream-record-shutdown.runner_shutdown: {error}"
+  let shutdownRecords ← waitForCondition
+    (do pure ((← ctx.records.get).size >= beforeRecords.size + 2)) 600
+  expect ctx "stream-record-shutdown.records_after_shutdown" shutdownRecords
+  let afterRecords ← ctx.records.get
+  expectNat ctx "stream-record-shutdown.record_count"
+    (beforeRecords.size + 2) afterRecords.size
+  let newRecords := (afterRecords.toList.drop beforeRecords.size).toArray
+  match recordForModel newRecords "deepseek-chat",
+      recordForModel newRecords "deepseek-reasoner" with
+  | some bRecord, some aRecord =>
+      emit "stream_record_shutdown_b_record"
+        (deliveryOutcomeText bRecord.delivery ++ ":" ++
+          observationOutcomeText bRecord.observation.outcome)
+      emit "stream_record_shutdown_b_observation"
+        (observationOutcomeText bRecord.observation.outcome ++ ":" ++
+          reprStr bRecord.observation.usage ++ ":" ++
+          toString bRecord.observation.sseEvents ++ ":" ++
+          toString bRecord.observation.responseBytes)
+      emit "stream_record_shutdown_a_record"
+        (deliveryOutcomeText aRecord.delivery ++ ":" ++
+          observationOutcomeText aRecord.observation.outcome)
+      expect ctx "stream-record-shutdown.b_record.delivery_closed_early"
+        (bRecord.delivery == .closedEarly)
+      expect ctx "stream-record-shutdown.b_record.observation_cancelled"
+        (bRecord.observation.outcome == .cancelled)
+      expect ctx "stream-record-shutdown.b_record.upstream_not_completed"
+        (!bRecord.upstreamCompleted)
+      expect ctx "stream-record-shutdown.b_record.usage_unknown"
+        (bRecord.observation.usage.availability == .unknown)
+      expect ctx "stream-record-shutdown.b_record.usage_input_missing"
+        (bRecord.observation.usage.input == .missing)
+      expect ctx "stream-record-shutdown.b_record.usage_output_missing"
+        (bRecord.observation.usage.output == .missing)
+      expect ctx "stream-record-shutdown.b_record.usage_total_missing"
+        (bRecord.observation.usage.totalReported == .missing)
+      expectNat ctx "stream-record-shutdown.b_record.sse_events" 1
+        bRecord.observation.sseEvents
+      expectNat ctx "stream-record-shutdown.b_record.response_bytes"
+        (streamFixture.size / 2) bRecord.observation.responseBytes
+      expect ctx "stream-record-shutdown.a_record.delivery_notRun"
+        (aRecord.delivery == .notRun)
+      expect ctx "stream-record-shutdown.a_record.observation_cancelled"
+        (aRecord.observation.outcome == .cancelled)
+      expect ctx "stream-record-shutdown.a_record.upstream_not_completed"
+        (!aRecord.upstreamCompleted)
+      expect ctx "stream-record-shutdown.a_record.usage_unknown"
+        (aRecord.observation.usage.availability == .unknown)
+  | _, _ => recordFailure ctx "stream-record-shutdown.records_by_model_missing"
+  IO.FS.writeFile (ctx.syncDir ++ "/sibling-b-release") "release\n"
+  let peerExit ← child.wait
+  expect ctx "stream-record-shutdown.peer_exit_zero" (peerExit == 0)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stream-record-shutdown.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stream-record-shutdown.server_outcome: {error}"
+  waitHookIngressEnds rec 2
+  let log ← rec.log.get
+  expectTwoStreamHookPairs ctx "stream-record-shutdown" log
+  let ingressHandles := log.ingressStarts.toList.map fun entry => entry.2
+  checkStreamHookPair ctx "stream-record-shutdown.chat" log ingressHandles
+    newRecords "deepseek-chat-main" "deepseek-chat" .closedEarly .closedEarly
+  checkStreamHookPair ctx "stream-record-shutdown.reasoner" log ingressHandles
+    newRecords "deepseek-reasoner-main" "deepseek-reasoner" .cancelled .notRun
+  match attemptStartForDeployment log "deepseek-chat-main" with
+  | some (_facts, attemptHandle) =>
+      match attemptEndForHandle log attemptHandle with
+      | some (_endHandle, observation) =>
+          expect ctx "stream-record-shutdown.chat.observation_outcome_cancelled"
+            (observation.outcome == .cancelled)
+          expect ctx "stream-record-shutdown.chat.observation_model"
+            (observation.requestedModel == "deepseek-chat")
+      | none => recordFailure ctx "stream-record-shutdown.chat.observation_missing"
+  | none => recordFailure ctx "stream-record-shutdown.chat.attempt_start_missing"
+  match attemptStartForDeployment log "deepseek-reasoner-main" with
+  | some (_facts, attemptHandle) =>
+      match attemptEndForHandle log attemptHandle with
+      | some (_endHandle, observation) =>
+          expect ctx "stream-record-shutdown.reasoner.observation_outcome_cancelled"
+            (observation.outcome == .cancelled)
+          expect ctx "stream-record-shutdown.reasoner.observation_model"
+            (observation.requestedModel == "deepseek-reasoner")
+      | none => recordFailure ctx "stream-record-shutdown.reasoner.observation_missing"
+  | none => recordFailure ctx "stream-record-shutdown.reasoner.attempt_start_missing"
+  expectHookLogUnchanged ctx "stream-record-shutdown" rec log
+  let settledRecords ← ctx.records.get
+  expectNat ctx "stream-record-shutdown.record_count_after_settle"
+    (beforeRecords.size + 2) settledRecords.size
+  expectNat ctx "stream-record-shutdown.credential_lookups" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stream-record-shutdown.upstream_requests" (before.2 + 2)
+    (← stubRequestCount ctx)
+  let rendered := hookRendered log
+  expectExceptionMarkersAbsent ctx "stream-record-shutdown" rendered
+  for name in gateNames do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+
+private def scenarioStreamRecordNoopParity (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-noop-parity"
+  ctx.storeMode.set "ok"
+  setScenario ctx "stream-success"
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let rec1 ← newHookRecorder
+  let row1Ref ← IO.mkRef ({} : StreamParsedResponse)
+  withRoute ctx {
+      lifecycleHooks := recordingHooks rec1
+      onExchange := some (fun _ => pure ()) } fun port => do
+    let beforeRecords ← ctx.records.get
+    let before ← snapshot ctx
+    let response ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    row1Ref.set response
+    assertStreamSuccess ctx "stream-record-noop-parity.observer-disabled" response
+      streamFixture (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-noop-parity.observer-disabled" before
+    checkUpstreamRequest ctx "stream-record-noop-parity.observer-disabled"
+      (before.2 + 1) streamBody "text/event-stream"
+    let afterRecords ← ctx.records.get
+    expectNat ctx "stream-record-noop-parity.observer-disabled.record_delta" 0
+      (afterRecords.size - beforeRecords.size)
+    waitHookIngressEnds rec1 1
+    let log ← rec1.log.get
+    expectStreamSinglePair ctx "stream-record-noop-parity.observer-disabled" log .completed
+    let (_istartFacts, istartHandle) := ingressStartAt log 0
+    let (_astartFacts, astartHandle) := attemptStartAt log 0
+    let (_aendHandle, aendObs) := attemptEndAt log 0
+    expectStreamSuccessObservation
+      ctx "stream-record-noop-parity.observer-disabled.observation" aendObs streamFixture
+    expect ctx "stream-record-noop-parity.observer-disabled.attempt_handle_distinct"
+      (Llm.Instrumentation.AttemptHandle.token? astartHandle !=
+        Llm.Instrumentation.IngressHandle.token? istartHandle)
+    expectHookLogUnchanged ctx "stream-record-noop-parity.observer-disabled" rec1 log
+  let row1 ← row1Ref.get
+  let row2Records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  withRoute ctx {
+      lifecycleHooks := Llm.Instrumentation.Hooks.noop
+      onExchange := some (fun record => row2Records.modify fun current => current.push record) }
+      fun port => do
+    let before ← snapshot ctx
+    let response ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    expectNat ctx "stream-record-noop-parity.noop-hooks.status_equal" row1.status
+      response.status
+    expect ctx "stream-record-noop-parity.noop-hooks.headers_equal"
+      (row1.headers == response.headers)
+    expect ctx "stream-record-noop-parity.noop-hooks.decoded_equal"
+      (response.decoded == row1.decoded && response.decoded == streamFixture)
+    expect ctx "stream-record-noop-parity.noop-hooks.terminal_chunk_equal"
+      (response.terminalChunk == row1.terminalChunk && response.terminalChunk)
+    expectDispatched ctx "stream-record-noop-parity.noop-hooks" before
+    checkUpstreamRequest ctx "stream-record-noop-parity.noop-hooks" (before.2 + 1)
+      streamBody "text/event-stream"
+    let recorded ← waitForCondition (do pure ((← row2Records.get).size >= 1)) 400
+    expect ctx "stream-record-noop-parity.noop-hooks.record_observed" recorded
+    let records ← row2Records.get
+    expectNat ctx "stream-record-noop-parity.noop-hooks.record_count" 1 records.size
+    match records.toList with
+    | record :: _ =>
+        expect ctx "stream-record-noop-parity.noop-hooks.record.observation_success"
+          (record.observation.outcome == .success)
+        expect ctx "stream-record-noop-parity.noop-hooks.record.upstream_completed"
+          record.upstreamCompleted
+        expect ctx "stream-record-noop-parity.noop-hooks.record.delivery_delivered"
+          (record.delivery == .delivered)
+        expect ctx "stream-record-noop-parity.noop-hooks.record.usage_complete"
+          (record.observation.usage.availability == .complete)
+        expect ctx "stream-record-noop-parity.noop-hooks.record.usage_input_known"
+          (record.observation.usage.input == .known 11)
+        expect ctx "stream-record-noop-parity.noop-hooks.record.usage_output_known"
+          (record.observation.usage.output == .known 7)
+        expect ctx "stream-record-noop-parity.noop-hooks.record.usage_total_known"
+          (record.observation.usage.totalReported == .known 18)
+        expectNat ctx "stream-record-noop-parity.noop-hooks.record.sse_events" 3
+          record.observation.sseEvents
+        expectNat ctx "stream-record-noop-parity.noop-hooks.record.response_bytes"
+          streamFixture.size record.observation.responseBytes
+    | [] => recordFailure ctx "stream-record-noop-parity.noop-hooks.record_missing"
+  let row3Start ← snapshot ctx
+  let defaultRef ← IO.mkRef ({} : StreamParsedResponse)
+  let defaultConfig ← makeDefaultLifecycleConfig ctx
+  withConfig ctx defaultConfig fun port => do
+    let beforeRecords ← ctx.records.get
+    let before ← snapshot ctx
+    let response ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    defaultRef.set response
+    assertStreamSuccess ctx "stream-record-noop-parity.default" response streamFixture
+      (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-noop-parity.default" before
+    checkUpstreamRequest ctx "stream-record-noop-parity.default" (before.2 + 1)
+      streamBody "text/event-stream"
+    let recorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 400
+    expect ctx "stream-record-noop-parity.default.record_observed" recorded
+    let records ← ctx.records.get
+    expectNat ctx "stream-record-noop-parity.default.record_count_delta" 1
+      (records.size - beforeRecords.size)
+    match records.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-noop-parity.default.record.observation_success"
+          (record.observation.outcome == .success)
+        expect ctx "stream-record-noop-parity.default.record.upstream_completed"
+          record.upstreamCompleted
+        expect ctx "stream-record-noop-parity.default.record.delivery_delivered"
+          (record.delivery == .delivered)
+        expect ctx "stream-record-noop-parity.default.record.usage_complete"
+          (record.observation.usage.availability == .complete)
+        expect ctx "stream-record-noop-parity.default.record.usage_input_known"
+          (record.observation.usage.input == .known 11)
+        expect ctx "stream-record-noop-parity.default.record.usage_output_known"
+          (record.observation.usage.output == .known 7)
+        expect ctx "stream-record-noop-parity.default.record.usage_total_known"
+          (record.observation.usage.totalReported == .known 18)
+        expectNat ctx "stream-record-noop-parity.default.record.sse_events" 3
+          record.observation.sseEvents
+    | [] => recordFailure ctx "stream-record-noop-parity.default.record_missing"
+  let defaultResp ← defaultRef.get
+  let row3Before ← snapshot ctx
+  let explicitRef ← IO.mkRef ({} : StreamParsedResponse)
+  let explicitRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  withRoute ctx {
+      lifecycleHooks := Llm.Instrumentation.Hooks.noop
+      onExchange := some (fun record =>
+        explicitRecords.modify fun current => current.push record) } fun port => do
+    let response ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    explicitRef.set response
+    assertStreamSuccess ctx "stream-record-noop-parity.explicit" response streamFixture
+      (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-noop-parity.explicit" row3Before
+    checkUpstreamRequest ctx "stream-record-noop-parity.explicit" (row3Before.2 + 1)
+      streamBody "text/event-stream"
+    let recorded ← waitForCondition (do pure ((← explicitRecords.get).size >= 1)) 400
+    expect ctx "stream-record-noop-parity.explicit.record_observed" recorded
+    let records ← explicitRecords.get
+    expectNat ctx "stream-record-noop-parity.explicit.record_count" 1 records.size
+    match records.toList with
+    | record :: _ =>
+        expect ctx "stream-record-noop-parity.explicit.record.observation_success"
+          (record.observation.outcome == .success)
+        expect ctx "stream-record-noop-parity.explicit.record.upstream_completed"
+          record.upstreamCompleted
+        expect ctx "stream-record-noop-parity.explicit.record.delivery_delivered"
+          (record.delivery == .delivered)
+        expect ctx "stream-record-noop-parity.explicit.record.usage_complete"
+          (record.observation.usage.availability == .complete)
+        expect ctx "stream-record-noop-parity.explicit.record.usage_input_known"
+          (record.observation.usage.input == .known 11)
+        expect ctx "stream-record-noop-parity.explicit.record.usage_output_known"
+          (record.observation.usage.output == .known 7)
+        expect ctx "stream-record-noop-parity.explicit.record.usage_total_known"
+          (record.observation.usage.totalReported == .known 18)
+        expectNat ctx "stream-record-noop-parity.explicit.record.sse_events" 3
+          record.observation.sseEvents
+    | [] => recordFailure ctx "stream-record-noop-parity.explicit.record_missing"
+  let explicitResp ← explicitRef.get
+  expectNat ctx "stream-record-noop-parity.parity.status_equal" 200 explicitResp.status
+  expectNat ctx "stream-record-noop-parity.parity.default_status_equal"
+    defaultResp.status explicitResp.status
+  expect ctx "stream-record-noop-parity.parity.headers_equal"
+    (defaultResp.headers == explicitResp.headers)
+  expect ctx "stream-record-noop-parity.parity.decoded_equal"
+    (defaultResp.decoded == explicitResp.decoded &&
+      explicitResp.decoded == streamFixture)
+  expect ctx "stream-record-noop-parity.parity.terminal_chunk_equal"
+    (defaultResp.terminalChunk == explicitResp.terminalChunk &&
+      explicitResp.terminalChunk)
+  expectNat ctx "stream-record-noop-parity.row3.credential_lookups" (row3Start.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stream-record-noop-parity.row3.upstream_requests" (row3Start.2 + 2)
+    (← stubRequestCount ctx)
+
+private def scenarioStreamRecordContainment (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-containment"
+  ctx.storeMode.set "ok"
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let holdFixture ← bodyFixture ctx "responses/stream_hold.sse"
+  for marker in exceptionMarkers do
+    expect ctx ("stream-record-containment.marker_detector_control." ++ marker)
+      (containsSubstr ("prefix:" ++ marker ++ ":suffix") marker)
+  -- Raw throwing callback controls for T1 (all four throw).
+  let recThrow1 ← newHookRecorder
+  let throwHooks1 := throwingHooks recThrow1
+    { ingressStart := true, ingressEnd := true, attemptStart := true, attemptEnd := true }
+  match ← caughtErrorMessage? (throwHooks1.ingressStart { surface := .gateway }) with
+  | some message =>
+      expect ctx "stream-record-containment.throw.control.ingress_start"
+        (containsSubstr message secretGatewayIngressStartMarker)
+  | none => recordFailure ctx "stream-record-containment.throw.control.ingress_start.missing"
+  match ← caughtErrorMessage?
+      (throwHooks1.ingressEnd Llm.Instrumentation.IngressHandle.none
+        { outcome := .refused, mode := none }) with
+  | some message =>
+      expect ctx "stream-record-containment.throw.control.ingress_end"
+        (containsSubstr message secretGatewayIngressEndMarker)
+  | none => recordFailure ctx "stream-record-containment.throw.control.ingress_end.missing"
+  match ← caughtErrorMessage? (throwHooks1.attemptStart defaultAttemptFacts) with
+  | some message =>
+      expect ctx "stream-record-containment.throw.control.attempt_start"
+        (containsSubstr message secretGatewayAttemptStartMarker)
+  | none => recordFailure ctx "stream-record-containment.throw.control.attempt_start.missing"
+  match ← caughtErrorMessage?
+      (throwHooks1.attemptEnd Llm.Instrumentation.AttemptHandle.none
+        syntheticAttemptObservation) with
+  | some message =>
+      expect ctx "stream-record-containment.throw.control.attempt_end"
+        (containsSubstr message secretGatewayAttemptEndMarker)
+  | none => recordFailure ctx "stream-record-containment.throw.control.attempt_end.missing"
+  -- Raw controls for T2 (starts return tokens, ends throw).
+  let recThrow2 ← newHookRecorder
+  let throwHooks2 := throwingHooks recThrow2 { ingressEnd := true, attemptEnd := true }
+  let rawIngressStart ← throwHooks2.ingressStart { surface := .gateway }
+  expect ctx "stream-record-containment.throw.control.t2_ingress_start_present"
+    (ingressTokenPresent rawIngressStart)
+  let rawAttemptStart ← throwHooks2.attemptStart defaultAttemptFacts
+  expect ctx "stream-record-containment.throw.control.t2_attempt_start_present"
+    (attemptTokenPresent rawAttemptStart)
+  match ← caughtErrorMessage?
+      (throwHooks2.ingressEnd Llm.Instrumentation.IngressHandle.none
+        { outcome := .refused, mode := none }) with
+  | some message =>
+      expect ctx "stream-record-containment.throw.control.t2_ingress_end"
+        (containsSubstr message secretGatewayIngressEndMarker)
+  | none => recordFailure ctx "stream-record-containment.throw.control.t2_ingress_end.missing"
+  match ← caughtErrorMessage?
+      (throwHooks2.attemptEnd Llm.Instrumentation.AttemptHandle.none
+        syntheticAttemptObservation) with
+  | some message =>
+      expect ctx "stream-record-containment.throw.control.t2_attempt_end"
+        (containsSubstr message secretGatewayAttemptEndMarker)
+  | none => recordFailure ctx "stream-record-containment.throw.control.t2_attempt_end.missing"
+  -- No-op control route responses.
+  let noopDeliveredRef ← IO.mkRef ({} : StreamParsedResponse)
+  let noopEarlyRef ← IO.mkRef ({} : StreamParsedResponse)
+  withRoute ctx ({} : ConfigArgs) fun port => do
+    setScenario ctx "stream-success"
+    let delivered ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    noopDeliveredRef.set delivered
+    assertStreamSuccess ctx "stream-record-containment.noop.delivered" delivered
+      streamFixture (expectedRequestId? := some "synthetic-request-id-stream")
+    setScenario ctx "stream-hold"
+    match ← tcpIncrementalRawBounded port (rawRequestAtPort ctx port streamBody)
+        (fun decoded => decoded == holdFixture) (pure ()) true 4000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        noopEarlyRef.set response
+        expect ctx "stream-record-containment.noop.early.head_present"
+          response.headPresent
+        expectNat ctx "stream-record-containment.noop.early.status" 200 response.status
+        expect ctx "stream-record-containment.noop.early.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-containment.noop.early.decoded_hold_fixture"
+          (response.decoded == holdFixture)
+        expect ctx "stream-record-containment.noop.early.no_terminal_chunk"
+          (!response.terminalChunk)
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-containment.noop.early.transport: {detail}"
+    | none => recordFailure ctx "stream-record-containment.noop.early.settle_timeout"
+  let noopDelivered ← noopDeliveredRef.get
+  let noopEarly ← noopEarlyRef.get
+  -- T1 route: all four callbacks record then throw.
+  let rec1 ← newHookRecorder
+  let hooks1 := throwingHooks rec1
+    { ingressStart := true, ingressEnd := true, attemptStart := true, attemptEnd := true }
+  withRoute ctx { lifecycleHooks := hooks1, maxInFlight := 1, exchangeDeadlineMs := 5000 }
+      fun port => do
+    setScenario ctx "stream-success"
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    let delivered ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    expectNat ctx "stream-record-containment.t1.delivered.status_equal"
+      noopDelivered.status delivered.status
+    expect ctx "stream-record-containment.t1.delivered.headers_equal"
+      (delivered.headers == noopDelivered.headers)
+    expect ctx "stream-record-containment.t1.delivered.decoded_equal"
+      (delivered.decoded == streamFixture &&
+        delivered.decoded == noopDelivered.decoded)
+    expect ctx "stream-record-containment.t1.delivered.terminal_chunk"
+      delivered.terminalChunk
+    expect ctx "stream-record-containment.t1.delivered.not_error"
+      (parseErrorEnvelope delivered.decoded).isNone
+    expectDispatched ctx "stream-record-containment.t1.delivered" before
+    checkUpstreamRequest ctx "stream-record-containment.t1.delivered" (before.2 + 1)
+      streamBody "text/event-stream"
+    let recorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 400
+    expect ctx "stream-record-containment.t1.delivered.record_observed" recorded
+    let records ← ctx.records.get
+    expectNat ctx "stream-record-containment.t1.delivered.record_delta" 1
+      (records.size - beforeRecords.size)
+    match records.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-containment.t1.delivered.delivery_delivered"
+          (record.delivery == .delivered)
+        expect ctx "stream-record-containment.t1.delivered.observation_success"
+          (record.observation.outcome == .success)
+    | [] => recordFailure ctx "stream-record-containment.t1.delivered.record_missing"
+    waitHookIngressEnds rec1 1
+    let log1 ← rec1.log.get
+    expect ctx "stream-record-containment.t1.delivered.event_order"
+      (log1.events.toList ==
+        ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectNat ctx "stream-record-containment.t1.delivered.ingress_start_count" 1
+      log1.ingressStarts.size
+    expectNat ctx "stream-record-containment.t1.delivered.attempt_start_count" 1
+      log1.attemptStarts.size
+    expectNat ctx "stream-record-containment.t1.delivered.attempt_end_count" 1
+      log1.attemptEnds.size
+    expectNat ctx "stream-record-containment.t1.delivered.ingress_end_count" 1
+      log1.ingressEnds.size
+    let (istartFacts1, _istartHandle1) := ingressStartAt log1 0
+    let (astartFacts1, _astartHandle1) := attemptStartAt log1 0
+    let (aendHandle1, aendObs1) := attemptEndAt log1 0
+    let (iendHandle1, iendFacts1) := ingressEndAt log1 0
+    expect ctx "stream-record-containment.t1.delivered.ingress_surface"
+      (istartFacts1.surface == .gateway)
+    expectStreamAttemptFacts ctx "stream-record-containment.t1.delivered.attempt_start"
+      astartFacts1 (some Llm.Instrumentation.IngressHandle.none)
+    expect ctx "stream-record-containment.t1.delivered.attempt_end_handle_none"
+      (aendHandle1 == Llm.Instrumentation.AttemptHandle.none)
+    expectStreamSuccessObservation ctx "stream-record-containment.t1.delivered.observation"
+      aendObs1 streamFixture
+    expect ctx "stream-record-containment.t1.delivered.ingress_end_handle_none"
+      (iendHandle1 == Llm.Instrumentation.IngressHandle.none)
+    expectIngressEnd ctx "stream-record-containment.t1.delivered.ingress_end_facts"
+      iendFacts1 .completed (some .stream)
+    expectStreamExceptionMarkersAbsent ctx "stream-record-containment.t1.delivered"
+      log1 delivered
+    -- Early-close row on the same T1 route.
+    setScenario ctx "stream-hold"
+    let earlyBefore ← snapshot ctx
+    let earlyRecordsBefore ← ctx.records.get
+    let earlyRef ← IO.mkRef ({} : StreamParsedResponse)
+    match ← tcpIncrementalRawBounded port (rawRequestAtPort ctx port streamBody)
+        (fun decoded => decoded == holdFixture) (pure ()) true 4000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        earlyRef.set response
+        expect ctx "stream-record-containment.t1.early.head_present"
+          response.headPresent
+        expectNat ctx "stream-record-containment.t1.early.status" 200 response.status
+        expect ctx "stream-record-containment.t1.early.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-containment.t1.early.decoded_hold_fixture"
+          (response.decoded == holdFixture)
+        expect ctx "stream-record-containment.t1.early.no_terminal_chunk"
+          (!response.terminalChunk)
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-containment.t1.early.transport: {detail}"
+    | none => recordFailure ctx "stream-record-containment.t1.early.settle_timeout"
+    let earlyResponse ← earlyRef.get
+    expectDispatched ctx "stream-record-containment.t1.early" earlyBefore
+    checkUpstreamRequest ctx "stream-record-containment.t1.early" (earlyBefore.2 + 1)
+      streamBody "text/event-stream"
+    let earlyRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= earlyRecordsBefore.size + 1)) 400
+    expect ctx "stream-record-containment.t1.early.record_observed" earlyRecorded
+    let records2 ← ctx.records.get
+    expectNat ctx "stream-record-containment.t1.early.record_delta" 1
+      (records2.size - earlyRecordsBefore.size)
+    match records2.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-containment.t1.early.delivery_closed_early"
+          (record.delivery == .closedEarly)
+        expect ctx "stream-record-containment.t1.early.observation_cancelled"
+          (record.observation.outcome == .cancelled)
+    | [] => recordFailure ctx "stream-record-containment.t1.early.record_missing"
+    waitHookIngressEnds rec1 2
+    let log2 ← rec1.log.get
+    expectNat ctx "stream-record-containment.t1.early.ingress_start_count" 2
+      log2.ingressStarts.size
+    expectNat ctx "stream-record-containment.t1.early.attempt_start_count" 2
+      log2.attemptStarts.size
+    expectNat ctx "stream-record-containment.t1.early.attempt_end_count" 2
+      log2.attemptEnds.size
+    expectNat ctx "stream-record-containment.t1.early.ingress_end_count" 2
+      log2.ingressEnds.size
+    expectEventSlice ctx "stream-record-containment.t1.early" log2 4
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    let (astartFacts2, _astartHandle2) := attemptStartAt log2 1
+    let (aendHandle2, aendObs2) := attemptEndAt log2 1
+    let (iendHandle2, iendFacts2) := ingressEndAt log2 1
+    expectStreamAttemptFacts ctx "stream-record-containment.t1.early.attempt_start"
+      astartFacts2 (some Llm.Instrumentation.IngressHandle.none)
+    expect ctx "stream-record-containment.t1.early.attempt_end_handle_none"
+      (aendHandle2 == Llm.Instrumentation.AttemptHandle.none)
+    expect ctx "stream-record-containment.t1.early.observation_outcome_cancelled"
+      (aendObs2.outcome == .cancelled)
+    expectStreamPartialObservation ctx "stream-record-containment.t1.early.observation"
+      aendObs2 5 4 9
+    expectNat ctx "stream-record-containment.t1.early.observation.sse_events" 1
+      aendObs2.sseEvents
+    expect ctx "stream-record-containment.t1.early.ingress_end_handle_none"
+      (iendHandle2 == Llm.Instrumentation.IngressHandle.none)
+    expectIngressEnd ctx "stream-record-containment.t1.early.ingress_end_facts"
+      iendFacts2 .closedEarly (some .stream)
+    expectStreamExceptionMarkersAbsent ctx "stream-record-containment.t1.early"
+      log2 earlyResponse
+  -- T2 route: starts return tokens, ends record then throw.
+  let rec2 ← newHookRecorder
+  let hooks2 := throwingHooks rec2 { ingressEnd := true, attemptEnd := true }
+  withRoute ctx { lifecycleHooks := hooks2, maxInFlight := 1, exchangeDeadlineMs := 5000 }
+      fun port => do
+    setScenario ctx "stream-success"
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    let delivered ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    expectNat ctx "stream-record-containment.t2.delivered.status_equal"
+      noopDelivered.status delivered.status
+    expect ctx "stream-record-containment.t2.delivered.headers_equal"
+      (delivered.headers == noopDelivered.headers)
+    expect ctx "stream-record-containment.t2.delivered.decoded_equal"
+      (delivered.decoded == streamFixture &&
+        delivered.decoded == noopDelivered.decoded)
+    expect ctx "stream-record-containment.t2.delivered.terminal_chunk"
+      delivered.terminalChunk
+    expect ctx "stream-record-containment.t2.delivered.not_error"
+      (parseErrorEnvelope delivered.decoded).isNone
+    expectDispatched ctx "stream-record-containment.t2.delivered" before
+    checkUpstreamRequest ctx "stream-record-containment.t2.delivered" (before.2 + 1)
+      streamBody "text/event-stream"
+    let recorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 400
+    expect ctx "stream-record-containment.t2.delivered.record_observed" recorded
+    let records ← ctx.records.get
+    expectNat ctx "stream-record-containment.t2.delivered.record_delta" 1
+      (records.size - beforeRecords.size)
+    match records.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-containment.t2.delivered.delivery_delivered"
+          (record.delivery == .delivered)
+        expect ctx "stream-record-containment.t2.delivered.observation_success"
+          (record.observation.outcome == .success)
+    | [] => recordFailure ctx "stream-record-containment.t2.delivered.record_missing"
+    waitHookIngressEnds rec2 1
+    let log1 ← rec2.log.get
+    expectStreamSinglePair ctx "stream-record-containment.t2.delivered" log1 .completed
+    let (_aendHandle1, aendObs1) := attemptEndAt log1 0
+    expectStreamSuccessObservation ctx "stream-record-containment.t2.delivered.observation"
+      aendObs1 streamFixture
+    let (_istartFacts1, istartHandle1) := ingressStartAt log1 0
+    let (iendHandle1, _iendFacts1) := ingressEndAt log1 0
+    expect ctx "stream-record-containment.t2.delivered.ingress_start_handle_present"
+      (ingressTokenPresent istartHandle1)
+    expect ctx "stream-record-containment.t2.delivered.ingress_end_handle_not_none"
+      (ingressTokenPresent iendHandle1)
+    expectStreamExceptionMarkersAbsent ctx "stream-record-containment.t2.delivered"
+      log1 delivered
+    -- Early-close row on the T2 route.
+    setScenario ctx "stream-hold"
+    let earlyBefore ← snapshot ctx
+    let earlyRecordsBefore ← ctx.records.get
+    let earlyRef ← IO.mkRef ({} : StreamParsedResponse)
+    match ← tcpIncrementalRawBounded port (rawRequestAtPort ctx port streamBody)
+        (fun decoded => decoded == holdFixture) (pure ()) true 4000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        earlyRef.set response
+        expect ctx "stream-record-containment.t2.early.head_present"
+          response.headPresent
+        expectNat ctx "stream-record-containment.t2.early.status" 200 response.status
+        expect ctx "stream-record-containment.t2.early.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-containment.t2.early.decoded_hold_fixture"
+          (response.decoded == holdFixture)
+        expect ctx "stream-record-containment.t2.early.no_terminal_chunk"
+          (!response.terminalChunk)
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-containment.t2.early.transport: {detail}"
+    | none => recordFailure ctx "stream-record-containment.t2.early.settle_timeout"
+    let earlyResponse ← earlyRef.get
+    expectNat ctx "stream-record-containment.t2.early.status_equal"
+      noopEarly.status earlyResponse.status
+    expect ctx "stream-record-containment.t2.early.decoded_equal"
+      (earlyResponse.decoded == holdFixture &&
+        earlyResponse.decoded == noopEarly.decoded)
+    expect ctx "stream-record-containment.t2.early.terminal_chunk_equal"
+      (earlyResponse.terminalChunk == noopEarly.terminalChunk &&
+        !earlyResponse.terminalChunk)
+    expectDispatched ctx "stream-record-containment.t2.early" earlyBefore
+    checkUpstreamRequest ctx "stream-record-containment.t2.early" (earlyBefore.2 + 1)
+      streamBody "text/event-stream"
+    let earlyRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= earlyRecordsBefore.size + 1)) 400
+    expect ctx "stream-record-containment.t2.early.record_observed" earlyRecorded
+    let records2 ← ctx.records.get
+    expectNat ctx "stream-record-containment.t2.early.record_delta" 1
+      (records2.size - earlyRecordsBefore.size)
+    match records2.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-containment.t2.early.delivery_closed_early"
+          (record.delivery == .closedEarly)
+        expect ctx "stream-record-containment.t2.early.observation_cancelled"
+          (record.observation.outcome == .cancelled)
+    | [] => recordFailure ctx "stream-record-containment.t2.early.record_missing"
+    waitHookIngressEnds rec2 2
+    let log2 ← rec2.log.get
+    expectNat ctx "stream-record-containment.t2.early.ingress_start_count" 2
+      log2.ingressStarts.size
+    expectNat ctx "stream-record-containment.t2.early.attempt_start_count" 2
+      log2.attemptStarts.size
+    expectNat ctx "stream-record-containment.t2.early.attempt_end_count" 2
+      log2.attemptEnds.size
+    expectNat ctx "stream-record-containment.t2.early.ingress_end_count" 2
+      log2.ingressEnds.size
+    expect ctx "stream-record-containment.t2.early.events_order"
+      (log2.events.toList ==
+        ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd",
+         "ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectEventSlice ctx "stream-record-containment.t2.early" log2 4
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    expectStreamPairAt ctx "stream-record-containment.t2.early" log2 1 .closedEarly
+    let (_aendHandle2, aendObs2) := attemptEndAt log2 1
+    expect ctx "stream-record-containment.t2.early.observation_outcome_cancelled"
+      (aendObs2.outcome == .cancelled)
+    expectStreamPartialObservation ctx "stream-record-containment.t2.early.observation"
+      aendObs2 5 4 9
+    expectNat ctx "stream-record-containment.t2.early.observation.sse_events" 1
+      aendObs2.sseEvents
+    expectStreamExceptionMarkersAbsent ctx "stream-record-containment.t2.early"
+      log2 earlyResponse
+    -- Sibling delivered request on the T2 route.
+    setScenario ctx "stream-success"
+    let siblingBefore ← snapshot ctx
+    let siblingRecords ← ctx.records.get
+    let sibling ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    assertStreamSuccess ctx "stream-record-containment.t2.sibling" sibling
+      streamFixture (expectedRequestId? := some "synthetic-request-id-stream")
+    expectDispatched ctx "stream-record-containment.t2.sibling" siblingBefore
+    checkUpstreamRequest ctx "stream-record-containment.t2.sibling" (siblingBefore.2 + 1)
+      streamBody "text/event-stream"
+    let siblingRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= siblingRecords.size + 1)) 400
+    expect ctx "stream-record-containment.t2.sibling.record_observed" siblingRecorded
+    let records3 ← ctx.records.get
+    expectNat ctx "stream-record-containment.t2.sibling.record_delta" 1
+      (records3.size - siblingRecords.size)
+    match records3.toList.reverse with
+    | record :: _ =>
+        expect ctx "stream-record-containment.t2.sibling.delivery_delivered"
+          (record.delivery == .delivered)
+        expect ctx "stream-record-containment.t2.sibling.observation_success"
+          (record.observation.outcome == .success)
+    | [] => recordFailure ctx "stream-record-containment.t2.sibling.record_missing"
+    waitHookIngressEnds rec2 3
+    let log3 ← rec2.log.get
+    expectNat ctx "stream-record-containment.t2.sibling.ingress_start_count" 3
+      log3.ingressStarts.size
+    expectNat ctx "stream-record-containment.t2.sibling.attempt_start_count" 3
+      log3.attemptStarts.size
+    expectNat ctx "stream-record-containment.t2.sibling.attempt_end_count" 3
+      log3.attemptEnds.size
+    expectNat ctx "stream-record-containment.t2.sibling.ingress_end_count" 3
+      log3.ingressEnds.size
+    expectEventSlice ctx "stream-record-containment.t2.sibling" log3 8
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    expectStreamPairAt ctx "stream-record-containment.t2.sibling" log3 2 .completed
+    let (_aendHandle3, aendObs3) := attemptEndAt log3 2
+    expectStreamSuccessObservation ctx "stream-record-containment.t2.sibling.observation"
+      aendObs3 streamFixture
+
+private def scenarioStreamRecordPayloadFree (ctx : CheckState) : IO Unit := do
+  emit "stream-hooks" "stream-record-payload-free"
+  ctx.storeMode.set "ok"
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let holdFixture ← bodyFixture ctx "responses/stream_hold.sse"
+  let rec ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec } fun port => do
+    let before ← snapshot ctx
+    let beforeRecords ← ctx.records.get
+    setScenario ctx "stream-success"
+    let delivered ← sendStreamRawAtPort ctx port (rawRequestAtPort ctx port streamBody)
+    assertStreamSuccess ctx "stream-record-payload-free.delivered" delivered
+      streamFixture (expectedRequestId? := some "synthetic-request-id-stream")
+    checkUpstreamRequest ctx "stream-record-payload-free.delivered" (before.2 + 1)
+      streamBody "text/event-stream"
+    let deliveredRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 600
+    expect ctx "stream-record-payload-free.delivered_recorded" deliveredRecorded
+    waitHookIngressEnds rec 1
+    setScenario ctx "stream-hold"
+    let earlyRef ← IO.mkRef ({} : StreamParsedResponse)
+    match ← tcpIncrementalRawBounded port (rawRequestAtPort ctx port streamBody)
+        (fun decoded => decoded == holdFixture) (pure ()) true 4000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        earlyRef.set response
+        expect ctx "stream-record-payload-free.early_close.head_present"
+          response.headPresent
+        expectNat ctx "stream-record-payload-free.early_close.status" 200 response.status
+        expect ctx "stream-record-payload-free.early_close.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "stream-record-payload-free.early_close.decoded_hold_fixture"
+          (response.decoded == holdFixture)
+        expect ctx "stream-record-payload-free.early_close.no_terminal_chunk"
+          (!response.terminalChunk)
+    | some (.error detail) =>
+        recordFailure ctx s!"stream-record-payload-free.early_close.transport: {detail}"
+    | none => recordFailure ctx "stream-record-payload-free.early_close.settle_timeout"
+    checkUpstreamRequest ctx "stream-record-payload-free.early_close" (before.2 + 2)
+      streamBody "text/event-stream"
+    let earlyRecorded ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 2)) 600
+    expect ctx "stream-record-payload-free.early_close_recorded" earlyRecorded
+    waitHookIngressEnds rec 2
+    expectNat ctx "stream-record-payload-free.credential_lookups" (before.1 + 2)
+      (← ctx.lookups.get)
+    expectNat ctx "stream-record-payload-free.upstream_requests" (before.2 + 2)
+      (← stubRequestCount ctx)
+    let afterRecords ← ctx.records.get
+    expectNat ctx "stream-record-payload-free.record_count_delta" 2
+      (afterRecords.size - beforeRecords.size)
+    let newRecords := (afterRecords.toList.drop beforeRecords.size).toArray
+    match recordForDelivery newRecords .delivered,
+        recordForDelivery newRecords .closedEarly with
+    | some deliveredRecord, some earlyRecord =>
+        expect ctx "stream-record-payload-free.delivered_record.observation_success"
+          (deliveredRecord.observation.outcome == .success)
+        expect ctx "stream-record-payload-free.delivered_record.upstream_completed"
+          deliveredRecord.upstreamCompleted
+        expect ctx "stream-record-payload-free.delivered_record.usage_complete"
+          (deliveredRecord.observation.usage.availability == .complete)
+        expect ctx "stream-record-payload-free.delivered_record.usage_input_known"
+          (deliveredRecord.observation.usage.input == .known 11)
+        expect ctx "stream-record-payload-free.delivered_record.usage_output_known"
+          (deliveredRecord.observation.usage.output == .known 7)
+        expect ctx "stream-record-payload-free.delivered_record.usage_total_known"
+          (deliveredRecord.observation.usage.totalReported == .known 18)
+        expectNat ctx "stream-record-payload-free.delivered_record.sse_events" 3
+          deliveredRecord.observation.sseEvents
+        expect ctx "stream-record-payload-free.early_close_record.observation_cancelled"
+          (earlyRecord.observation.outcome == .cancelled)
+        expect ctx "stream-record-payload-free.early_close_record.upstream_not_completed"
+          (!earlyRecord.upstreamCompleted)
+        expect ctx "stream-record-payload-free.early_close_record.usage_partial"
+          (earlyRecord.observation.usage.availability == .partial)
+        expect ctx "stream-record-payload-free.early_close_record.usage_input_known"
+          (earlyRecord.observation.usage.input == .known 5)
+        expect ctx "stream-record-payload-free.early_close_record.usage_output_known"
+          (earlyRecord.observation.usage.output == .known 4)
+        expect ctx "stream-record-payload-free.early_close_record.usage_total_known"
+          (earlyRecord.observation.usage.totalReported == .known 9)
+        expectNat ctx "stream-record-payload-free.early_close_record.sse_events" 1
+          earlyRecord.observation.sseEvents
+    | _, _ => recordFailure ctx "stream-record-payload-free.records_missing"
+    let log ← rec.log.get
+    expectNat ctx "stream-record-payload-free.ingress_start_count" 2
+      log.ingressStarts.size
+    expectNat ctx "stream-record-payload-free.ingress_end_count" 2 log.ingressEnds.size
+    expectNat ctx "stream-record-payload-free.attempt_start_count" 2
+      log.attemptStarts.size
+    expectNat ctx "stream-record-payload-free.attempt_end_count" 2
+      log.attemptEnds.size
+    expect ctx "stream-record-payload-free.events_order"
+      (log.events.toList ==
+        ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd",
+         "ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    let (_e0Handle, e0Facts) := ingressEndAt log 0
+    let (_e1Handle, e1Facts) := ingressEndAt log 1
+    expectIngressEnd ctx "stream-record-payload-free.delivered_ingress_end"
+      e0Facts .completed (some .stream)
+    expectIngressEnd ctx "stream-record-payload-free.early_close_ingress_end"
+      e1Facts .closedEarly (some .stream)
+    expect ctx "stream-record-payload-free.populated_records"
+      (log.ingressStarts.size == 2 && log.ingressEnds.size == 2 &&
+       log.attemptStarts.size == 2 && log.attemptEnds.size == 2 &&
+       log.events.toList ==
+         ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd",
+          "ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    let strings : List String := log.ordered.toList ++ log.rendered.toList
+    let requestText ← readFixtureText ctx "requests/stream_true.json"
+    let successText ← readFixtureText ctx "responses/stream_success.sse"
+    let holdText ← readFixtureText ctx "responses/stream_hold.sse"
+    let origin := s!"https://127.0.0.1:{ctx.stubPort}"
+    let authControl := "Authorization: Bearer " ++ bearerSecret
+    let entries : List (String × String × String) := [
+      ("request_stream_marker", "stream marker", requestText),
+      ("request_messages", "messages", requestText),
+      ("response_stream_id", "chatcmpl-syn-stream-1", successText),
+      ("response_stream_synthetic", "Synthetic ", successText),
+      ("response_stream_answer", "stream answer.", successText),
+      ("response_stream_done", "[DONE]", successText),
+      ("response_stream_choices", "choices", successText),
+      ("response_stream_comment", "synthetic stream comment", successText),
+      ("response_hold_id", "chatcmpl-syn-hold-1", holdText),
+      ("response_hold_content", "held ", holdText),
+      ("url_scheme", "https://", origin),
+      ("loopback_host", "127.0.0.1", origin),
+      ("upstream_path", "/chat/completions", "/chat/completions"),
+      ("ingress_path", "/deepseek/v1/chat/completions", chatCompletionsPath),
+      ("header_authorization", "Authorization", authControl),
+      ("header_bearer", "Bearer ", authControl),
+      ("caller_bearer", bearerSecret, authControl),
+      ("provider_secret", providerSecret, providerSecret),
+      ("exception_ingress_start", secretGatewayIngressStartMarker,
+        secretGatewayIngressStartMarker),
+      ("exception_ingress_end", secretGatewayIngressEndMarker,
+        secretGatewayIngressEndMarker),
+      ("exception_attempt_start", secretGatewayAttemptStartMarker,
+        secretGatewayAttemptStartMarker),
+      ("exception_attempt_end", secretGatewayAttemptEndMarker,
+        secretGatewayAttemptEndMarker)
+    ]
+    for entry in entries do
+      let (name, marker, control) := entry
+      expect ctx s!"stream-record-payload-free.payload_free.{name}"
+        (strings.all fun text => !containsSubstr text marker)
+      expect ctx s!"stream-record-payload-free.payload_free.detector_control.{name}"
+        (containsSubstr control marker)
+    let providerValue :=
+      Llm.Deployment.ProviderId.value Llm.Deployment.ProviderId.deepSeek
+    let benignValues : List (String × String) := [
+      ("deployment_id", "deepseek-chat-main"),
+      ("provider_value", providerValue),
+      ("operation", "chatCompletions"),
+      ("mode", "stream"),
+      ("usage_role", "owner"),
+      ("surface", "gateway"),
+      ("completed", "completed"),
+      ("closedEarly", "closedEarly"),
+      ("cancelled", "cancelled"),
+      ("success", "success"),
+      ("model", "deepseek-chat")
+    ]
+    for entry in benignValues do
+      let (name, value) := entry
+      expect ctx s!"stream-record-payload-free.payload_free.benign_present.{name}"
+        (strings.any fun text => containsSubstr text value)
+
 private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   emit "scenario" name
   match name with
@@ -4214,6 +5977,16 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "record-noop-parity" => scenarioRecordNoopParity ctx
   | "record-concurrent" => scenarioRecordConcurrent ctx
   | "record-payload-free" => scenarioRecordPayloadFree ctx
+  | "stream-record-delivered" => scenarioStreamRecordDelivered ctx
+  | "stream-record-early-close" => scenarioStreamRecordEarlyClose ctx
+  | "stream-record-limit-breach" => scenarioStreamRecordLimitBreach ctx
+  | "stream-record-deadline" => scenarioStreamRecordDeadline ctx
+  | "stream-record-concurrent" => scenarioStreamRecordConcurrent ctx
+  | "stream-record-late-claim" => scenarioStreamRecordLateClaim ctx
+  | "stream-record-shutdown" => scenarioStreamRecordShutdown ctx
+  | "stream-record-noop-parity" => scenarioStreamRecordNoopParity ctx
+  | "stream-record-containment" => scenarioStreamRecordContainment ctx
+  | "stream-record-payload-free" => scenarioStreamRecordPayloadFree ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
 private def individualScenarios : List String := [
@@ -4248,7 +6021,12 @@ private def individualScenarios : List String := [
   "stream-delivery-distinction", "stream-deadline-races",
   "record-refusals", "record-finite", "record-finite-failures",
   "record-containment", "record-noop-parity", "record-concurrent",
-  "record-payload-free"
+  "record-payload-free",
+  "stream-record-delivered", "stream-record-early-close",
+  "stream-record-limit-breach", "stream-record-deadline",
+  "stream-record-concurrent", "stream-record-late-claim",
+  "stream-record-shutdown", "stream-record-noop-parity",
+  "stream-record-containment", "stream-record-payload-free"
 ]
 
 private def addUnique (items : List String) (item : String) : List String :=
@@ -4288,6 +6066,11 @@ private def expandScenario (name : String) : List String :=
   | "lifecycle" => ["record-refusals", "record-finite", "record-finite-failures",
       "record-containment", "record-noop-parity", "record-concurrent",
       "record-payload-free"]
+  | "stream-hooks" => ["stream-record-delivered", "stream-record-early-close",
+      "stream-record-limit-breach", "stream-record-deadline",
+      "stream-record-concurrent", "stream-record-late-claim",
+      "stream-record-shutdown", "stream-record-noop-parity",
+      "stream-record-containment", "stream-record-payload-free"]
   | "all" => individualScenarios
   | other => [other]
 
