@@ -13,6 +13,8 @@
 # stream-late-claim, stream-pending-limit, stream-observation-pending-limit,
 # stream-observation-eof-unverified, stream-response-bound, stream-early-close,
 # stream-delivery-distinction, stream-deadline-races,
+# finite-record-success, finite-record-provider-error, finite-record-timeout,
+# finite-record-no-dispatch, finite-record-mixed,
 # body-limit-too-large, body-limit-streamed, body-trailers, body-read-deadline-stalled,
 # body-read-deadline-control, unknown-extension,
 # trailing-whitespace, deployment, deployment-duplicate-key, forwarding,
@@ -27,7 +29,7 @@
 # upstream-oversized, upstream-transport, credential-missing, credential-refused,
 # credential-throws, credential-ordering, capacity, or the groups route, auth, admission,
 # deployment, forwarding, headers, upstream-errors, credential, expect, body-deadline,
-# streaming, all);
+# streaming, finite, all);
 # `closure` selects only the closure check.
 set -euo pipefail
 export LC_ALL=C

@@ -22,9 +22,15 @@ immutable deployment registry, gateway request limits and credential lookup, and
 handoff owner. A permit is reserved before a job is submitted; a full or stopped runner refuses
 before any credential lookup or provider call.
 
-The finite path runs exactly one `Client.runFinite` under the absolute exchange deadline and
-publishes its single terminal result to the waiting handler; no exchange handle escapes the runner
-and the client performs its own one terminal cleanup. The streaming path opens one exchange
+The finite path opens exactly one client exchange under the absolute exchange deadline, awaits its
+head, drains the bounded body and reads its single terminal observation, then publishes its single
+terminal result to the waiting handler; no exchange handle escapes the runner and the client
+performs its own one terminal cleanup. Each dispatched finite attempt allocates one local exchange
+id, releases its permit once and emits one payload-free terminal record carrying the single client
+observation and delivery `.responseUnconfirmed`: the runner returns the response or sanitised error
+to the route for downstream writing and cannot confirm that the downstream client received it.
+Capacity refusal, spawn failure and pre-dispatch `openExchange` errors capture no observation, emit
+no record and make no provider call. The streaming path opens one exchange
 handle on the runner executor and hands it to the gateway's per-exchange `Handoff` owner once the
 upstream head is known. A background reaper and lazy claim/shutdown paths expire only their own
 pending entries, cancel and reap the exchange once, release the permit once and emit the single
@@ -358,35 +364,68 @@ def shutdown (runner : Runner) : IO Unit := do
     LeanIn.Runtime.Carriers.join runner.carriers
   catch _ => pure ()
 
+private partial def drainFinite (handle : LlmClientLeanin.ExchangeHandle) (acc : ByteArray) :
+    LeanIn.Task.Async (Except LlmClientLeanin.ExchangeError ByteArray) := do
+  match ← LlmClientLeanin.ExchangeHandle.next handle with
+  | .error error => pure (.error error)
+  | .ok none => pure (.ok acc)
+  | .ok (some bytes) => drainFinite handle (acc ++ bytes)
+
 /-- Reserve a permit, submit exactly one finite exchange job to the runner executor, and await
-its single terminal result on the calling pinned lane. A capacity refusal or spawn failure makes
-no credential lookup and no provider call. -/
+its single terminal result on the calling pinned lane. Each dispatched attempt allocates one
+exchange id, captures the single client observation on success or head/drain error, releases its
+permit once and emits one terminal record with delivery `.responseUnconfirmed`. A capacity
+refusal, spawn failure or pre-dispatch open error makes no record, and capacity refusal or spawn
+failure makes no credential lookup and no provider call. -/
 def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
     LeanIn.Runtime.Pinned (Except GatewayError LlmClientLeanin.FiniteResult) := do
   let reserved ← LeanIn.Runtime.Pinned.liftIO (tryReserve runner)
   if !reserved then
     pure (.error .upstreamFailed)
   else do
+    let exchangeId ← LeanIn.Runtime.Pinned.liftIO (nextExchangeId runner)
     let channel ← LeanIn.Runtime.Pinned.liftIO
       (LeanIn.Task.Sync.Channel.new
         (Except GatewayError LlmClientLeanin.FiniteResult) 1)
     let outcomeRef ← LeanIn.Runtime.Pinned.liftIO
       (IO.mkRef (none : Option (Except GatewayError LlmClientLeanin.FiniteResult)))
+    let observationRef ← LeanIn.Runtime.Pinned.liftIO
+      (IO.mkRef (none : Option Llm.Lifecycle.Observation))
     let deadlineMs := runner.exchangeDeadlineMs
     let job : LeanIn.Task.Async Unit := do
       let body : LeanIn.Task.Async Unit := do
-        let result ← LlmClientLeanin.Client.runFinite runner.client input
-          { deadlineMs := some deadlineMs }
-        let mapped : Except GatewayError LlmClientLeanin.FiniteResult :=
-          match result with
-          | .ok finite => .ok finite
-          | .error error => .error (mapClientError error)
-        LeanIn.Task.Async.ofIO (outcomeRef.set (some mapped))
+        let result : Except GatewayError LlmClientLeanin.FiniteResult ← do
+          match ← LlmClientLeanin.Client.openExchange runner.client input
+              { deadlineMs := some deadlineMs } with
+          | .error error =>
+              pure (.error (mapClientError error))
+          | .ok handle =>
+              match ← LlmClientLeanin.ExchangeHandle.head handle with
+              | .error error =>
+                  let observation ← LlmClientLeanin.ExchangeHandle.result handle
+                  LeanIn.Task.Async.ofIO (observationRef.set (some observation))
+                  pure (.error (mapClientError error))
+              | .ok head =>
+                  match ← drainFinite handle ByteArray.empty with
+                  | .error error =>
+                      let observation ← LlmClientLeanin.ExchangeHandle.result handle
+                      LeanIn.Task.Async.ofIO (observationRef.set (some observation))
+                      pure (.error (mapClientError error))
+                  | .ok body =>
+                      let observation ← LlmClientLeanin.ExchangeHandle.result handle
+                      LeanIn.Task.Async.ofIO (observationRef.set (some observation))
+                      pure (.ok { head := head, body := body, observation := observation })
+        LeanIn.Task.Async.ofIO (outcomeRef.set (some result))
       let fin : LeanIn.Task.Async Unit := do
         let mapped ← LeanIn.Task.Async.ofIO do
           let outcome? ← outcomeRef.get
           let outcome := outcome?.getD (.error .upstreamFailed)
+          let observation? ← observationRef.get
           release runner
+          match observation? with
+          | some observation =>
+              emitRecord runner exchangeId observation .responseUnconfirmed
+          | none => pure ()
           pure outcome
         let _ ← LeanIn.Task.Sync.Channel.send channel mapped
         pure ()
