@@ -238,6 +238,8 @@ private def streamProducer (runner : Exchange.Runner) (handoffId : Handoff.Hando
       Exchange.Runner.reapExpiredClaim runner entry .notRun
       throw (.userError "the streaming handoff claim expired before the producer entered")
   | .claimed entry =>
+      LeanIn.Runtime.Pinned.liftIO
+        (Exchange.Runner.markAdmittedHandoffClaimed runner entry.exchangeId)
       deliverClaimed runner entry sink
 
 private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInput) :
@@ -246,92 +248,136 @@ private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInp
   let runner := ctx.runner
   let startNs ← LeanIn.Runtime.Pinned.liftIO config.clock.now
   let deadlineNs := startNs + config.exchangeDeadlineMs * 1000000
-  let reserved ← LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.tryReserve runner)
-  if !reserved then
-    pure (errorPlan .upstreamFailed)
-  else do
-    match ← LeanIn.Runtime.Pinned.liftIO (Handoff.reserve runner.handoff) with
-    | none =>
-        LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
-        pure (errorPlan .upstreamFailed)
-    | some handoffId =>
-        let exchangeId ← LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.nextExchangeId runner)
-        let nowNs ← LeanIn.Runtime.Pinned.liftIO config.clock.now
-        let remainingMs := if deadlineNs > nowNs then (deadlineNs - nowNs) / 1000000 else 0
-        match ← Exchange.Runner.openStreaming runner input
-            { deadlineMs := some remainingMs } with
-        | .error error =>
-            LeanIn.Runtime.Pinned.liftIO (Handoff.cancelReservation runner.handoff handoffId)
-            LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
-            pure (errorPlan error)
-        | .ok handle =>
-            match ← Exchange.Runner.awaitHead runner handle with
-            | .error error =>
-                let observation? ← Exchange.Runner.observationOf runner handle
-                LeanIn.Runtime.Pinned.liftIO
-                  (Handoff.cancelReservation runner.handoff handoffId)
-                LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
-                match observation? with
-                | some observation =>
-                    let delivery : Delivery.DeliveryOutcome :=
-                      if error == .deadline then .deadline else .preCommitError
-                    LeanIn.Runtime.Pinned.liftIO
-                      (Exchange.Runner.emitRecordOnly runner exchangeId observation delivery)
-                | none => pure ()
-                pure (errorPlan (Exchange.mapClientError error))
-            | .ok head =>
-                if head.status != 200 then
-                    let body ← drainStreamPinned runner handle config.maxResponseBytes ByteArray.empty
-                    let observation? ← Exchange.Runner.observationOf runner handle
-                    LeanIn.Runtime.Pinned.liftIO
-                      (Handoff.cancelReservation runner.handoff handoffId)
-                    LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
-                    match observation? with
-                    | some observation =>
-                        LeanIn.Runtime.Pinned.liftIO
-                          (Exchange.Runner.emitRecordOnly runner exchangeId observation
-                            .preCommitError)
-                    | none => pure ()
-                    let mapped := mapHeadStatusError head.status body observation?
-                    pure (errorPlanWithHeaders mapped (some head.headers))
-                else if !isValidStreamHead head.headers then
-                    let _ ← drainStreamPinned runner handle config.maxResponseBytes ByteArray.empty
-                    let observation? ← Exchange.Runner.observationOf runner handle
-                    LeanIn.Runtime.Pinned.liftIO
-                      (Handoff.cancelReservation runner.handoff handoffId)
-                    LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
-                    match observation? with
-                    | some observation =>
-                        LeanIn.Runtime.Pinned.liftIO
-                          (Exchange.Runner.emitRecordOnly runner exchangeId observation
-                            .preCommitError)
-                    | none => pure ()
-                    pure (errorPlanWithHeaders (mapNonSse200Error observation?)
-                      (some head.headers))
-                else do
-                    let deposited ← LeanIn.Runtime.Pinned.liftIO
-                      (Handoff.deposit runner.handoff handoffId exchangeId handle)
-                    if !deposited then
-                        let observation? ← Exchange.Runner.observationOf runner handle
-                        LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
-                        match observation? with
-                        | some observation =>
-                            LeanIn.Runtime.Pinned.liftIO
-                              (Exchange.Runner.emitRecordOnly runner exchangeId observation
-                                .preCommitError)
-                        | none => pure ()
-                        pure (errorPlanWithHeaders .upstreamFailed (some head.headers))
-                    else do
-                        LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.reapExpiredAsync runner)
-                        let headResponse : Http.Server.StreamingResponseHead := {
-                          version := Http.Version.http11
-                          status := { code := 200 }
-                          headers := Headers.streamingResponseHeaders head.headers
-                        }
-                        pure (.streaming headResponse {
-                          trailers := #[]
-                          produce := fun sink => streamProducer runner handoffId sink
-                        })
+  match ← LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.admitStreaming runner) with
+  | none =>
+      pure (errorPlan .upstreamFailed)
+  | some exchangeId =>
+    let depositedRef ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+    let handleRef ← LeanIn.Runtime.Pinned.liftIO
+      (IO.mkRef (none : Option LlmClientLeanin.ExchangeHandle))
+    let body : LeanIn.Runtime.Pinned HttpServerLeanin.ResponsePlan := do
+      match ← LeanIn.Runtime.Pinned.liftIO (Handoff.reserve runner.handoff) with
+      | none =>
+          LeanIn.Runtime.Pinned.liftIO
+            (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+          pure (errorPlan .upstreamFailed)
+      | some handoffId =>
+          let nowNs ← LeanIn.Runtime.Pinned.liftIO config.clock.now
+          let remainingMs := if deadlineNs > nowNs then (deadlineNs - nowNs) / 1000000 else 0
+          match ← Exchange.Runner.openStreaming runner input
+              { deadlineMs := some remainingMs } with
+          | .error error =>
+              LeanIn.Runtime.Pinned.liftIO
+                (Handoff.cancelReservation runner.handoff handoffId)
+              LeanIn.Runtime.Pinned.liftIO
+                (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+              pure (errorPlan error)
+          | .ok handle =>
+              LeanIn.Runtime.Pinned.liftIO (handleRef.set (some handle))
+              LeanIn.Runtime.Pinned.liftIO
+                (Exchange.Runner.registerAdmittedHandle runner exchangeId handle)
+              match ← Exchange.Runner.awaitHead runner handle with
+              | .error error =>
+                  let observation? ← Exchange.Runner.observationOf runner handle
+                  LeanIn.Runtime.Pinned.liftIO
+                    (Handoff.cancelReservation runner.handoff handoffId)
+                  match observation? with
+                  | some observation =>
+                      let delivery : Delivery.DeliveryOutcome :=
+                        if error == .deadline then .deadline else .preCommitError
+                      LeanIn.Runtime.Pinned.liftIO
+                        (Exchange.Runner.settleAdmitted runner exchangeId observation delivery)
+                  | none =>
+                      LeanIn.Runtime.Pinned.liftIO
+                        (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+                  pure (errorPlan (Exchange.mapClientError error))
+              | .ok head =>
+                  if head.status != 200 then
+                      let body ← drainStreamPinned runner handle config.maxResponseBytes
+                        ByteArray.empty
+                      let observation? ← Exchange.Runner.observationOf runner handle
+                      LeanIn.Runtime.Pinned.liftIO
+                        (Handoff.cancelReservation runner.handoff handoffId)
+                      match observation? with
+                      | some observation =>
+                          LeanIn.Runtime.Pinned.liftIO
+                            (Exchange.Runner.settleAdmitted runner exchangeId observation
+                              .preCommitError)
+                      | none =>
+                          LeanIn.Runtime.Pinned.liftIO
+                            (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+                      let mapped := mapHeadStatusError head.status body observation?
+                      pure (errorPlanWithHeaders mapped (some head.headers))
+                  else if !isValidStreamHead head.headers then
+                      let _ ← drainStreamPinned runner handle config.maxResponseBytes
+                        ByteArray.empty
+                      let observation? ← Exchange.Runner.observationOf runner handle
+                      LeanIn.Runtime.Pinned.liftIO
+                        (Handoff.cancelReservation runner.handoff handoffId)
+                      match observation? with
+                      | some observation =>
+                          LeanIn.Runtime.Pinned.liftIO
+                            (Exchange.Runner.settleAdmitted runner exchangeId observation
+                              .preCommitError)
+                      | none =>
+                          LeanIn.Runtime.Pinned.liftIO
+                            (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+                      pure (errorPlanWithHeaders (mapNonSse200Error observation?)
+                        (some head.headers))
+                  else do
+                      let deposited ← LeanIn.Runtime.Pinned.liftIO
+                        (Handoff.deposit runner.handoff handoffId exchangeId handle
+                          (runnerAdmitted := true))
+                      if !deposited then
+                          let observation? ← Exchange.Runner.observationOf runner handle
+                          match observation? with
+                          | some observation =>
+                              LeanIn.Runtime.Pinned.liftIO
+                                (Exchange.Runner.settleAdmitted runner exchangeId observation
+                                  .preCommitError)
+                          | none =>
+                              LeanIn.Runtime.Pinned.liftIO
+                                (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+                          pure (errorPlanWithHeaders .upstreamFailed (some head.headers))
+                      else do
+                          LeanIn.Runtime.Pinned.liftIO (depositedRef.set true)
+                          LeanIn.Runtime.Pinned.liftIO
+                            (Exchange.Runner.markAdmittedHandoffPending runner exchangeId)
+                          LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.reapExpiredAsync runner)
+                          let headResponse : Http.Server.StreamingResponseHead := {
+                            version := Http.Version.http11
+                            status := { code := 200 }
+                            headers := Headers.streamingResponseHeaders head.headers
+                          }
+                          pure (.streaming headResponse {
+                            trailers := #[]
+                            produce := fun sink => streamProducer runner handoffId sink
+                          })
+    let cleanup : LeanIn.Runtime.Pinned Unit := do
+      let deposited ← LeanIn.Runtime.Pinned.liftIO depositedRef.get
+      if deposited then
+        pure ()
+      else do
+        let active ← LeanIn.Runtime.Pinned.liftIO
+          (Exchange.Runner.admissionActive runner exchangeId)
+        if !active then
+          pure ()
+        else do
+          let handle? ← LeanIn.Runtime.Pinned.liftIO handleRef.get
+          match handle? with
+          | some handle =>
+              let observation? ← Exchange.Runner.observationOf runner handle
+              match observation? with
+              | some observation =>
+                  LeanIn.Runtime.Pinned.liftIO
+                    (Exchange.Runner.settleAdmittedPreCommit runner exchangeId observation)
+              | none =>
+                  LeanIn.Runtime.Pinned.liftIO
+                    (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+          | none =>
+              LeanIn.Runtime.Pinned.liftIO
+                (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
+    LeanIn.Runtime.Pinned.finally body cleanup
 
 private def handleRequest (ctx : RouteContext)
     (request : HttpServerLeanin.PinnedStreamingRequest) :
@@ -431,6 +477,23 @@ def GatewayServer.serverCarrierTids (server : GatewayServer) : IO (List UInt64) 
         if counter.tid == 0 then none else some counter.tid)
   | none => pure []
 
+/-- Read-only observation: admitted exchange ids still unsettled by the route's runner. -/
+def GatewayServer.shutdownRemainingIds (server : GatewayServer) : IO (List Nat) :=
+  Exchange.Runner.shutdownRemainingIds server.runner
+
+/-- Read-only observation: number of admitted exchanges still unsettled by the route's runner. -/
+def GatewayServer.shutdownIncompleteCount (server : GatewayServer) : IO Nat :=
+  Exchange.Runner.shutdownIncompleteCount server.runner
+
+/-- Read-only observation: the route runner's last shutdown report, when shutdown has run. -/
+def GatewayServer.lastShutdownReport (server : GatewayServer) :
+    IO (Option Exchange.ShutdownReport) :=
+  Exchange.Runner.lastShutdownReport server.runner
+
+/-- Read-only observation: whether the route runner still has any unsettled admitted exchange. -/
+def GatewayServer.shutdownIncomplete (server : GatewayServer) : IO Bool :=
+  Exchange.Runner.shutdownIncomplete server.runner
+
 /-- Wait a bounded moment for the metered server carrier group to record every carrier's tid so
 the read-only carrier observation is complete as soon as the route is announced. -/
 private partial def awaitServerCarrierTids (executor : LeanIn.Runtime.Executor 256)
@@ -491,25 +554,80 @@ def start (config : GatewayConfig) (port : UInt16 := 0) (carriers : Nat := 1) :
   | .error error => do
       try executor.stop catch _ => pure ()
       let _ ← IO.wait serverTask
-      try runner.shutdown catch _ => pure ()
+      try
+        let _ ← runner.shutdown
+        pure ()
+      catch _ => pure ()
       throw error
+
+private partial def awaitServerTaskBounded
+    (task : _root_.Task (Except IO.Error (Except IO.Error Unit))) (deadlineNs : Nat) :
+    IO (Option (Except IO.Error Unit)) := do
+  if ← IO.hasFinished task then
+    match ← IO.wait task with
+    | .ok outcome => pure (some outcome)
+    | .error error => pure (some (.error (.userError (toString error))))
+  else
+    let nowNs ← IO.monoNanosNow
+    if nowNs >= deadlineNs then
+      pure none
+    else do
+      IO.sleep 1
+      awaitServerTaskBounded task deadlineNs
 
 namespace GatewayServer
 
-/-- Stop accepting connections by stopping the server executor, await the route task, then drain
-the exchange runner. Returns the route's terminal outcome. -/
+/-- Stop admission and settle every admitted exchange through the runner's bounded control path
+before stopping the server executor and awaiting the route task within the same configured
+shutdown deadline. Returns the explicit incomplete-drain diagnostic if either the runner
+settlement or the server task does not finish within the deadline, while preserving the normal
+external-stop `.ok ()` mapping for `runCarriersWait: no result` and containing stop errors. -/
 def stop (server : GatewayServer) : IO (Except IO.Error Unit) := do
+  let startNs ← IO.monoNanosNow
+  let deadlineNs := startNs + server.runner.shutdownDeadlineMs * 1000000
+  let runnerOutcome ← try
+      let report ← server.runner.shutdown
+      pure (report, (none : Option String))
+    catch error =>
+      let remaining ←
+        try server.runner.shutdownRemainingIds catch _ => pure []
+      pure ({ complete := false, remaining := remaining }, some (toString error))
   try server.executor.stop catch _ => pure ()
-  let outcome ← match ← IO.wait server.serverTask with
-    | .ok outcome => pure outcome
-    | .error error => pure (.error (.userError (toString error)))
-  try server.runner.shutdown catch _ => pure ()
-  -- The pinned group route has no stop token of its own; stopping its executor ends the
-  -- carrier wait without a program result, which is the normal external-stop outcome.
-  pure (match outcome with
-    | .error (.userError message) =>
-        if message == "runCarriersWait: no result" then .ok () else outcome
-    | other => other)
+  let outcome? ← awaitServerTaskBounded server.serverTask deadlineNs
+  let runnerReport := runnerOutcome.1
+  let runnerError? := runnerOutcome.2
+  let runnerDiagnostic? : Option String :=
+    if runnerReport.complete then
+      match runnerError? with
+      | some message => some s!"incomplete gateway shutdown: {message}"
+      | none => none
+    else
+      some (runnerReport.diagnostic ++
+        match runnerError? with
+        | some message => s!" ({message})"
+        | none => "")
+  let serverDiagnostic? : Option String :=
+    match outcome? with
+    | none =>
+        some s!"incomplete gateway server shutdown: server task did not finish within {server.runner.shutdownDeadlineMs} ms"
+    | some _ => none
+  match runnerDiagnostic?, serverDiagnostic? with
+  | some runnerMessage, some serverMessage =>
+      pure (.error (.userError s!"{runnerMessage}; {serverMessage}"))
+  | some runnerMessage, none =>
+      pure (.error (.userError runnerMessage))
+  | none, some serverMessage =>
+      pure (.error (.userError serverMessage))
+  | none, none =>
+      match outcome? with
+      | some outcome =>
+          -- The pinned group route has no stop token of its own; stopping its executor ends the
+          -- carrier wait without a program result, which is the normal external-stop outcome.
+          pure (match outcome with
+            | .error (.userError message) =>
+                if message == "runCarriersWait: no result" then .ok () else outcome
+            | other => other)
+      | none => pure (.error (.userError "incomplete gateway server shutdown"))
 
 end GatewayServer
 

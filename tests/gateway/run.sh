@@ -30,7 +30,9 @@
 # upstream-status-500-retry, upstream-malformed, upstream-deadline,
 # upstream-oversized, upstream-transport, credential-missing, credential-refused,
 # credential-throws, credential-ordering, capacity, lane-capacity-ownership,
-# cross-lane-capacity, cancel-queued-data, or the groups
+# cross-lane-capacity, cancel-queued-data, bounded-shutdown,
+# bounded-shutdown-report, bounded-shutdown-incomplete, shutdown-data-capacity,
+# or the groups
 # route, auth, admission, deployment, forwarding, headers, upstream-errors, credential,
 # expect, body-deadline, streaming, runtime, finite, all);
 # `closure` selects only the closure check.

@@ -99,7 +99,10 @@ structure GatewayConfig where
   serverName : Option String := none
   /-- Total connect budget in milliseconds. -/
   connectTimeoutMs : Nat := 10000
-  /-- Finite drain deadline in milliseconds. -/
+  /-- Upper bound on the finite upstream client drain deadline in milliseconds. The runner
+  bounds the client's effective drain deadline strictly below `shutdownDeadlineMs` (at most a
+  quarter of the shutdown budget) so cancellation cleanup settles inside the bounded shutdown
+  window; a value of `0` remains immediate force-close. -/
   drainDeadlineMs : Nat := 5000
   /-- Stream observation bounds, independent of this configuration's transport `maxResponseBytes`
   body bound. `maxPendingEventBytes` is a hard exchange limit in stream mode, checked before
@@ -114,6 +117,8 @@ structure GatewayConfig where
   handoffDeadlineMs : Nat := 5000
   /-- Maximum reserved plus pending handoff entries. -/
   maxPendingHandoffs : Nat := 4
+  /-- Bounded wall-clock shutdown drain budget in milliseconds. -/
+  shutdownDeadlineMs : Nat := 5000
   /-- The payload-free terminal exchange observer, called once with the terminal record of each
   observed exchange: each streaming exchange that yields an observation, including streaming
   pre-commit failures, and each dispatched finite attempt whether it succeeds, returns a
@@ -144,7 +149,8 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     (streamLimits : Llm.Limits.StreamLimits := {})
     (handoffDeadlineMs : Nat := 5000)
     (maxPendingHandoffs : Nat := 4)
-    (onExchange : Delivery.ExchangeObserver := fun _ => pure ()) :
+    (onExchange : Delivery.ExchangeObserver := fun _ => pure ())
+    (shutdownDeadlineMs : Nat := 5000) :
     Except GatewayError GatewayConfig := do
   let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
     | .ok registry => pure registry
@@ -161,6 +167,8 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     throw (.invalidRequest (some "handoffDeadlineMs"))
   if maxPendingHandoffs == 0 then
     throw (.invalidRequest (some "maxPendingHandoffs"))
+  if shutdownDeadlineMs == 0 then
+    throw (.invalidRequest (some "shutdownDeadlineMs"))
   pure {
     deployments := registry
     bearer := bearer
@@ -179,6 +187,7 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     streamLimits := streamLimits
     handoffDeadlineMs := handoffDeadlineMs
     maxPendingHandoffs := maxPendingHandoffs
+    shutdownDeadlineMs := shutdownDeadlineMs
     onExchange := onExchange
   }
 

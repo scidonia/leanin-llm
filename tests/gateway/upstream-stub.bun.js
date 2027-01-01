@@ -848,6 +848,72 @@ function handleRequest(socket, request) {
     })();
     return;
   }
+  if (scenario === "stream-shutdown-phases") {
+    const role = (() => {
+      try {
+        return fs.readFileSync(path.join(syncDir, "shutdown-role"), "utf8").trim();
+      } catch (_) {
+        return "";
+      }
+    })();
+    if (role === "finite") {
+      fs.writeFileSync(path.join(syncDir, "shutdown-finite-request"), "finite\n");
+      (async () => {
+        try {
+          const released = await waitFileOrClose("shutdown-release-finite", socket, 6000);
+          if (!released || socket.destroyed) return;
+          sendResponse(socket, 200, [], "application/json", successResponse);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    if (role === "await-head") {
+      fs.writeFileSync(path.join(syncDir, "shutdown-await-request"), "await\n");
+      (async () => {
+        try {
+          const released = await waitFileOrClose("shutdown-release-await", socket, 6000);
+          if (!released || socket.destroyed) return;
+          sendStreamFixture(socket, streamSuccessSse, [], [streamSuccessSse.length]);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    if (role === "pending") {
+      fs.writeFileSync(path.join(syncDir, "shutdown-pending-request"), "pending\n");
+      (async () => {
+        try {
+          const released = await waitForFile("shutdown-pending-head-release", 6000);
+          if (!released || socket.destroyed) return;
+          if (!sendStreamHead(socket, [], "text/event-stream")) return;
+          fs.writeFileSync(path.join(syncDir, "shutdown-pending-head-sent"), "sent\n");
+          await waitSocketClose(socket, 8000);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    if (role === "claimed") {
+      fs.writeFileSync(path.join(syncDir, "shutdown-claimed-request"), "claimed\n");
+      if (!sendStreamHead(socket, [], "text/event-stream")) return;
+      writeStreamChunk(socket, firstStreamEvent);
+      fs.writeFileSync(path.join(syncDir, "shutdown-claimed-first-chunk-sent"), "sent\n");
+      (async () => {
+        try {
+          await waitSocketClose(socket, 8000);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    sendResponse(socket, 200, [], "application/json", successResponse);
+    return;
+  }
   if (scenario === "slow-success") {
     (async () => {
       try {

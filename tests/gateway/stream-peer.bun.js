@@ -23,15 +23,33 @@
 //     signals <syncDir>/cq-peer-b-first-chunk. Waits for <syncDir>/cq-a-close, resets A, signals
 //     <syncDir>/cq-peer-a-closed, then waits for <syncDir>/cq-b-release and writes B's raw wire
 //     bytes to <syncDir>/cq-peer-b-capture.
+//   shutdown-pending
+//     Opens one streaming chat connection, signals <syncDir>/shutdown-pending-sent, waits for
+//     <syncDir>/shutdown-pending-reset, resets the connection with RST and signals
+//     <syncDir>/shutdown-pending-reset-done.
+//   shutdown-data-capacity
+//     Opens connection A (reasoner), waits for its first decoded chunk, pauses socket reads,
+//     writes A's wire prefix to <syncDir>/cl-peer-a-capture and signals
+//     <syncDir>/cl-peer-a-paused. Waits for <syncDir>/cl-b-start, opens B (chat), waits for
+//     B's first decoded chunk, signals <syncDir>/cl-peer-b-first-chunk, waits for
+//     <syncDir>/cl-b-release and writes B's raw wire bytes to <syncDir>/cl-peer-b-capture.
+//     Signals <syncDir>/sd-peer-b-done, waits for <syncDir>/sd-peer-release-a, resets A and
+//     signals <syncDir>/sd-peer-a-closed.
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 
 const [mode, portText, fixturesDir, syncDir] = process.argv.slice(2);
-const modes = ["sibling", "cross-lane-capacity", "cancel-queued-data"];
+const modes = [
+  "sibling",
+  "cross-lane-capacity",
+  "cancel-queued-data",
+  "shutdown-pending",
+  "shutdown-data-capacity",
+];
 if (!modes.includes(mode) || !portText || !fixturesDir || !syncDir) {
   console.error(
-    "usage: bun stream-peer.bun.js <sibling|cross-lane-capacity|cancel-queued-data> <port> <fixturesDir> <syncDir>",
+    "usage: bun stream-peer.bun.js <sibling|cross-lane-capacity|cancel-queued-data|shutdown-pending|shutdown-data-capacity> <port> <fixturesDir> <syncDir>",
   );
   process.exit(2);
 }
@@ -97,6 +115,10 @@ function firstChunkComplete(buffer) {
 
 function resetAndWaitClose(sock) {
   return new Promise((resolve, reject) => {
+    if (sock.destroyed || sock.readyState === "closed") {
+      resolve();
+      return;
+    }
     const timer = setTimeout(
       () => reject(new Error("timed out waiting for close after reset")),
       10000,
@@ -221,6 +243,52 @@ async function runCrossLaneCapacity() {
   sockB.destroy();
 }
 
+async function runShutdownPending() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const sock = await connect();
+  sock.on("error", () => {});
+  sock.write(requestBytes(chatBody));
+  fs.writeFileSync(path.join(syncDir, "shutdown-pending-sent"), "sent\n");
+  await waitFile(path.join(syncDir, "shutdown-pending-reset"), 10000);
+  await resetAndWaitClose(sock);
+  fs.writeFileSync(path.join(syncDir, "shutdown-pending-reset-done"), "done\n");
+}
+
+async function runShutdownDataCapacity() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const reasonerBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
+  );
+  const a = openTracked(reasonerBody);
+  const sockA = await a.sock;
+  await waitBuffer(a.sock, a.state, firstChunkComplete, "A first chunk");
+  sockA.pause();
+  fs.writeFileSync(path.join(syncDir, "cl-peer-a-capture"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "cl-peer-a-paused"), "paused\n");
+
+  await waitFile(path.join(syncDir, "cl-b-start"), 10000);
+  const b = openTracked(chatBody);
+  const sockB = await b.sock;
+  await waitBuffer(b.sock, b.state, firstChunkComplete, "B first chunk");
+  fs.writeFileSync(path.join(syncDir, "cl-peer-b-first-chunk"), "ready\n");
+
+  await waitFile(path.join(syncDir, "cl-b-release"), 10000);
+  const endDeadline = Date.now() + 10000;
+  while (!b.state.ended && !b.state.error) {
+    if (Date.now() > endDeadline) throw new Error("timed out waiting for B completion");
+    await Bun.sleep(5);
+  }
+  if (b.state.error) throw b.state.error;
+  fs.writeFileSync(path.join(syncDir, "cl-peer-b-capture"), Buffer.concat(b.state.chunks));
+  sockB.destroy();
+  fs.writeFileSync(path.join(syncDir, "sd-peer-b-done"), "done\n");
+
+  await waitFile(path.join(syncDir, "sd-peer-release-a"), 15000);
+  sockA.on("error", () => {});
+  await resetAndWaitClose(sockA);
+  fs.writeFileSync(path.join(syncDir, "sd-peer-a-closed"), "closed\n");
+}
+
 async function runCancelQueuedData() {
   const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
   const reasonerBody = fs.readFileSync(
@@ -257,6 +325,8 @@ async function runCancelQueuedData() {
 try {
   if (mode === "sibling") await runSibling();
   else if (mode === "cross-lane-capacity") await runCrossLaneCapacity();
+  else if (mode === "shutdown-pending") await runShutdownPending();
+  else if (mode === "shutdown-data-capacity") await runShutdownDataCapacity();
   else await runCancelQueuedData();
   process.exit(0);
 } catch (error) {
