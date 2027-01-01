@@ -43,7 +43,66 @@
   `stream-observation-pending-limit`, `stream-observation-eof-unverified` and
   `owner-expiry`; `finite` selects the five finite-exchange record scenarios
   `finite-record-success`, `finite-record-provider-error`, `finite-record-timeout`,
-  `finite-record-no-dispatch` and `finite-record-mixed`; `closure` runs only the closure check).
+  `finite-record-no-dispatch` and `finite-record-mixed`; `runtime` selects the eleven lane,
+  cancellation, stall and shutdown scenarios `lane-capacity-ownership`, `cross-lane-capacity`,
+  `cancel-queued-data`, `stall-after-chunk`, `stall-waiting-headers`,
+  `stall-downstream-writes`, `stall-cancelled`, `bounded-shutdown`, `bounded-shutdown-report`,
+  `bounded-shutdown-incomplete` and `shutdown-data-capacity`; `closure` runs only the closure
+  check). Pinned gateway behavior contracts live under `tests/gateway/contracts/`, including
+  `gateway-runtime.contract.md` and `gateway-shutdown.contract.md`.
+- Gateway runtime bounds and shutdown semantics:
+  - The runner owns one dedicated upstream carrier executor (`LeanIn.Runtime.Executor 256` with
+    one carrier) shared across all exchanges and distinct from the route's fixed server carrier
+    group (`Route.start` creates a metered `Executor 256` over its configured `carriers` count,
+    default one). No per-exchange OS thread is allocated; carrier count and thread ids stay fixed
+    across concurrent and sequential exchanges. Admission is bounded by `maxInFlight` permits
+    (default 4) and `maxPendingHandoffs` pending handoff entries (default 4); a full or stopped
+    runner refuses before credential lookup or provider dispatch. Shutdown is bounded by
+    `shutdownDeadlineMs` (default 5000); the direct client's `drainDeadlineMs` (default 5000) is an
+    upper bound, and the runner's `effectiveClientDrainDeadlineMs` passes
+    `min drainDeadlineMs (if shutdownDeadlineMs <= 1 then 0 else max 1 (shutdownDeadlineMs / 4))`
+    so cleanup settles within the shutdown window.
+  - The delivery pump pulls at most one upstream chunk per completed downstream write: it pulls
+    one chunk, awaits the downstream sink `write`, then pulls the next. The server's per-stream
+    `ResponseSink` is a single-producer capacity-1 job queue whose `.full` and `.busy` results are
+    reported as `.closed`; the gateway producer is its only submitter and awaits each sink
+    operation before submitting the next, so no competing submitter can turn a full job into
+    closure. Downstream closure is observed from the producer's sink results and the server's
+    owner-lane peer-close cancellation. Cancellation and terminal observation recovery use their
+    own one-shot `LeanIn.Task.Slot` submission and never share or await the body-data completion
+    cell, so queued or pending body data cannot block cancellation. Cross-lane results use
+    first-wins one-shot `LeanIn.Task.Slot` completion cells
+    with no bounded capacity, so a result cannot be dropped or blocked when capacity is full.
+    Shutdown stops admission, cancels every admitted exchange through the control path, drains and
+    settles within `shutdownDeadlineMs`, then stops and joins the runner carriers. Settlement is
+    first-wins: one cleanup, one permit release, one terminal record and one upstream cancel/close
+    attempt; a repeat shutdown is a no-op, and an expired budget returns an explicit
+    incomplete-drain report naming the remaining count and exchange ids rather than hanging.
+  - Observable settlement is not physical kernel I/O interruption. It fixes the first-wins
+    observation outcome, runs the single cleanup, releases the permit once, emits the single
+    terminal record and attempts to cancel or close the upstream; it does not recall a native
+    write already accepted by the loop, discard bytes already in kernel or socket buffers or
+    delivered to the peer, or prove a downstream client vanished before the streaming head. A
+    deadline outcome is not proof of downstream cancellation, and the pre-head downstream
+    disconnect deferral is retained.
+  - The accounted user-space retained-byte bound for one admitted streaming exchange uses maximum
+    upstream chunk `C = 65536`: `TransportLeanin.Client.Standalone.Config.recvChunkSize` and
+    `TransportLeanin.Client.ConnectionConfig.recvChunkSize` both default to 65536, and the plain
+    TCP carrier reads at most 65536 bytes per call. One in-flight downstream sink write carries the
+    chunk bytes plus HTTP chunk framing: for 65536 bytes the lowercase hexadecimal size line is
+    `10000` (5 bytes) followed by CRLF after the size line (2 bytes), then the 65536 data bytes,
+    then the 2-byte data CRLF, so the framed write totals
+    `65536 + 5 + 2 + 2 = 65545` bytes (65543 before the data CRLF). The hard pending-event
+    accumulator is bounded by `streamLimits.maxPendingEventBytes` (default 1048576),
+    checked before buffering. The summed bound is 65536 + 1048576 + 65545 = 1179657 bytes, plus the
+    connection's separately retained next-request head buffer of up to
+    `Http.Wire.Limits.maxHeadBytes` (default 1048576) while the response is open. Separate bounds
+    are `requestLimits.maxBodyBytes` (default 1048576) for the native request body,
+    `maxResponseBytes` (default 1048576) for finite response assembly and the transport body
+    bound, and observation-only `streamLimits.maxResponseBytes` with default unbounded (`none`).
+    This bound does not cover HTTP client read-ahead, transport internal pending queues and
+    buffers, TLS library (OpenSSL) input/output copies, server libuv write queues, or kernel
+    socket buffers, and is not a byte-exact bound over them.
 - Gateway streaming and finite-record scenarios are deterministic loopback checks: stub scenario
   selection, body gates, held sockets and mid-body resets are driven by files in a temporary
   sync directory, no real provider, network or model is contacted, and configured exchange and
