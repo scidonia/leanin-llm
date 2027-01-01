@@ -157,18 +157,18 @@ def main : IO Unit := do
   let direct ← expectOk "direct assemble"
     (Llm.Request.assembleUpstream finitePlan "/custom/path" (some "a=1")
       [("X-Custom", "value")])
-  ensure (Llm.Request.method direct == "POST") "direct method"
-  ensure (Llm.Request.origin direct == "https://api.deepseek.com:8443") "direct origin"
-  ensure (Llm.Request.path direct == "/custom/path") "direct path"
-  ensure (Llm.Request.query direct == some "a=1") "direct query"
-  ensure (Llm.Request.headers direct == [("X-Custom", "value")]) "direct headers"
-  ensure (Llm.Request.bodyBytes direct == finiteBody.toUTF8) "direct body bytes"
+  ensure (Llm.Request.Generic.method direct == "POST") "direct method"
+  ensure (Llm.Request.Generic.origin direct == "https://api.deepseek.com:8443") "direct origin"
+  ensure (Llm.Request.Generic.path direct == "/custom/path") "direct path"
+  ensure (Llm.Request.Generic.query direct == some "a=1") "direct query"
+  ensure (Llm.Request.Generic.headers direct == [("X-Custom", "value")]) "direct headers"
+  ensure (Llm.Request.Generic.bodyBytes direct == finiteBody.toUTF8) "direct body bytes"
   let directTab ← expectOk "direct tab header value"
     (Llm.Request.assembleUpstream finitePlan "/p" none [("X-Tab", "a\tb")])
-  ensure (Llm.Request.headers directTab == [("X-Tab", "a\tb")]) "tab header value"
+  ensure (Llm.Request.Generic.headers directTab == [("X-Tab", "a\tb")]) "tab header value"
   let directSpace ← expectOk "direct space header value"
     (Llm.Request.assembleUpstream finitePlan "/p" none [("X-Space", "a b")])
-  ensure (Llm.Request.headers directSpace == [("X-Space", "a b")]) "space header value"
+  ensure (Llm.Request.Generic.headers directSpace == [("X-Space", "a b")]) "space header value"
 
   -- Invalid credential secrets.
   let nulSecret := "abc" ++ String.ofList [Char.ofNat 0] ++ "def"

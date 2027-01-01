@@ -175,9 +175,9 @@ private structure UpstreamRequestImpl where
   headersValue : List (String × String)
   bodyValue : ByteArray
 
-/-- An opaque freshly assembled upstream request carrying the sealed admitted body bytes and an
-allowlisted header list. Built only by `Request.assembleUpstream`; the body bytes are readable
-only through the read-only `bodyBytes` accessor of this outbound request. -/
+/-- An opaque provider-prepared upstream request carrying the sealed admitted body bytes and the
+fixed provider-policy header list. Built only by `Request.buildPreparedUpstream`; the body bytes
+are readable only through the read-only `bodyBytes` accessor of this outbound request. -/
 @[irreducible] def UpstreamRequest : Type := UpstreamRequestImpl
 
 private def mkUpstreamRequest (methodValue : String) (originValue : String) (pathValue : String)
@@ -197,7 +197,7 @@ private def upstreamRequestImpl (request : UpstreamRequest) : UpstreamRequestImp
   unfold UpstreamRequest at request
   exact request
 
-/-- The HTTP method of an assembled upstream request, always `"POST"`. -/
+/-- The HTTP method of a provider-prepared upstream request, always `"POST"`. -/
 def method (request : UpstreamRequest) : String :=
   (upstreamRequestImpl request).methodValue
 
@@ -205,28 +205,131 @@ def method (request : UpstreamRequest) : String :=
 def origin (request : UpstreamRequest) : String :=
   (upstreamRequestImpl request).originValue
 
-/-- The provider-owned request path of an assembled upstream request. -/
+/-- The provider-owned request path of a provider-prepared upstream request. -/
 def path (request : UpstreamRequest) : String :=
   (upstreamRequestImpl request).pathValue
 
-/-- The optional query of an assembled upstream request. -/
+/-- The optional query of a provider-prepared upstream request. -/
 def query (request : UpstreamRequest) : Option String :=
   (upstreamRequestImpl request).queryValue
 
-/-- The allowlisted header list of an assembled upstream request, in its emitted order. -/
+/-- The allowlisted header list of a provider-prepared upstream request, in its emitted order. -/
 def headers (request : UpstreamRequest) : List (String × String) :=
   (upstreamRequestImpl request).headersValue
 
-/-- The admitted native request body bytes of an assembled upstream request, unchanged from
+/-- The admitted native request body bytes of a provider-prepared upstream request, unchanged from
 admission. -/
 def bodyBytes (request : UpstreamRequest) : ByteArray :=
   (upstreamRequestImpl request).bodyValue
 
-/-- Assemble a fresh opaque upstream request from a plan, a provider-owned path, an optional query
-and an allowlisted header list. Validates the path, query and headers, takes the origin from the
-plan's deployment and attaches the plan's sealed admitted body bytes unchanged. -/
+private def originAuthority (origin : Origin) : String :=
+  let rendered := Origin.render origin
+  String.ofList (rendered.toList.drop "https://".length)
+
+private def isVisibleCredentialChar (c : Char) : Bool :=
+  let n := c.toNat
+  33 ≤ n && n ≤ 126
+
+private def isAuthorizationHeaderValue (value : String) : Bool :=
+  match value.toList with
+  | 'B' :: 'e' :: 'a' :: 'r' :: 'e' :: 'r' :: ' ' :: secret =>
+      !secret.isEmpty && secret.all isVisibleCredentialChar
+  | _ => false
+
+/-- Build a fresh opaque provider-prepared upstream request for a planned exchange. The request
+uses method `POST`, the plan's canonical origin, the provider-owned path `/chat/completions` and
+no query, with exactly the ordered five-header allowlist `Host`, `Authorization`,
+`Content-Type: application/json`, `Content-Length` and the mode-appropriate `Accept`, and carries
+the plan's sealed admitted body bytes unchanged. `authorizationValue` must be exactly
+`"Bearer " ++ secret` for a nonempty visible-ASCII `33..126` secret, and must also satisfy the
+header value bound; refusals name no value. -/
+def buildPreparedUpstream (plan : ExchangePlan) (authorizationValue : String) :
+    Except Error UpstreamRequest := do
+  if !isAuthorizationHeaderValue authorizationValue then
+    throw { code := .invalidCredential, param := none }
+  if !isValidHeaderValue authorizationValue then
+    throw { code := .invalidHeaderValue, param := some "Authorization" }
+  let accept :=
+    match planMode plan with
+    | .stream => "text/event-stream"
+    | .finite => "application/json"
+  let headers : List (String × String) := [
+    ("Host", originAuthority (planOrigin plan)),
+    ("Authorization", authorizationValue),
+    ("Content-Type", "application/json"),
+    ("Content-Length", toString (planBodyBytesCount plan)),
+    ("Accept", accept)
+  ]
+  let planImpl := exchangePlanImpl plan
+  let requestImpl := validatedRequestImpl planImpl.requestValue
+  pure (mkUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
+    "/chat/completions" none headers requestImpl.bodyValue)
+
+private structure GenericUpstreamRequestImpl where
+  methodValue : String
+  originValue : String
+  pathValue : String
+  queryValue : Option String
+  headersValue : List (String × String)
+  bodyValue : ByteArray
+
+/-- An opaque generic upstream request carrying caller-supplied path, query and headers. Built
+only by `Request.assembleUpstream`; it is distinct from the provider-prepared `UpstreamRequest`. -/
+@[irreducible] def GenericUpstreamRequest : Type := GenericUpstreamRequestImpl
+
+private def mkGenericUpstreamRequest (methodValue : String) (originValue : String)
+    (pathValue : String) (queryValue : Option String) (headersValue : List (String × String))
+    (bodyValue : ByteArray) : GenericUpstreamRequest := by
+  unfold GenericUpstreamRequest
+  exact {
+    methodValue := methodValue
+    originValue := originValue
+    pathValue := pathValue
+    queryValue := queryValue
+    headersValue := headersValue
+    bodyValue := bodyValue
+  }
+
+private def genericUpstreamRequestImpl (request : GenericUpstreamRequest) :
+    GenericUpstreamRequestImpl := by
+  unfold GenericUpstreamRequest at request
+  exact request
+
+namespace Generic
+
+/-- The HTTP method of a generic upstream request, always `"POST"`. -/
+def method (request : GenericUpstreamRequest) : String :=
+  (genericUpstreamRequestImpl request).methodValue
+
+/-- The canonical origin the generic upstream request is addressed to. -/
+def origin (request : GenericUpstreamRequest) : String :=
+  (genericUpstreamRequestImpl request).originValue
+
+/-- The caller-supplied request path of a generic upstream request. -/
+def path (request : GenericUpstreamRequest) : String :=
+  (genericUpstreamRequestImpl request).pathValue
+
+/-- The optional caller-supplied query of a generic upstream request. -/
+def query (request : GenericUpstreamRequest) : Option String :=
+  (genericUpstreamRequestImpl request).queryValue
+
+/-- The validated header list of a generic upstream request, in its supplied order. -/
+def headers (request : GenericUpstreamRequest) : List (String × String) :=
+  (genericUpstreamRequestImpl request).headersValue
+
+/-- The admitted native request body bytes of a generic upstream request, unchanged from
+admission. -/
+def bodyBytes (request : GenericUpstreamRequest) : ByteArray :=
+  (genericUpstreamRequestImpl request).bodyValue
+
+end Generic
+
+/-- Assemble a fresh opaque generic upstream request from a plan, a path, an optional query and a
+header list. Validates the path, query and headers, takes the origin from the plan's deployment
+and attaches the plan's sealed admitted body bytes unchanged. The result is a generic request,
+not a provider-prepared `UpstreamRequest`. -/
 def assembleUpstream (plan : ExchangePlan) (path : String) (query : Option String)
-    (headers : List (String × String)) : Except Error UpstreamRequest := do
+    (headers : List (String × String)) : Except Error GenericUpstreamRequest := do
   if !isValidPath path then
     throw { code := .invalidParameter, param := some "path" }
   if !isValidQuery query then
@@ -236,7 +339,7 @@ def assembleUpstream (plan : ExchangePlan) (path : String) (query : Option Strin
   | .ok () => pure ()
   let planImpl := exchangePlanImpl plan
   let requestImpl := validatedRequestImpl planImpl.requestValue
-  pure (mkUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
+  pure (mkGenericUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
     path query headers requestImpl.bodyValue)
 
 /-- Plan a DeepSeek exchange: require the DeepSeek provider and Chat Completions operation,

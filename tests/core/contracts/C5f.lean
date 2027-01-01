@@ -88,8 +88,8 @@ def main : IO Unit := do
   for (name, value) in [("X-OK", "a\tb"), ("X-OK", "a b")] do
     let upstream ← expectOk s!"control header {repr (name, value)}"
       (Llm.Request.assembleUpstream plan "/p" none [(name, value)])
-    ensure (Llm.Request.headers upstream == [(name, value)])
-      s!"control header {repr (name, value)} not returned: got {repr (Llm.Request.headers upstream)}"
+    ensure (Llm.Request.Generic.headers upstream == [(name, value)])
+      s!"control header {repr (name, value)} not returned: got {repr (Llm.Request.Generic.headers upstream)}"
 
   let badPaths := ["", "chat/completions", "/chat completions", "/chat\r\nX: y",
     "/chat?x=1", "/chat#frag"]
