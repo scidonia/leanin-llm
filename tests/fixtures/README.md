@@ -32,8 +32,10 @@ They are not captured exchanges or records from a live provider.
   `request.json` and a small synthetic `.sse` stream (`stream_final_usage.sse` for
   `openai_chat`, `stream_named_events.sse` for the other three). They cover the accepted
   provider order DeepSeek Chat Completions → OpenAI Chat Completions → OpenAI Responses →
-  Anthropic Messages → Azure hosting variants; DeepSeek remains the only implemented provider
-  and no new provider route or protocol is implemented. The counterexample conventions are
+  Anthropic Messages → Azure hosting variants; the pure core implements DeepSeek and OpenAI Chat
+  Completions while OpenAI Responses, Anthropic Messages and Azure remain counterexample-only
+  and no provider route or protocol is implemented beyond those pure-core surfaces. The
+  counterexample conventions are
   named SSE events with no unnamed data event, streams without `[DONE]`, completion in named
   terminal events, usage in first/last/intermediate frames, and provider-specific options or
   deployment/query selection outside the JSON body (`options.txt` carries provider, path,

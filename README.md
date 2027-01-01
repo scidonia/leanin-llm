@@ -19,14 +19,17 @@ nix develop "path:$PWD" -c lake build
 
 ## Layout
 
-- `Llm.lean`, `Llm/`: the dependency-free core library: strict DeepSeek request admission and
-  deployment planning, bounded SSE observation, pure finite-response classification
-  (`Llm.DeepSeek.Finite`), versioned pricing, first-wins exchange lifecycle and terminal
+- `Llm.lean`, `Llm/`: the dependency-free core library: strict DeepSeek and OpenAI Chat
+  Completions request admission and deployment planning, provider-prepared upstream requests,
+  bounded SSE observation, pure finite-response classification (`Llm.DeepSeek.Finite`,
+  `Llm.OpenAI.Finite`), versioned pricing, first-wins exchange lifecycle and terminal
   observation. The accepted provider order is DeepSeek Chat Completions → OpenAI Chat
-  Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants. DeepSeek
-  remains the only implemented provider, and no new provider route or protocol is implemented:
-  the shared SSE framing preserves named `event:` names without applying DeepSeek `[DONE]` or
-  final-usage assumptions to the counterexamples. Hand-written synthetic counterexample
+  Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants. DeepSeek and
+  OpenAI Chat Completions are implemented in the pure core; OpenAI Responses, Anthropic
+  Messages and Azure remain counterexample-only, OpenAI streaming observation is not
+  implemented, and the direct client and gateway remain DeepSeek-only: the shared SSE framing
+  preserves named `event:` names without applying DeepSeek `[DONE]` or final-usage assumptions
+  to the counterexamples. Hand-written synthetic counterexample
   fixtures under `tests/fixtures/providers/` are exercised by the pure core check
   `tests/core/scenarios/provider_wire_check.lean` and pinned by contract `C15a`
   (`tests/core/contracts/C15a.lean`).

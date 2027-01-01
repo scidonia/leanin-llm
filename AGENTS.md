@@ -23,8 +23,12 @@
 ## Layout
 
 - `Llm.lean`, `Llm/`: the pure core (provider-neutral exchange model, provider and wire-protocol
-  modules, observation, pricing inputs, errors and lifecycle transitions). It imports no LeanIn,
-  HTTP transport, server or telemetry package.
+  modules, observation, pricing inputs, errors and lifecycle transitions). It implements DeepSeek
+  and OpenAI Chat Completions (OpenAI Chat request admission, deployment planning,
+  provider-prepared upstream request and finite-response classification); OpenAI Responses,
+  Anthropic Messages and Azure remain counterexample-only, no OpenAI streaming observation is
+  implemented, and no OpenAI client or gateway route is added. It imports no LeanIn, HTTP
+  transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/gateway-leanin` is the loopback HTTP/1.1 gateway
   package (`LlmGatewayLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`
@@ -124,8 +128,10 @@
   assembly and admission refusals, covering named SSE
   events with no unnamed data event, streams without `[DONE]`, completion in named terminal
   events, usage in first/last/intermediate frames, and provider options/deployment/query
-  selection outside the JSON body. They implement no provider route or protocol and add no new
-  route or protocol implementation; DeepSeek remains the only implemented provider.
+  selection outside the JSON body. They implement no provider route or protocol beyond the
+  pure-core surfaces; the pure core implements DeepSeek and OpenAI Chat Completions while OpenAI
+  Responses, Anthropic Messages and Azure remain counterexample-only, and the direct client and
+  gateway remain DeepSeek-only.
 - Gateway fixtures are synthetic request and response data under `tests/gateway/fixtures`: finite
   JSON responses, streaming request bodies (`stream_true.json`, `stream_true_reasoner.json`) and
   synthetic SSE response streams under `tests/gateway/fixtures/responses`

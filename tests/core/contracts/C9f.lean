@@ -225,7 +225,7 @@ def expectedContractNames : List String :=
       "abcdefghi".toList.map (fun c => p ++ String.ofList [c] ++ ".lean"))
   ++ ["C10a.lean", "C11a.lean", "C12a.lean", "C12b.lean", "C13a.lean",
       "C14a.lean", "C14b.lean", "C15a.lean", "C16a.lean",
-      "C16b.lean", "C16c.lean"]
+      "C16b.lean", "C16c.lean", "C16d.lean"]
 
 def expectedScenarioNames : List String := [
   "json_check.lean",
@@ -236,7 +236,8 @@ def expectedScenarioNames : List String := [
   "pricing_check.lean",
   "lifecycle_check.lean",
   "fixture_check.lean",
-  "provider_wire_check.lean"
+  "provider_wire_check.lean",
+  "openai_chat_check.lean"
 ]
 
 def main : IO Unit := do

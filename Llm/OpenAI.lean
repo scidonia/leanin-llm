@@ -1,12 +1,14 @@
 import Llm.Request
 import Llm.OpenAI.Inspect
 import Llm.OpenAI.Plan
+import Llm.OpenAI.Finite
 
 /-!
 # `Llm.OpenAI`
 
 Provider facade for OpenAI: request admission through the provider-dispatched
-`Llm.Request.admit`.
+`Llm.Request.admit`, planning and prepared upstream requests through `Llm.OpenAI.Plan`, and
+finite-response classification through `Llm.OpenAI.Finite`.
 -/
 
 namespace Llm.OpenAI
