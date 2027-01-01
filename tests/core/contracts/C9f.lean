@@ -210,6 +210,7 @@ def expectedContractNames : List String :=
   ["c1.contract.md", "c2.contract.md", "c3.contract.md", "c4.contract.md",
    "c5.contract.md", "c6.contract.md", "c7.contract.md", "c8.contract.md",
    "c9.contract.md"]
+  ++ ["c13.contract.md", "C13a.lean"]
   ++ ["C1", "C2"].flatMap (fun p =>
       "abcde".toList.map (fun c => p ++ String.ofList [c] ++ ".lean"))
   ++ ["C3"].flatMap (fun p =>

@@ -19,6 +19,9 @@ def expectOk {α : Type} (name : String) (res : Except Error α) : IO α := do
 def aliasAccess (u : Llm.DeepSeek.UpstreamRequest) : String × String :=
   (Llm.Request.method u, Llm.Request.path u)
 
+def genericAccess (u : Llm.Request.GenericUpstreamRequest) : String × String :=
+  (Llm.Request.Generic.method u, Llm.Request.Generic.path u)
+
 def main : IO Unit := do
   let body :=
     "{\"model\":\"deepseek-chat\",\"messages\":[{\"role\":\"user\",\"content\":\"héllo-😀\"}]} \n"
@@ -73,31 +76,37 @@ def main : IO Unit := do
   let direct ← expectOk "direct assembly"
     (Llm.Request.assembleUpstream plan "/custom/path" (some "a=1")
       [("X-Custom", "value")])
-  ensure (Llm.Request.method direct == "POST")
-    s!"direct method: got {repr (Llm.Request.method direct)}"
-  ensure (Llm.Request.origin direct == "https://api.deepseek.com:8443")
-    s!"direct origin: got {repr (Llm.Request.origin direct)}"
-  ensure (Llm.Request.path direct == "/custom/path")
-    s!"direct path: got {repr (Llm.Request.path direct)}"
-  ensure (Llm.Request.query direct == some "a=1")
-    s!"direct query: got {repr (Llm.Request.query direct)}"
-  ensure (Llm.Request.headers direct == [("X-Custom", "value")])
-    s!"direct headers: got {repr (Llm.Request.headers direct)}"
-  ensure (Llm.Request.bodyBytes direct == body.toUTF8)
+  ensure (Llm.Request.Generic.method direct == "POST")
+    s!"direct method: got {repr (Llm.Request.Generic.method direct)}"
+  ensure (Llm.Request.Generic.origin direct == "https://api.deepseek.com:8443")
+    s!"direct origin: got {repr (Llm.Request.Generic.origin direct)}"
+  ensure (Llm.Request.Generic.path direct == "/custom/path")
+    s!"direct path: got {repr (Llm.Request.Generic.path direct)}"
+  ensure (Llm.Request.Generic.query direct == some "a=1")
+    s!"direct query: got {repr (Llm.Request.Generic.query direct)}"
+  ensure (Llm.Request.Generic.headers direct == [("X-Custom", "value")])
+    s!"direct headers: got {repr (Llm.Request.Generic.headers direct)}"
+  ensure (Llm.Request.Generic.bodyBytes direct == body.toUTF8)
     "direct body bytes differ from admitted bytes"
 
   ensure (aliasAccess built == ("POST", "/chat/completions"))
     s!"alias-typed built access: got {repr (aliasAccess built)}"
-  ensure (aliasAccess direct == ("POST", "/custom/path"))
-    s!"alias-typed direct access: got {repr (aliasAccess direct)}"
+  ensure (genericAccess direct == ("POST", "/custom/path"))
+    s!"generic-typed direct access: got {repr (genericAccess direct)}"
 
-  for (name, upstream) in [("built", built), ("direct", direct)] do
-    ensure (Llm.Request.method upstream == Llm.Request.method upstream
-        && Llm.Request.origin upstream == Llm.Request.origin upstream
-        && Llm.Request.path upstream == Llm.Request.path upstream
-        && Llm.Request.query upstream == Llm.Request.query upstream
-        && Llm.Request.headers upstream == Llm.Request.headers upstream
-        && Llm.Request.bodyBytes upstream == Llm.Request.bodyBytes upstream)
-      s!"{name} repeated accessor reads differed"
+  ensure (Llm.Request.method built == Llm.Request.method built
+      && Llm.Request.origin built == Llm.Request.origin built
+      && Llm.Request.path built == Llm.Request.path built
+      && Llm.Request.query built == Llm.Request.query built
+      && Llm.Request.headers built == Llm.Request.headers built
+      && Llm.Request.bodyBytes built == Llm.Request.bodyBytes built)
+    "built repeated accessor reads differed"
+  ensure (Llm.Request.Generic.method direct == Llm.Request.Generic.method direct
+      && Llm.Request.Generic.origin direct == Llm.Request.Generic.origin direct
+      && Llm.Request.Generic.path direct == Llm.Request.Generic.path direct
+      && Llm.Request.Generic.query direct == Llm.Request.Generic.query direct
+      && Llm.Request.Generic.headers direct == Llm.Request.Generic.headers direct
+      && Llm.Request.Generic.bodyBytes direct == Llm.Request.Generic.bodyBytes direct)
+    "direct repeated accessor reads differed"
 
   IO.println "C5g: PASS"
