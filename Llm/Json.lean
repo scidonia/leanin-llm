@@ -1,3 +1,4 @@
+import Std.Data.HashSet
 import Llm.Error
 import Llm.Limits
 
@@ -163,7 +164,9 @@ private def parseValue (maxDepth : Nat) (depth : Nat) (fuel : Nat) (cs : List Ch
             else
               match skipWhitespace rest with
               | '}' :: remaining => .ok (.object [], remaining)
-              | cs' => parseObjectMembers maxDepth (depth + 1) fuel' cs' [] []
+              | cs' =>
+                  parseObjectMembers maxDepth (depth + 1) fuel' cs'
+                    (∅ : Std.HashSet String) []
           else if c == '[' then
             if depth + 1 > maxDepth then .error invalidJsonError
             else
@@ -204,7 +207,7 @@ private def parseArrayElements (maxDepth : Nat) (depth : Nat) (fuel : Nat) (cs :
           | _ => .error invalidJsonError
 
 private def parseObjectMembers (maxDepth : Nat) (depth : Nat) (fuel : Nat) (cs : List Char)
-    (seen : List String) (acc : List (String × JsonNode)) :
+    (seen : Std.HashSet String) (acc : List (String × JsonNode)) :
     Except Error (JsonNode × List Char) :=
   match fuel with
   | 0 => .error invalidJsonError
@@ -223,7 +226,7 @@ private def parseObjectMembers (maxDepth : Nat) (depth : Nat) (fuel : Nat) (cs :
                     | .ok (value, rest3) =>
                         match skipWhitespace rest3 with
                         | ',' :: rest4 =>
-                            parseObjectMembers maxDepth depth fuel' rest4 (key :: seen)
+                            parseObjectMembers maxDepth depth fuel' rest4 (seen.insert key)
                               ((key, value) :: acc)
                         | '}' :: rest4 =>
                             .ok (.object ((key, value) :: acc).reverse, rest4)
