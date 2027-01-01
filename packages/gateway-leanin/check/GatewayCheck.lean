@@ -1032,6 +1032,200 @@ private def scenarioCapacity (ctx : CheckState) : IO Unit := do
     (← stubRequestCount ctx)
   checkUpstreamRequest ctx "capacity.first_request" (before.2 + 1) body
 
+private def makeConfig (ctx : CheckState) (readDeadline : Nat := 30000) :
+    IO GatewayConfig := do
+  match StaticBearer.ofString bearerSecret with
+  | .error error => throw (IO.userError s!"static bearer refused: {reprStr error}")
+  | .ok bearer =>
+      match buildDeployments ctx.stubPort with
+      | .error error => throw (IO.userError s!"deployment build failed: {reprStr error}")
+      | .ok deployments =>
+          match GatewayConfig.create deployments bearer
+              (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+              (requestLimits := { maxBodyBytes := maxBodyBytes })
+              (maxResponseBytes := maxResponseBytes)
+              (maxInFlight := 1)
+              (exchangeDeadlineMs := exchangeDeadlineMs)
+              (readDeadlineMs := readDeadline)
+              (caFile := some ctx.caFile) with
+          | .ok config => pure config
+          | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
+
+/-! ## Expect: 100-continue refusal and bounded ingress body read deadline -/
+
+private def statusLineIs100 (line : String) : Bool :=
+  line.startsWith "HTTP/" &&
+    (match line.splitOn " " with
+     | _ :: code :: _ => code == "100"
+     | _ => false)
+
+private def statusLine100Count (bytes : ByteArray) : Nat :=
+  match String.fromUTF8? bytes with
+  | none => 0
+  | some text =>
+      (text.splitOn "\r\n").foldl (fun count line =>
+        if statusLineIs100 line then count + 1 else count) 0
+
+private def rawStatusLine (bytes : ByteArray) : String :=
+  match String.fromUTF8? bytes with
+  | none => ""
+  | some text => (text.splitOn "\r\n").headD ""
+
+private def expectContinueDetectorControl (ctx : CheckState) : IO Unit := do
+  let synthetic := "HTTP/1.1 100 Continue\r\n\r\n".toUTF8
+  expectNat ctx "route-expect-continue-refusal.continue_status_line_detector_control"
+    1 (statusLine100Count synthetic)
+  expectNat ctx "route-expect-continue-refusal.continue_parser_control"
+    100 (parseResponse synthetic).status
+
+private def expectContinueRefusalRow (ctx : CheckState) (label : String)
+    (request : ByteArray) : IO Unit := do
+  setScenario ctx "success"
+  let before ← snapshot ctx
+  match ← tcpExchangeRaw ctx.port request with
+  | .error detail =>
+      recordFailure ctx s!"{label}.transport: {detail}"
+  | .ok bytes =>
+      let response := parseResponse bytes
+      expectNat ctx (label ++ ".status") 417 response.status
+      expectNat ctx (label ++ ".content_length_count") 1
+        (headerValues response "content-length").length
+      expectEq ctx (label ++ ".content_length") "0"
+        ((headerValue? response "content-length").getD "")
+      expectNat ctx (label ++ ".connection_count") 1
+        (headerValues response "connection").length
+      expectEq ctx (label ++ ".connection") "close"
+        ((headerValue? response "connection").getD "")
+      expectEq ctx (label ++ ".status_line") "HTTP/1.1 417 " (rawStatusLine bytes)
+      expect ctx (label ++ ".empty_body") response.body.isEmpty
+      expectNat ctx (label ++ ".continue_status_line_count") 0 (statusLine100Count bytes)
+      match Http.Wire.findHeadEnd bytes with
+      | none => recordFailure ctx s!"{label}.response_head_missing"
+      | some headEnd =>
+          expect ctx (label ++ ".connection_closed") (bytes.size == headEnd + 4)
+  expectNoProvider ctx label before
+
+private def scenarioExpectContinueRefusal (ctx : CheckState) : IO Unit := do
+  let body ← bodyFixture ctx "success_chat.json"
+  let base := defaultHeaders ctx body
+  let expectHeaders := base ++ [("Expect", "100-continue")]
+  expectContinueDetectorControl ctx
+  expectContinueRefusalRow ctx "route-expect-continue-refusal.with_bearer"
+    (rawRequest ctx body expectHeaders)
+  expectContinueRefusalRow ctx "route-expect-continue-refusal.without_bearer"
+    (rawRequest ctx body (removeHeader expectHeaders "Authorization"))
+
+private def scenarioExpectNoHeaderControl (ctx : CheckState) : IO Unit := do
+  setScenario ctx "success"
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  let before ← snapshot ctx
+  let response ← sendValid ctx body
+  assertSuccess ctx "route-expect-no-header-control" response successBody
+  expectDispatched ctx "route-expect-no-header-control" before
+  checkUpstreamRequest ctx "route-expect-no-header-control" (before.2 + 1) body
+
+private def smallDeadlineMs : Nat := 250
+private def deadlineSettleCapMs : Nat := 5000
+
+private def deadlineHeaders (port : Nat) (body : ByteArray) : List (String × String) := [
+  ("Host", s!"127.0.0.1:{port}"),
+  ("Content-Type", "application/json"),
+  ("Authorization", "Bearer " ++ bearerSecret),
+  ("Content-Length", toString body.size),
+  ("Connection", "close")
+]
+
+private def sendStalledBodyHead (port : Nat) : IO (Except String ByteArray) :=
+  let headers := [
+    ("Host", s!"127.0.0.1:{port}"),
+    ("Content-Type", "application/json"),
+    ("Authorization", "Bearer " ++ bearerSecret),
+    ("Content-Length", "100"),
+    ("Connection", "close")
+  ]
+  tcpExchangeRaw port (buildRequest "POST" chatCompletionsPath "HTTP/1.1" headers
+    ByteArray.empty)
+
+private def deadlineControlRow (ctx : CheckState) (port : Nat) (label : String) :
+    IO Unit := do
+  setScenario ctx "success"
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  let before ← snapshot ctx
+  let request := buildRequest "POST" chatCompletionsPath "HTTP/1.1"
+    (deadlineHeaders port body) body
+  match ← tcpExchangeRaw port request with
+  | .error detail =>
+      recordFailure ctx s!"{label}.transport: {detail}"
+  | .ok bytes =>
+      let response := parseResponse bytes
+      assertSuccess ctx label response successBody
+      expectDispatched ctx label before
+      checkUpstreamRequest ctx label (before.2 + 1) body
+
+private def withSmallDeadlineRoute (ctx : CheckState) (action : Nat → IO Unit) :
+    IO Unit := do
+  let config ← makeConfig ctx smallDeadlineMs
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  emit "small_deadline_port" (toString port)
+  action port
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"small_deadline_server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error =>
+      recordFailure ctx s!"small_deadline_server_outcome: {error}"
+
+private def scenarioBodyReadDeadlineStalled (ctx : CheckState) : IO Unit := do
+  setScenario ctx "success"
+  withSmallDeadlineRoute ctx fun port => do
+    let before ← snapshot ctx
+    let startNs ← IO.monoNanosNow
+    let task ← IO.asTask (sendStalledBodyHead port) _root_.Task.Priority.dedicated
+    let mut settled ← IO.hasFinished task
+    let mut elapsedMs : Nat := 0
+    while !settled && elapsedMs < deadlineSettleCapMs do
+      IO.sleep 10
+      settled ← IO.hasFinished task
+      let nowNs ← IO.monoNanosNow
+      elapsedMs := (nowNs - startNs) / 1000000
+    let endNs ← IO.monoNanosNow
+    let finalElapsedMs := (endNs - startNs) / 1000000
+    emit "body_read_deadline_stalled_elapsed_ms" (toString finalElapsedMs)
+    expect ctx "body-read-deadline-stalled.settled_within_5000ms"
+      (settled && finalElapsedMs < deadlineSettleCapMs)
+    if settled then
+      match ← IO.wait task with
+      | .error error =>
+          recordFailure ctx s!"body-read-deadline-stalled.task: {error}"
+      | .ok (.error detail) =>
+          recordFailure ctx s!"body-read-deadline-stalled.transport: {detail}"
+      | .ok (.ok bytes) =>
+          let response := parseResponse bytes
+          if response.status == 400 then
+            assertError ctx "body-read-deadline-stalled" response 400 "invalid_body"
+              "invalid_request_error" none
+            match Http.Wire.findHeadEnd bytes with
+            | none =>
+                recordFailure ctx "body-read-deadline-stalled.response_head_missing"
+            | some headEnd =>
+                expect ctx "body-read-deadline-stalled.response_closed_after_body"
+                  (bytes.size == headEnd + 4 + response.body.size)
+          else
+            expect ctx "body-read-deadline-stalled.closed_without_status"
+              (response.status == 0)
+    expectNoProvider ctx "body-read-deadline-stalled" before
+    deadlineControlRow ctx port "body-read-deadline-stalled.control"
+
+private def scenarioBodyReadDeadlineControl (ctx : CheckState) : IO Unit := do
+  withSmallDeadlineRoute ctx fun port =>
+    deadlineControlRow ctx port "body-read-deadline-control"
+
 private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   emit "scenario" name
   match name with
@@ -1126,15 +1320,21 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "credential-throws" => scenarioCredentialFailure ctx "credential-throws" "throw"
   | "credential-ordering" => scenarioCredentialOrdering ctx
   | "capacity" => scenarioCapacity ctx
+  | "route-expect-continue-refusal" => scenarioExpectContinueRefusal ctx
+  | "route-expect-no-header-control" => scenarioExpectNoHeaderControl ctx
+  | "body-read-deadline-stalled" => scenarioBodyReadDeadlineStalled ctx
+  | "body-read-deadline-control" => scenarioBodyReadDeadlineControl ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
 private def individualScenarios : List String := [
   "route-method", "route-target", "route-version", "route-headers",
   "media-type-charset",
+  "route-expect-continue-refusal", "route-expect-no-header-control",
   "auth-missing", "auth-accepted",
   "admission",
   "body-limit-exact", "body-limit-too-large", "body-limit-streamed",
   "body-trailers",
+  "body-read-deadline-stalled", "body-read-deadline-control",
   "unknown-extension", "trailing-whitespace",
   "deployment", "deployment-duplicate-key",
   "forwarding", "response-no-content-type",
@@ -1182,30 +1382,14 @@ private def expandScenario (name : String) : List String :=
       "upstream-oversized", "upstream-transport"]
   | "credential" => ["credential-missing", "credential-refused", "credential-throws",
       "credential-ordering", "upstream-status-401", "upstream-status-403"]
+  | "expect" => ["route-expect-continue-refusal", "route-expect-no-header-control"]
+  | "body-deadline" => ["body-read-deadline-stalled", "body-read-deadline-control"]
   | "all" => individualScenarios
   | other => [other]
 
 private def resolveScenarios (names : List String) : List String :=
   names.foldl (fun acc name =>
     (expandScenario name).foldl (fun acc' item => addUnique acc' item) acc) []
-
-private def makeConfig (ctx : CheckState) : IO GatewayConfig := do
-  match StaticBearer.ofString bearerSecret with
-  | .error error => throw (IO.userError s!"static bearer refused: {reprStr error}")
-  | .ok bearer =>
-      match buildDeployments ctx.stubPort with
-      | .error error => throw (IO.userError s!"deployment build failed: {reprStr error}")
-      | .ok deployments =>
-          match GatewayConfig.create deployments bearer
-              (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
-              (requestLimits := { maxBodyBytes := maxBodyBytes })
-              (maxResponseBytes := maxResponseBytes)
-              (maxInFlight := 1)
-              (exchangeDeadlineMs := exchangeDeadlineMs)
-              (readDeadlineMs := 30000)
-              (caFile := some ctx.caFile) with
-          | .ok config => pure config
-          | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
 
 def run (args : List String) : IO UInt32 := do
   match args with

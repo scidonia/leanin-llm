@@ -88,6 +88,59 @@ pinned package closure.
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh route-method route-target
 route-version route-headers media-type-charset closure`
 
+### GC1b — A bodyful Expect: 100-continue request is refused at the transport with the final 417 before any interim, handler, credential lookup or provider call, while the same request without Expect is accepted
+
+**Actor.** The raw loopback HTTP/1.1 client inside `gateway-check` and the scripted loopback
+HTTPS upstream stub, driven by `tests/gateway/run.sh`.
+
+**Boundary.** Loopback request bytes to the route at `127.0.0.1:<port>`, the raw response wire
+bytes and the parsed response (status line, status, headers, body bytes), the synthetic interim
+bytes parsed by the same response parser and scanned by the same status-line detector, the
+check's credential-store lookup counter, and the stub's recorded upstream request count.
+
+**Given.** The route runs with the pinned server's `autoContinue := false` policy and the
+synthetic deployments, static bearer `synthetic-gateway-caller-bearer`, counting credential
+store, `maxBodyBytes := 512` and fixtures `requests/success_chat.json` and
+`responses/success.json` of GC1. The affirmative detector control is the synthetic byte string
+`HTTP/1.1 100 Continue\r\n\r\n`.
+
+**When.** `gateway-check` sends two raw bodyful HTTP/1.1 `POST /deepseek/v1/chat/completions`
+requests carrying `Expect: 100-continue` — one with the valid static bearer and one without an
+`Authorization` header — and, on the same route, the same valid bodyful request without the
+`Expect` header as the affirmative control.
+
+**Then.** Each expecting request is refused before handler invocation and the control is
+accepted, establishing these relations:
+
+1. Each expecting request returns status `417` with an empty response body and no
+   provider-shaped error envelope; the 417 is the pinned server's transport refusal, not a
+   gateway error envelope.
+1. Each refusal carries exactly one `Content-Length` header with value `0` and exactly one
+   `Connection` header with value `close`.
+1. The raw status line of each refusal is exactly `HTTP/1.1 417 ` with an empty reason phrase,
+   and the wire bytes end at that head's final CRLF with nothing after it, the peer closing the
+   connection after the response.
+1. The status-line detector counts zero `100` status lines in the raw response bytes of both
+   rows; the same detector counts exactly `1` and the same response parser yields status `100`
+   on the synthetic control bytes `HTTP/1.1 100 Continue\r\n\r\n`.
+1. For both expecting rows the credential lookup count and the stub request count are unchanged
+   (`+0`).
+1. The control request without `Expect` returns status `200` with response body bytes equal to
+   `responses/success.json`, credential lookup count `+1`, stub request count `+1`, and the
+   upstream request is a single `POST` to `/chat/completions` whose body bytes equal
+   `requests/success_chat.json`.
+
+**Why.** With `autoContinue := false` the pinned transport answers an expecting bodyful request
+with its final `417` before any body read, cursor allocation, handler dispatch, credential
+lookup or provider call, while the identical request without the expectation header follows the
+normal admitted path through one upstream POST.
+
+**Scenarios and group.** `route-expect-continue-refusal`, `route-expect-no-header-control`;
+group `expect`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh route-expect-continue-refusal
+route-expect-no-header-control`
+
 ### GC2 — Exactly one valid static bearer is accepted and every refused credential stops before body or provider work, with the caller bearer absent from both legs
 
 **Actor.** The raw loopback HTTP/1.1 client inside `gateway-check` and the scripted loopback
@@ -197,6 +250,55 @@ request bytes unchanged on the upstream wire.
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh body-limit-exact
 body-limit-too-large body-limit-streamed body-trailers admission unknown-extension
 trailing-whitespace`
+
+### GC3a — A stalled ingress body read settles within the bounded read deadline as a sanitised invalid_body refusal or a closed connection with no provider call, while a complete request on the same small-deadline route is accepted
+
+**Actor.** The raw loopback HTTP/1.1 client inside `gateway-check`, the second route instance
+started by `gateway-check` on an ephemeral loopback port, and the scripted loopback HTTPS
+upstream stub, driven by `tests/gateway/run.sh`.
+
+**Boundary.** Loopback request bytes to the second route instance at `127.0.0.1:<port>`, the
+parsed response (status, headers, body bytes) or the closed connection, the wall-clock elapsed
+time of the exchange measured with `IO.monoNanosNow` under a bounded observation, the check's
+credential-store lookup counter, and the stub's recorded upstream request count.
+
+**Given.** A second route instance is started from the same synthetic deployments, static bearer
+and counting credential store as GC1 with `GatewayConfig.create`'s `readDeadlineMs := 250`; the
+request fixture is `requests/success_chat.json` and the success fixture is
+`responses/success.json`. The stalled exchange is observed by polling the exchange task with a
+`5000` ms wall-clock cap, so an exchange that never settles fails the assertion instead of
+blocking.
+
+**When.** `gateway-check` sends only the head of an otherwise valid bodyful request — valid
+static bearer, `Content-Type: application/json`, `Host`, `Connection: close`,
+`Content-Length: 100` — and no body bytes, then stalls; on the same small-deadline route it
+then sends a complete valid request whose body arrives at once as the positive control.
+
+**Then.** The stalled exchange settles within the bound without provider work and the control is
+accepted:
+
+1. The stalled exchange finishes and its elapsed time is strictly less than `5000` ms; an
+   exchange that has not finished at the cap fails the assertion rather than blocking the run.
+1. The settled outcome is either a bounded sanitised `400` error envelope with
+   `error.code == "invalid_body"` and `error.type == "invalid_request_error"`, exactly one
+   `Content-Type: application/json` and exactly one `Content-Length` equal to the decimal body
+   byte count, or a closed connection with parsed status `0`.
+1. The connection is closed in either outcome, and for both the credential lookup count and the
+   stub request count are unchanged (`+0`, no provider call).
+1. The positive control returns status `200` with response body bytes equal to
+   `responses/success.json`, credential lookup count `+1` and stub request count `+1`, with the
+   upstream request a single `POST` to `/chat/completions` whose body bytes equal
+   `requests/success_chat.json`.
+
+**Why.** The per-read deadline bounds how long an ingress body may stall, closing the exchange
+before any credential lookup or provider work, while a request whose body arrives completely and
+promptly is still admitted and served by the same route.
+
+**Scenarios and group.** `body-read-deadline-stalled`, `body-read-deadline-control`; group
+`body-deadline`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh body-read-deadline-stalled
+body-read-deadline-control`
 
 ### GC4 — Deployment selection binds the requested model to one explicit deployment and refuses unknown, rewritten and duplicate deployments without provider work
 
