@@ -16,6 +16,7 @@ import Llm.Deployment
 import Llm.DeepSeek
 import Llm.DeepSeek.Plan
 import Llm.Lifecycle
+import Llm.Limits
 import Http.Client.Config
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -90,6 +91,8 @@ def streamExactPendingText : String :=
 
 def hardBreachValidPrefix : ByteArray :=
   streamUsageEventText.toUTF8 ++ streamExactPendingText.toUTF8
+
+def observationPendingText : String := "data: 1234567"
 
 def exchangeErrorText : ExchangeError → String
   | .refused _ => "refused"
@@ -1301,6 +1304,121 @@ def runPendingLimitCrossingChunkScenario (client : Client 256) (input : CheckInp
           quiet failures "crossing-chunk part 2 cleanup_count=1" (cleanup == 1)
           quiet failures "crossing-chunk credential_lookup_count=2" (lookupsAfter == 2)
 
+private def runObservationPendingRow
+    (row : String) (requestNumber : Nat) (client : Client 256)
+    (input : CheckInput) (clock : LeanIn.Runtime.Clock)
+    (lookups : IO.Ref Nat) (expectedResponseBytes : Nat)
+    (expectedTruncated : Bool) (split : Bool)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let full := observationPendingText.toUTF8
+  let expectedPrefix := full.extract 0 12
+  let expectedFirst8 := full.extract 0 8
+  let expectedBreach := expectedPendingBreachRepr 13 12
+  match ← Client.openExchange client (requestInput input.streamRequest)
+      { deadlineMs := some 2000 } with
+  | .error error =>
+      emit s!"open_result_{row}" ("error:" ++ detailedExchangeErrorText error)
+      noteFailure failures s!"{row} open error: {reprStr error}"
+  | .ok handle =>
+      emit s!"open_result_{row}" "ok:handle"
+      match ← ExchangeHandle.head handle with
+      | .error error =>
+          emit s!"head_result_{row}" ("error:" ++ detailedExchangeErrorText error)
+          noteFailure failures s!"{row} head error: {reprStr error}"
+      | .ok head =>
+          emit s!"head_status_{row}" (toString head.status)
+          quiet failures s!"{row} head_status=200" (head.status == 200)
+          let (preBytes, preError?) ←
+            if split then
+              readUntilLength handle 8 64 ByteArray.empty
+            else
+              pure (ByteArray.empty, (none : Option ExchangeError))
+          if split then
+            let preCleanup ← ExchangeHandle.cleanupCount handle
+            emit s!"pre_breach_delivered_bytes_{row}" (toString preBytes.size)
+            emit s!"pre_breach_prefix_match_{row}" (toString (preBytes == expectedFirst8))
+            emit s!"pre_breach_next_error_{row}" (toString preError?.isSome)
+            emit s!"live_after_chunk_{row}"
+              (toString (preCleanup == 0 && preError?.isNone &&
+                preBytes == expectedFirst8))
+            quiet failures s!"{row} first 8 bytes delivered live"
+              (preBytes == expectedFirst8)
+            quiet failures s!"{row} no error before split" preError?.isNone
+            quiet failures s!"{row} live after split with no cleanup" (preCleanup == 0)
+            LeanIn.Task.Async.ofIO
+              (IO.FS.writeFile (input.syncDir ++ "/observe-split") "go\n")
+          let (delivered, terminalError?) ←
+            if split then
+              drainUntilError handle 64 preBytes
+            else
+              drainUntilError handle 64 ByteArray.empty
+          emit s!"delivered_bytes_{row}" (toString delivered.size)
+          emit s!"delivered_matches_prefix_{row}" (toString (delivered == expectedPrefix))
+          emit s!"terminal_next_result_{row}" (optionalErrorDetailedText terminalError?)
+          emit s!"terminal_next_repr_{row}" (optionalErrorRepr terminalError?)
+          emit s!"terminal_next_matches_pending_{row}"
+            (toString (optionalErrorRepr terminalError? == expectedBreach))
+          quiet failures s!"{row} delivered exactly the first 12 bytes"
+            (delivered == expectedPrefix)
+          quiet failures s!"{row} terminal error is limitBreach pendingEventBytes(13,12)"
+            (optionalErrorRepr terminalError? == expectedBreach)
+          let subsequent ← ExchangeHandle.next handle
+          emit s!"subsequent_next_result_{row}" (detailedNextResultText subsequent)
+          emit s!"subsequent_next_matches_pending_{row}"
+            (toString (errorReprOfResult subsequent == expectedBreach))
+          quiet failures s!"{row} subsequent next repeats terminal error"
+            (errorReprOfResult subsequent == expectedBreach)
+          let first ← ExchangeHandle.result handle
+          let second ← ExchangeHandle.result handle
+          let _ ← ExchangeHandle.cancel handle
+          let _ ← ExchangeHandle.cancel handle
+          let afterCancel ← ExchangeHandle.result handle
+          let cleanup ← ExchangeHandle.cleanupCount handle
+          let lookupsAfter ← LeanIn.Task.Async.ofIO lookups.get
+          emit s!"observation_outcome_{row}" (outcomeText first.outcome)
+          emit s!"outcome_breach_{row}" (outcomeBreachText first.outcome)
+          emit s!"observation_response_bytes_{row}" (toString first.responseBytes)
+          emit s!"observation_truncated_{row}" (toString first.observationTruncated)
+          emit s!"terminal_observations_{row}"
+            (toString (distinctObservations first second))
+          emit s!"result_calls_{row}" "2"
+          emit s!"late_cancel_calls_{row}" "2"
+          emit s!"late_cancel_preserved_{row}"
+            (toString (afterCancel == first && cleanup == 1))
+          emit s!"cleanup_count_{row}" (toString cleanup)
+          emit s!"credential_lookup_count_{row}" (toString lookupsAfter)
+          quiet failures s!"{row} observation outcome limitBreach pendingEventBytes(13,12)"
+            (first.outcome == .limitBreach (.pendingEventBytes 13 12))
+          quiet failures s!"{row} outcome_breach"
+            (outcomeBreachText first.outcome == "pendingEventBytes:13:12")
+          quiet failures s!"{row} responseBytes"
+            (first.responseBytes == expectedResponseBytes)
+          quiet failures s!"{row} observationTruncated"
+            (first.observationTruncated == expectedTruncated)
+          quiet failures s!"{row} terminal_observations=1"
+            (distinctObservations first second == 1)
+          quiet failures s!"{row} late cancel preserves the one observation"
+            (afterCancel == first && cleanup == 1)
+          quiet failures s!"{row} cleanup_count=1" (cleanup == 1)
+          quiet failures s!"{row} credential_lookup_count=1" (lookupsAfter == 1)
+          let sawPeerClosed ← waitForReport clock input.syncDir
+            s!"request_{requestNumber}_peer_closed=true" 400
+          emit s!"peer_closed_{row}" (toString sawPeerClosed)
+          quiet failures s!"{row} stub observed peer close while never ending"
+            sawPeerClosed
+
+def runStreamObservationPendingLimitScenario
+    (singleClient splitClient tieClient : Client 256) (input : CheckInput)
+    (clock : LeanIn.Runtime.Clock)
+    (singleLookups splitLookups tieLookups : IO.Ref Nat)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  runObservationPendingRow "single" 1 singleClient input clock singleLookups
+    8 true false failures
+  runObservationPendingRow "split" 2 splitClient input clock splitLookups
+    8 true true failures
+  runObservationPendingRow "tie" 3 tieClient input clock tieLookups
+    12 false false failures
+
 def runStreamObservationCapScenario (client : Client 256) (input : CheckInput)
     (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
   let limit := observationCapLimit
@@ -1315,6 +1433,7 @@ def runStreamObservationCapScenario (client : Client 256) (input : CheckInput)
       emit "observation_outcome" (outcomeText first.outcome)
       emit "outcome_breach" (outcomeBreachText first.outcome)
       emit "observation_response_bytes" (toString first.responseBytes)
+      emit "observation_truncated" (toString first.observationTruncated)
       emit "usage_availability" (availabilityText first.usage.availability)
       emit "usage_input" (countText first.usage.input)
       emit "usage_output" (countText first.usage.output)
@@ -1329,12 +1448,14 @@ def runStreamObservationCapScenario (client : Client 256) (input : CheckInput)
       quiet failures "stream-observation-cap head_status=200" (head.status == 200)
       quiet failures "stream-observation-cap full native body delivered unchanged"
         (body == input.streamResponse)
-      quiet failures "stream-observation-cap outcome limitBreach responseBytes(limit+1, limit)"
-        (first.outcome == .limitBreach (.responseBytes (limit + 1) limit))
-      quiet failures "stream-observation-cap outcome_breach"
-        (outcomeBreachText first.outcome == s!"responseBytes:{limit + 1}:{limit}")
+      quiet failures "stream-observation-cap outcome success (verified completion)"
+        (first.outcome == .success)
+      quiet failures "stream-observation-cap outcome_breach none"
+        (outcomeBreachText first.outcome == "none")
       quiet failures "stream-observation-cap observation responseBytes=limit"
         (first.responseBytes == limit)
+      quiet failures "stream-observation-cap observation truncated"
+        first.observationTruncated
       quiet failures "stream-observation-cap usage availability partial"
         (first.usage.availability == .partial)
       quiet failures "stream-observation-cap usage input=11"
@@ -1388,6 +1509,20 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         drainDeadlineMs := 250 }
       let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
       let client := Client.new executor config
+      let singleLookups ← IO.mkRef (0 : Nat)
+      let splitLookups ← IO.mkRef (0 : Nat)
+      let tieLookups ← IO.mkRef (0 : Nat)
+      let rowClient (limits : Llm.Limits.StreamLimits) (lookups : IO.Ref Nat) :
+          Client 256 :=
+        Client.new executor { config with
+          streamLimits := limits
+          credentialStore := makeStore input.scenario lookups }
+      let singleClient := rowClient
+        { maxResponseBytes := some 8, maxPendingEventBytes := 12 } singleLookups
+      let splitClient := rowClient
+        { maxResponseBytes := some 8, maxPendingEventBytes := 12 } splitLookups
+      let tieClient := rowClient
+        { maxResponseBytes := some 12, maxPendingEventBytes := 12 } tieLookups
       let failures ← IO.mkRef (#[] : Array String)
       let driver : LeanIn.Task.Async Unit := do
         emit "scenario" input.scenario
@@ -1422,6 +1557,10 @@ def runScenario (input : CheckInput) : IO UInt32 := do
             Scenario.runPendingLimitExactPlusOneScenario client input failures
         | "stream-pending-limit-crossing-chunk" =>
             Scenario.runPendingLimitCrossingChunkScenario client input failures
+        | "stream-observation-pending-limit" =>
+            Scenario.runStreamObservationPendingLimitScenario
+              singleClient splitClient tieClient input clock
+              singleLookups splitLookups tieLookups failures
         | "stream-observation-cap" =>
             Scenario.runStreamObservationCapScenario client input failures
         | _ => noteFailure failures s!"unknown scenario {input.scenario}"

@@ -46,10 +46,14 @@ structure ClientConfig where
   /-- Request admission bounds. -/
   requestLimits : Llm.Limits.RequestLimits := {}
   /-- Stream observation bounds. In stream mode `StreamLimits.maxPendingEventBytes` is a hard
-  exchange limit: a breach settles promptly without waiting for EOF, delivers only the valid
-  leading prefix strictly before the offending byte, retains earlier usage facts and releases
-  upstream once. `StreamLimits.maxResponseBytes` is deliberately observation-only: delivery of
-  the native bytes continues, the scanner retains the breach, and clean end reports it. -/
+  exchange limit that remains active after optional observation stops: a breach settles promptly
+  without waiting for EOF, delivers only the valid leading framed prefix strictly before the
+  offending byte, retains earlier usage facts and observation truncation, and releases upstream
+  once. `StreamLimits.maxResponseBytes` is observation-only: exceeding it stops optional event
+  dispatch and JSON/usage observation while native byte delivery, lightweight framing and the
+  hard pending-event limit continue; observation truncation is exposed separately from the
+  terminal outcome, earlier usage facts are retained at partial availability, and clean end is
+  classified by verified `[DONE]` completion. -/
   streamLimits : Llm.Limits.StreamLimits := {}
   /-- Transport-level bound on the assembled finite response body, distinct from `streamLimits`. -/
   finiteMaxResponseBytes : Nat := 1048576
