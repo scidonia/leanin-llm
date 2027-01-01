@@ -11,7 +11,8 @@ assertion exits nonzero. With no scenario argument it runs every scenario implem
 The recording tracer uses `Otel.Span.start` and a mutex-captured `SpanData` export queue, giving
 deterministic span ids and trace ids with no collector I/O.
 
-Scenarios: config, spans, http-spans.
+Scenarios: config, spans, http-spans, terminal-usage, terminal-labels, terminal-privacy,
+terminal-truncation.
 -/
 
 namespace OtelCheck
@@ -336,6 +337,7 @@ private def checkSpans : IO Bool := do
   expect "absent and unknown parent handles start root attempts and closed outcomes set status"
     (spansWithRoot.length == 4 && rootParentsNone)
     s!"spans={spansWithRoot.length}"
+  LlmOtel.Adapter.shutdown adapter1
 
   -- Two interleaved exchanges keep independent handles and parents.
   let (state2, tracer2) ← freshRecording
@@ -382,6 +384,7 @@ private def checkSpans : IO Bool := do
   expect "two interleaved exchanges keep independent handles and parent contexts"
     (spans2.length == 4 && tokensDistinct2 && interleavedParentsMatch)
     s!"spans={spans2.length}, distinctTokens={tokensDistinct2}, parents={interleavedParentsMatch}"
+  LlmOtel.Adapter.shutdown adapter2
 
   -- Eight concurrent exchanges keep distinct handles and resolve their own parent ingress span.
   let (state3, tracer3) ← freshRecording
@@ -435,7 +438,179 @@ private def checkSpans : IO Bool := do
     (spans3.length == 16 && ingressSpans3.length == 8 && attemptSpans3.length == 8
       && concurrentTokensOk && concurrentParentsOk && concurrentParentDistinct)
     s!"spans={spans3.length}, tokens={concurrentTokensOk}, parents={concurrentParentsOk}, distinctParents={concurrentParentDistinct}"
+  LlmOtel.Adapter.shutdown adapter3
   okRef.get
+
+private structure RecordingLogState where
+  records : List Otel.LogRecord := []
+
+private structure CounterRecord where
+  name : String
+  value : Otel.MetricNumber
+  attributes : Otel.Attributes
+
+private structure RecordingMeterState where
+  counters : List CounterRecord := []
+
+private structure TerminalRecording where
+  tracerState : Std.Mutex RecordingState
+  logState : Std.Mutex RecordingLogState
+  meterState : Std.Mutex RecordingMeterState
+  telemetry : Otel.Telemetry
+
+private structure TerminalRun where
+  spans : List Otel.SpanData
+  logs : List Otel.LogRecord
+  counters : List CounterRecord
+  stats : Otel.ExportQueueStats
+
+private def recordingLogger (state : Std.Mutex RecordingLogState) : IO Otel.Logger := do
+  let sink ← Otel.LogSink.create "recording-log" 0 true Otel.SinkDelivery.direct
+    (fun records => do
+      state.atomically do
+        let st ← get
+        set { st with records := st.records ++ records }
+      pure (Except.ok () : Except Otel.SinkError Unit))
+    (fun _ => pure ())
+    (Otel.Clock.fixed 0)
+  pure { Otel.Logger.noop with sinks := [sink] }
+
+private def recordingMeter (state : Std.Mutex RecordingMeterState) : Otel.Meter :=
+  { scope := {}
+    counter := fun name _options =>
+      pure ({ record := fun value attributes => do
+        state.atomically do
+          let st ← get
+          set { st with counters := st.counters ++
+            [({ name := name, value := value, attributes := attributes } : CounterRecord)] } } :
+        Otel.Counter)
+    upDownCounter := fun _ _ => pure Otel.UpDownCounter.inert
+    gauge := fun _ _ => pure Otel.Gauge.inert
+    histogram := fun _ _ => pure Otel.Histogram.inert }
+
+private def freshTerminalRecording : IO TerminalRecording := do
+  let tracerState ← Std.Mutex.new ({} : RecordingState)
+  let logState ← Std.Mutex.new ({} : RecordingLogState)
+  let meterState ← Std.Mutex.new ({} : RecordingMeterState)
+  let logger ← recordingLogger logState
+  let telemetry : Otel.Telemetry :=
+    { tracer := recordingTracer tracerState
+      logger := logger
+      meter := recordingMeter meterState }
+  pure { tracerState := tracerState, logState := logState, meterState := meterState, telemetry := telemetry }
+
+private def capturedLogs (state : Std.Mutex RecordingLogState) :
+    IO (List Otel.LogRecord) :=
+  state.atomically do pure (← get).records
+
+private def capturedCounters (state : Std.Mutex RecordingMeterState) :
+    IO (List CounterRecord) :=
+  state.atomically do pure (← get).counters
+
+private def buildObservation (requestedModel : String) (deploymentId : Option String)
+    (observedModel : Option String) (usageRole : UsageRole) (outcome : AttemptOutcome)
+    (usage : UsageReport) (sseEvents : Nat) (trailingUsage : Bool)
+    (responseBytes : Nat) : Observation :=
+  { provider := ProviderId.deepSeek
+    operation := .chatCompletions
+    requestedModel := requestedModel
+    deploymentId := deploymentId
+    observedModel := observedModel
+    usageRole := usageRole
+    outcome := outcome
+    usage := usage
+    cost := none
+    sseEvents := sseEvents
+    trailingUsage := trailingUsage
+    responseBytes := responseBytes }
+
+private def runTerminalExchange (config : LlmOtel.Config)
+    (attempt : AttemptFacts) (observation : Observation) : IO TerminalRun := do
+  let recording ← freshTerminalRecording
+  let adapter ← LlmOtel.Adapter.create config recording.telemetry
+  let hooks := LlmOtel.Adapter.hooks adapter
+  let ingress ← hooks.ingressStart (ingressFacts .client)
+  let handle ← hooks.attemptStart { attempt with parent := some ingress }
+  hooks.attemptEnd handle observation
+  let ingressOutcome : IngressOutcome :=
+    match observation.outcome with
+    | .success => .completed
+    | _ => .failed
+  hooks.ingressEnd ingress { outcome := ingressOutcome, mode := some attempt.mode }
+  LlmOtel.Adapter.flush adapter
+  let spans ← capturedSpans recording.tracerState
+  let logs ← capturedLogs recording.logState
+  let counters ← capturedCounters recording.meterState
+  let stats ← LlmOtel.Adapter.stats adapter
+  LlmOtel.Adapter.shutdown adapter
+  pure { spans := spans, logs := logs, counters := counters, stats := stats }
+
+private def attemptSpan? (spans : List Otel.SpanData) : Option Otel.SpanData :=
+  spans.find? fun span => span.name == "llm.attempt"
+
+private def logBodyString (record : Otel.LogRecord) : Option String :=
+  match record.body with
+  | .string value => some value
+  | _ => none
+
+private def counterValue? (record : CounterRecord) : Option Int :=
+  match record.value with
+  | .int value => some value
+  | .double _ => none
+
+private def countersFor (counters : List CounterRecord) (name : String) :
+    List CounterRecord :=
+  counters.filter fun record => record.name == name
+
+private def countValues (counters : List CounterRecord) (name : String) : List Int :=
+  (countersFor counters name).filterMap counterValue?
+
+private def counterHas (counters : List CounterRecord) (name : String)
+    (expected : List Int) : Bool :=
+  let values := countValues counters name
+  values.length == expected.length && expected.all fun value => values.contains value
+
+private def hasAttribute (attributes : Otel.Attributes) (key : String) : Bool :=
+  (Otel.Attributes.find? attributes key).isSome
+
+private partial def valueText : Otel.Value → String
+  | .string value => value
+  | .bool value => if value then "true" else "false"
+  | .int value => toString value
+  | .double value => toString value
+  | .array elems => String.join (elems.map valueText)
+  | .kvlist entries =>
+      String.join (entries.map fun entry => entry.1 ++ "=" ++ valueText entry.2)
+  | .bytes bytes => String.join (bytes.map toString)
+
+private def attrsText (attributes : Otel.Attributes) : String :=
+  String.join (attributes.map fun entry => entry.1 ++ "=" ++ valueText entry.2)
+
+private def spanText (span : Otel.SpanData) : String :=
+  span.name ++ "|" ++ attrsText span.attributes ++ "|" ++ span.status.message ++ "|" ++
+    String.join (span.events.map fun event =>
+      event.name ++ "=" ++ attrsText event.attributes)
+
+private def logText (record : Otel.LogRecord) : String :=
+  record.severityText ++ "|" ++ valueText record.body ++ "|" ++ attrsText record.attributes
+
+private def counterText (record : CounterRecord) : String :=
+  record.name ++ "|" ++ attrsText record.attributes ++ "|" ++
+    match record.value with
+    | .int value => toString value
+    | .double value => toString value
+
+private def containsCanary (text : String) (canary : String) : Bool :=
+  (text.splitOn canary).length > 1
+
+private def spansContain (spans : List Otel.SpanData) (canary : String) : Bool :=
+  spans.any fun span => containsCanary (spanText span) canary
+
+private def logsContain (logs : List Otel.LogRecord) (canary : String) : Bool :=
+  logs.any fun record => containsCanary (logText record) canary
+
+private def countersContain (counters : List CounterRecord) (canary : String) : Bool :=
+  counters.any fun record => containsCanary (counterText record) canary
 
 private def checkHttpSpans : IO Bool := do
   let okRef ← IO.mkRef true
@@ -448,21 +623,56 @@ private def checkHttpSpans : IO Bool := do
     if condition then pass label else fail label detail
 
   let configOn ← makeConfig true
-  let (stateOn, tracerOn) ← freshRecording
-  let adapterOn ← LlmOtel.Adapter.create configOn { tracer := tracerOn }
+  let recordingOn ← freshTerminalRecording
+  let adapterOn ← LlmOtel.Adapter.create configOn recordingOn.telemetry
   let hooksOn := LlmOtel.Adapter.hooks adapterOn
   let ingressOn ← hooksOn.ingressStart (ingressFacts .client)
   let attemptOn ← hooksOn.attemptStart
     (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingressOn))
-  hooksOn.attemptEnd attemptOn (terminalObservation (some "dep-a") .success)
+  let httpUsage : UsageReport := { availability := .complete, input := .known 4 }
+  let httpObservation :=
+    buildObservation "requested-model" (some "dep-a") none .owner .success httpUsage 3 false 120
+  hooksOn.attemptEnd attemptOn httpObservation
   hooksOn.ingressEnd ingressOn { outcome := .completed, mode := some .stream }
-  let spansOn ← capturedSpans stateOn
-  let startsOn ← capturedStarts stateOn
+  let spansOn ← capturedSpans recordingOn.tracerState
+  let startsOn ← capturedStarts recordingOn.tracerState
   expect "httpSpansEnabled=true starts zero spans and returns default handles"
     (spansOn.isEmpty && startsOn.isEmpty
       && ingressOn == IngressHandle.none && attemptOn == AttemptHandle.none
       && IngressHandle.token? ingressOn == none && AttemptHandle.token? attemptOn == none)
     s!"ended={spansOn.length}, starts={startsOn.length}"
+  LlmOtel.Adapter.flush adapterOn
+  LlmOtel.Adapter.shutdown adapterOn
+  let spansOnAfter ← capturedSpans recordingOn.tracerState
+  let logsOn ← capturedLogs recordingOn.logState
+  let countersOn ← capturedCounters recordingOn.meterState
+  let logOnOk :=
+    match logsOn with
+    | [logRecord] =>
+        logBodyString logRecord == some LlmOtel.terminalLogBody
+          && logRecord.severityNumber == Otel.Severity.info.number
+          && logRecord.spanContext == none
+          && attrsString? logRecord.attributes LlmOtel.attrOutcome == some "success"
+          && attrsString? logRecord.attributes LlmOtel.attrUsageAvailability == some "complete"
+          && attrsString? logRecord.attributes LlmOtel.attrUsageRole == some "owner"
+          && attrsString? logRecord.attributes LlmOtel.attrDeploymentId == some "dep-a"
+          && attrsString? logRecord.attributes LlmOtel.attrModelLabel == some "label-a"
+          && attrsBool? logRecord.attributes LlmOtel.attrTrailingUsage == some false
+          && attrsInt? logRecord.attributes LlmOtel.attrSseEvents == some 3
+          && attrsInt? logRecord.attributes LlmOtel.attrResponseBytes == some 120
+          && !hasAttribute logRecord.attributes LlmOtel.attrMode
+    | _ => false
+  let countersOnOk :=
+    countersOn.length == 1
+      && counterHas countersOn LlmOtel.counterInputTokens [4]
+      && countersOn.all fun record =>
+          record.name == LlmOtel.counterInputTokens
+            && attrsString? record.attributes LlmOtel.attrUsageRole == some "owner"
+            && attrsString? record.attributes LlmOtel.attrDeploymentId == some "dep-a"
+            && attrsString? record.attributes LlmOtel.attrModelLabel == some "label-a"
+  expect "httpSpansEnabled=true emits terminal usage counters and structured log without span context"
+    (logOnOk && countersOnOk && spansOnAfter.isEmpty)
+    s!"logs={logsOn.length}, logOk={logOnOk}, counters={reprStr (countersOn.map fun record => (record.name, counterValue? record))}, counterOk={countersOnOk}, spans={spansOnAfter.length}"
 
   let configOff ← makeConfig false
   let (stateOff, tracerOff) ← freshRecording
@@ -486,6 +696,485 @@ private def checkHttpSpans : IO Bool := do
                && attemptSpan.ctx.traceId == ingressSpan.ctx.traceId
          | _, _ => false)
     s!"ended={spansOff.length}"
+  LlmOtel.Adapter.shutdown adapterOff
+  okRef.get
+
+
+
+private def checkTerminalUsage : IO Bool := do
+  let okRef ← IO.mkRef true
+  let pass (label : String) : IO Unit :=
+    IO.println s!"PASS terminal-usage: {label}"
+  let fail (label detail : String) : IO Unit := do
+    IO.println s!"FAIL terminal-usage: {label}: {detail}"
+    okRef.set false
+  let expect (label : String) (condition : Bool) (detail : String) : IO Unit := do
+    if condition then pass label else fail label detail
+
+  let config ← makeConfig false
+  let completeUsage : UsageReport :=
+    { availability := .complete
+      input := .known 10
+      output := .known 20
+      totalReported := .known 35
+      cacheRead := .known 5
+      cacheWrite := .known 2
+      reasoning := .known 7 }
+  let completeRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .stream .owner none)
+    (buildObservation "requested-model" (some "dep-a") none .owner .success completeUsage
+      3 false 120)
+  let completeCountersOk :=
+    completeRun.counters.length == 6
+      && counterHas completeRun.counters LlmOtel.counterInputTokens [10]
+      && counterHas completeRun.counters LlmOtel.counterOutputTokens [20]
+      && counterHas completeRun.counters LlmOtel.counterTotalReportedTokens [35]
+      && counterHas completeRun.counters LlmOtel.counterCacheReadTokens [5]
+      && counterHas completeRun.counters LlmOtel.counterCacheWriteTokens [2]
+      && counterHas completeRun.counters LlmOtel.counterReasoningTokens [7]
+  expect "complete owner usage increments all six counters with nested categories and reported total separate"
+    completeCountersOk
+    s!"counters={reprStr (completeRun.counters.map fun record => (record.name, counterValue? record))}"
+
+  let completeLogOk :=
+    match completeRun.logs with
+    | [logRecord] =>
+        logBodyString logRecord == some LlmOtel.terminalLogBody
+          && logRecord.severityNumber == Otel.Severity.info.number
+          && attrsString? logRecord.attributes LlmOtel.attrOutcome == some "success"
+          && attrsString? logRecord.attributes LlmOtel.attrUsageAvailability == some "complete"
+          && attrsString? logRecord.attributes LlmOtel.attrMode == some "stream"
+          && attrsString? logRecord.attributes LlmOtel.attrUsageRole == some "owner"
+          && attrsString? logRecord.attributes LlmOtel.attrDeploymentId == some "dep-a"
+          && attrsString? logRecord.attributes LlmOtel.attrModelLabel == some "label-a"
+          && attrsBool? logRecord.attributes LlmOtel.attrTrailingUsage == some false
+          && attrsInt? logRecord.attributes LlmOtel.attrSseEvents == some 3
+          && attrsInt? logRecord.attributes LlmOtel.attrResponseBytes == some 120
+          && match attemptSpan? completeRun.spans with
+             | some span => logRecord.spanContext == some span.ctx
+             | none => false
+    | _ => false
+  let completeSpanOk :=
+    match attemptSpan? completeRun.spans with
+    | some span =>
+        span.status.code == .ok
+          && attrsString? span.attributes LlmOtel.attrOutcome == some "success"
+          && attrsString? span.attributes LlmOtel.attrUsageAvailability == some "complete"
+          && attrsString? span.attributes LlmOtel.attrMode == some "stream"
+          && attrsString? span.attributes LlmOtel.attrUsageRole == some "owner"
+          && attrsString? span.attributes LlmOtel.attrDeploymentId == some "dep-a"
+          && attrsString? span.attributes LlmOtel.attrModelLabel == some "label-a"
+          && attrsBool? span.attributes LlmOtel.attrTrailingUsage == some false
+          && attrsInt? span.attributes LlmOtel.attrSseEvents == some 3
+          && attrsInt? span.attributes LlmOtel.attrResponseBytes == some 120
+    | none => false
+  expect "the terminal log carries the fixed body, severity, closed attributes and attempt span context"
+    (completeLogOk && completeSpanOk)
+    s!"logs={completeRun.logs.length}, spanFacts={completeSpanOk}"
+
+  let completeStatsOk :=
+    completeRun.stats.accepted == 1
+      && completeRun.stats.exportedRecords == 1
+      && completeRun.stats.failedRecords == 0
+      && completeRun.stats.failedBatches == 0
+      && completeRun.stats.overflowDrops == 0
+      && completeRun.stats.shutdownDrops == 0
+      && completeRun.stats.pendingRecords == 0
+      && completeRun.stats.inFlightRecords == 0
+  expect "queue emission is visible after flush with accepted and exported accounting"
+    (completeRun.logs.length == 1 && completeRun.counters.length == 6 && completeStatsOk)
+    s!"stats={reprStr completeRun.stats}"
+
+  let partialUsage : UsageReport := { availability := .partial, input := .known 4 }
+  let partialRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .stream .owner none)
+    (buildObservation "requested-model" (some "dep-a") none .owner .success partialUsage
+      1 false 40)
+  let partialOk :=
+    partialRun.counters.length == 1
+      && counterHas partialRun.counters LlmOtel.counterInputTokens [4]
+      && match partialRun.logs with
+         | [logRecord] =>
+             attrsString? logRecord.attributes LlmOtel.attrUsageAvailability == some "partial"
+         | _ => false
+  expect "partial usage increments only known counts and logs partial availability"
+    partialOk
+    s!"counters={partialRun.counters.length}"
+
+  let missingRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .stream .owner none)
+    (buildObservation "requested-model" (some "dep-a") none .owner .success
+      UsageReport.empty 2 false 50)
+  let missingOk :=
+    missingRun.counters.isEmpty
+      && match missingRun.logs with
+         | [logRecord] =>
+             attrsString? logRecord.attributes LlmOtel.attrUsageAvailability == some "unknown"
+         | _ => false
+  expect "missing usage increments no counters and logs unknown availability"
+    missingOk
+    s!"counters={missingRun.counters.length}"
+
+  let zeroUsage : UsageReport := { availability := .complete, input := .known 0 }
+  let zeroRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .stream .owner none)
+    (buildObservation "requested-model" (some "dep-a") none .owner .success zeroUsage
+      1 false 20)
+  let zeroOk :=
+    zeroRun.counters.length == 1
+      && zeroRun.counters.all fun record =>
+          record.name == LlmOtel.counterInputTokens && counterValue? record == some 0
+  expect "known zero usage is recorded distinctly from missing usage"
+    zeroOk
+    s!"counters={zeroRun.counters.length}"
+
+  let relayRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .stream .relay none)
+    (buildObservation "requested-model" (some "dep-a") none .relay .success completeUsage
+      5 true 200)
+  let relaySpanOk :=
+    match attemptSpan? relayRun.spans with
+    | some span =>
+        attrsString? span.attributes LlmOtel.attrUsageRole == some "relay"
+          && attrsString? span.attributes LlmOtel.attrOutcome == some "success"
+    | none => false
+  let relayOk :=
+    relayRun.counters.isEmpty && relaySpanOk
+      && match relayRun.logs with
+         | [logRecord] =>
+             attrsString? logRecord.attributes LlmOtel.attrUsageRole == some "relay"
+               && attrsString? logRecord.attributes LlmOtel.attrOutcome == some "success"
+               && attrsString? logRecord.attributes LlmOtel.attrUsageAvailability == some "complete"
+               && attrsBool? logRecord.attributes LlmOtel.attrTrailingUsage == some true
+               && attrsInt? logRecord.attributes LlmOtel.attrSseEvents == some 5
+               && attrsInt? logRecord.attributes LlmOtel.attrResponseBytes == some 200
+         | _ => false
+  expect "relay role emits the terminal log and span facts without token counter increments"
+    relayOk
+    s!"counters={relayRun.counters.length}, spanFacts={relaySpanOk}"
+  okRef.get
+
+private def checkTerminalTruncation : IO Bool := do
+  let okRef ← IO.mkRef true
+  let pass (label : String) : IO Unit :=
+    IO.println s!"PASS terminal-truncation: {label}"
+  let fail (label detail : String) : IO Unit := do
+    IO.println s!"FAIL terminal-truncation: {label}: {detail}"
+    okRef.set false
+  let expect (label : String) (condition : Bool) (detail : String) : IO Unit := do
+    if condition then pass label else fail label detail
+
+  let config ← makeConfig false
+  let truncUsage : UsageReport :=
+    { availability := .partial
+      input := .known 12
+      output := .known 3
+      cacheRead := .known 1
+      reasoning := .known 2 }
+  let truncRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .stream .owner none)
+    (buildObservation "requested-model" (some "dep-a") none .owner .truncated truncUsage
+      9 true 777)
+  let truncCountersOk :=
+    truncRun.counters.length == 4
+      && counterHas truncRun.counters LlmOtel.counterInputTokens [12]
+      && counterHas truncRun.counters LlmOtel.counterOutputTokens [3]
+      && counterHas truncRun.counters LlmOtel.counterCacheReadTokens [1]
+      && counterHas truncRun.counters LlmOtel.counterReasoningTokens [2]
+      && (countersFor truncRun.counters LlmOtel.counterTotalReportedTokens).isEmpty
+      && (countersFor truncRun.counters LlmOtel.counterCacheWriteTokens).isEmpty
+  let truncLogOk :=
+    match truncRun.logs with
+    | [logRecord] =>
+        logRecord.severityNumber == Otel.Severity.warn.number
+          && attrsString? logRecord.attributes LlmOtel.attrOutcome == some "truncated"
+          && attrsString? logRecord.attributes LlmOtel.attrUsageAvailability == some "partial"
+          && attrsString? logRecord.attributes LlmOtel.attrUsageRole == some "owner"
+          && attrsBool? logRecord.attributes LlmOtel.attrTrailingUsage == some true
+          && attrsInt? logRecord.attributes LlmOtel.attrSseEvents == some 9
+          && attrsInt? logRecord.attributes LlmOtel.attrResponseBytes == some 777
+    | _ => false
+  let truncSpanOk :=
+    match attemptSpan? truncRun.spans with
+    | some span =>
+        span.status.code == .error
+          && attrsString? span.attributes LlmOtel.attrOutcome == some "truncated"
+          && attrsString? span.attributes LlmOtel.attrUsageAvailability == some "partial"
+          && attrsBool? span.attributes LlmOtel.attrTrailingUsage == some true
+          && attrsInt? span.attributes LlmOtel.attrSseEvents == some 9
+          && attrsInt? span.attributes LlmOtel.attrResponseBytes == some 777
+    | none => false
+  expect "truncated partial usage retains observed known counts separately and records truncation facts on span and log"
+    (truncCountersOk && truncLogOk && truncSpanOk)
+    s!"counters={truncRun.counters.length}, logFacts={truncLogOk}, spanFacts={truncSpanOk}"
+
+  let breachUsage : UsageReport :=
+    { availability := .partial, input := .known 5, output := .known 2 }
+  let breachRun ← runTerminalExchange config
+    (attemptFacts (some "dep-b") .chatCompletions .stream .owner none)
+    (buildObservation "requested-model" (some "dep-b") none .owner
+      (.limitBreach (Llm.Limits.LimitBreach.responseBytes 101 100)) breachUsage 2 false 101)
+  let breachCountersOk :=
+    breachRun.counters.length == 2
+      && counterHas breachRun.counters LlmOtel.counterInputTokens [5]
+      && counterHas breachRun.counters LlmOtel.counterOutputTokens [2]
+  let breachLogOk :=
+    match breachRun.logs with
+    | [logRecord] =>
+        logRecord.severityNumber == Otel.Severity.warn.number
+          && attrsString? logRecord.attributes LlmOtel.attrOutcome == some "limit_breach"
+          && attrsString? logRecord.attributes LlmOtel.attrUsageAvailability == some "partial"
+          && attrsBool? logRecord.attributes LlmOtel.attrTrailingUsage == some false
+          && attrsInt? logRecord.attributes LlmOtel.attrSseEvents == some 2
+          && attrsInt? logRecord.attributes LlmOtel.attrResponseBytes == some 101
+    | _ => false
+  let breachSpanOk :=
+    match attemptSpan? breachRun.spans with
+    | some span =>
+        span.status.code == .error
+          && attrsString? span.attributes LlmOtel.attrOutcome == some "limit_breach"
+          && attrsString? span.attributes LlmOtel.attrUsageAvailability == some "partial"
+          && attrsBool? span.attributes LlmOtel.attrTrailingUsage == some false
+          && attrsInt? span.attributes LlmOtel.attrSseEvents == some 2
+          && attrsInt? span.attributes LlmOtel.attrResponseBytes == some 101
+    | none => false
+  expect "limit-breach partial usage retains known counts and carries separate terminal facts on span and log"
+    (breachCountersOk && breachLogOk && breachSpanOk)
+    s!"counters={breachRun.counters.length}, logFacts={breachLogOk}, spanFacts={breachSpanOk}"
+  okRef.get
+
+private def checkTerminalLabels : IO Bool := do
+  let okRef ← IO.mkRef true
+  let pass (label : String) : IO Unit :=
+    IO.println s!"PASS terminal-labels: {label}"
+  let fail (label detail : String) : IO Unit := do
+    IO.println s!"FAIL terminal-labels: {label}: {detail}"
+    okRef.set false
+  let expect (label : String) (condition : Bool) (detail : String) : IO Unit := do
+    if condition then pass label else fail label detail
+
+  let config ← makeConfig false
+  let smallUsage : UsageReport := { availability := .complete, input := .known 1 }
+  let rawRequested := "raw-requested-model-canary"
+  let rawObserved := "raw-observed-model-canary"
+  let configuredRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .finite .owner none)
+    (buildObservation rawRequested (some "dep-a") (some rawObserved) .owner .success
+      smallUsage 0 false 10)
+  let configuredSpanOk :=
+    match attemptSpan? configuredRun.spans with
+    | some span =>
+        attrsString? span.attributes LlmOtel.attrDeploymentId == some "dep-a"
+          && attrsString? span.attributes LlmOtel.attrModelLabel == some "label-a"
+    | none => false
+  let configuredLogOk :=
+    match configuredRun.logs with
+    | [logRecord] =>
+        logBodyString logRecord == some LlmOtel.terminalLogBody
+          && attrsString? logRecord.attributes LlmOtel.attrDeploymentId == some "dep-a"
+          && attrsString? logRecord.attributes LlmOtel.attrModelLabel == some "label-a"
+    | _ => false
+  let configuredCounterOk :=
+    !configuredRun.counters.isEmpty
+      && configuredRun.counters.all fun record =>
+          attrsString? record.attributes LlmOtel.attrDeploymentId == some "dep-a"
+            && attrsString? record.attributes LlmOtel.attrModelLabel == some "label-a"
+  expect "configured deployment id and model label are exported on span, log and usage counters"
+    (configuredSpanOk && configuredLogOk && configuredCounterOk)
+    s!"span={configuredSpanOk}, log={configuredLogOk}, counters={configuredCounterOk}"
+
+  let rawModelAbsent (spans : List Otel.SpanData) (logs : List Otel.LogRecord)
+      (counters : List CounterRecord) : Bool :=
+    [rawRequested, rawObserved].all fun canary =>
+      !spansContain spans canary && !logsContain logs canary && !countersContain counters canary
+  expect "raw requestedModel and observedModel strings are never exported"
+    (rawModelAbsent configuredRun.spans configuredRun.logs configuredRun.counters)
+    "a raw model string appeared in an exported record"
+
+  let unmappedRun ← runTerminalExchange config
+    (attemptFacts (some "dep-unmapped") .responses .stream .owner none)
+    (buildObservation rawRequested (some "dep-unmapped") (some rawObserved) .owner .success
+      smallUsage 1 false 11)
+  let unmappedSpanOk :=
+    match attemptSpan? unmappedRun.spans with
+    | some span =>
+        attrsString? span.attributes LlmOtel.attrDeploymentId == some "dep-unmapped"
+          && !hasAttribute span.attributes LlmOtel.attrModelLabel
+    | none => false
+  let unmappedLogOk :=
+    match unmappedRun.logs with
+    | [logRecord] =>
+        attrsString? logRecord.attributes LlmOtel.attrDeploymentId == some "dep-unmapped"
+          && !hasAttribute logRecord.attributes LlmOtel.attrModelLabel
+    | _ => false
+  let unmappedCounterOk :=
+    !unmappedRun.counters.isEmpty
+      && unmappedRun.counters.all fun record =>
+          attrsString? record.attributes LlmOtel.attrDeploymentId == some "dep-unmapped"
+            && !hasAttribute record.attributes LlmOtel.attrModelLabel
+  expect "an unmapped deployment id emits no model label and raw model strings stay absent"
+    (unmappedSpanOk && unmappedLogOk && unmappedCounterOk
+      && rawModelAbsent unmappedRun.spans unmappedRun.logs unmappedRun.counters)
+    s!"span={unmappedSpanOk}, log={unmappedLogOk}, counters={unmappedCounterOk}"
+
+  let deploymentCanary := "CANARY_DEPLOYMENT!/INVALID"
+  let invalidRun ← runTerminalExchange config
+    (attemptFacts (some deploymentCanary) .chatCompletions .finite .owner none)
+    (buildObservation rawRequested (some deploymentCanary) (some rawObserved) .owner .success
+      smallUsage 2 false 12)
+  let invalidSpanOk :=
+    match attemptSpan? invalidRun.spans with
+    | some span =>
+        !hasAttribute span.attributes LlmOtel.attrDeploymentId
+          && !hasAttribute span.attributes LlmOtel.attrModelLabel
+    | none => false
+  let invalidLogOk :=
+    match invalidRun.logs with
+    | [logRecord] =>
+        !hasAttribute logRecord.attributes LlmOtel.attrDeploymentId
+          && !hasAttribute logRecord.attributes LlmOtel.attrModelLabel
+    | _ => false
+  let invalidCounterOk :=
+    !invalidRun.counters.isEmpty
+      && invalidRun.counters.all fun record =>
+          !hasAttribute record.attributes LlmOtel.attrDeploymentId
+            && !hasAttribute record.attributes LlmOtel.attrModelLabel
+  let deploymentCanaryAbsent :=
+    !spansContain invalidRun.spans "CANARY_DEPLOYMENT"
+      && !logsContain invalidRun.logs "CANARY_DEPLOYMENT"
+      && !countersContain invalidRun.counters "CANARY_DEPLOYMENT"
+  expect "an invalid deployment id is omitted from span, log and counters"
+    (invalidSpanOk && invalidLogOk && invalidCounterOk && deploymentCanaryAbsent
+      && rawModelAbsent invalidRun.spans invalidRun.logs invalidRun.counters)
+    s!"span={invalidSpanOk}, log={invalidLogOk}, counters={invalidCounterOk}, canaryAbsent={deploymentCanaryAbsent}"
+  okRef.get
+
+private def checkTerminalPrivacy : IO Bool := do
+  let okRef ← IO.mkRef true
+  let pass (label : String) : IO Unit :=
+    IO.println s!"PASS terminal-privacy: {label}"
+  let fail (label detail : String) : IO Unit := do
+    IO.println s!"FAIL terminal-privacy: {label}: {detail}"
+    okRef.set false
+  let expect (label : String) (condition : Bool) (detail : String) : IO Unit := do
+    if condition then pass label else fail label detail
+
+  let config ← makeConfig false
+  let canaries :=
+    [ "CANARY_REQUESTED_MODEL", "CANARY_OBSERVED_MODEL", "CANARY_PROVIDER_CODE"
+    , "CANARY_REFUSAL_PARAM", "CANARY_URL", "CANARY_HEADER", "CANARY_CREDENTIAL"
+    , "CANARY_PAYLOAD", "CANARY_DEPLOYMENT" ]
+  let requestText :=
+    "CANARY_REQUESTED_MODEL CANARY_URL=https://example.invalid/path " ++
+      "CANARY_HEADER=authorization CANARY_CREDENTIAL=sk-secret CANARY_PAYLOAD=body-content"
+  let observedText := "CANARY_OBSERVED_MODEL"
+  let privacyUsage : UsageReport :=
+    { availability := .complete
+      input := .known 7
+      output := .known 8
+      totalReported := .known 15
+      cacheRead := .known 1
+      cacheWrite := .known 2
+      reasoning := .known 3 }
+  let providerErrorRun ← runTerminalExchange config
+    (attemptFacts (some "dep-b") .chatCompletions .stream .owner none)
+    (buildObservation requestText (some "dep-b") (some observedText) .owner
+      (.providerError (some 429) (some "CANARY_PROVIDER_CODE")) privacyUsage 4 true 444)
+  let refusalRun ← runTerminalExchange config
+    (attemptFacts (some "CANARY_DEPLOYMENT!/bad") .messages .finite .owner none)
+    (buildObservation requestText (some "CANARY_DEPLOYMENT!/bad") none .owner
+      (.refused { code := .invalidModel, param := some "CANARY_REFUSAL_PARAM" })
+      { availability := .partial, input := .known 6 } 1 false 55)
+  let allSpans := providerErrorRun.spans ++ refusalRun.spans
+  let allLogs := providerErrorRun.logs ++ refusalRun.logs
+  let allCounters := providerErrorRun.counters ++ refusalRun.counters
+
+  let providerErrorSpan? := allSpans.find? fun span =>
+    span.name == "llm.attempt"
+      && attrsString? span.attributes LlmOtel.attrOutcome == some "provider_error"
+  let providerErrorLog? := allLogs.find? fun record =>
+    attrsString? record.attributes LlmOtel.attrOutcome == some "provider_error"
+  let refusalLog? := allLogs.find? fun record =>
+    attrsString? record.attributes LlmOtel.attrOutcome == some "refused"
+  let closedFactsOk :=
+    match providerErrorSpan?, providerErrorLog?, refusalLog? with
+    | some span, some logRecord, some refusalRecord =>
+        span.status.code == .error
+          && attrsInt? span.attributes LlmOtel.attrProviderStatus == some 429
+          && attrsString? span.attributes LlmOtel.attrDeploymentId == some "dep-b"
+          && attrsString? span.attributes LlmOtel.attrModelLabel == some "label-b"
+          && attrsInt? logRecord.attributes LlmOtel.attrProviderStatus == some 429
+          && attrsString? logRecord.attributes LlmOtel.attrDeploymentId == some "dep-b"
+          && attrsString? logRecord.attributes LlmOtel.attrModelLabel == some "label-b"
+          && attrsString? refusalRecord.attributes LlmOtel.attrOutcome == some "refused"
+    | _, _, _ => false
+  let counterFactsOk :=
+    providerErrorRun.counters.length == 6
+      && providerErrorRun.counters.all fun record =>
+          attrsInt? record.attributes LlmOtel.attrProviderStatus == some 429
+      && refusalRun.counters.length == 1
+      && refusalRun.counters.all fun record =>
+          attrsString? record.attributes LlmOtel.attrOutcome == some "refused"
+  expect "closed outcomes, provider status and configured model labels are present as affirmative controls"
+    (closedFactsOk && counterFactsOk)
+    s!"closedFacts={closedFactsOk}, counterFacts={counterFactsOk}"
+
+  let controlSpan : Otel.SpanData :=
+    { ctx := Otel.SpanContext.invalid
+      name := "control-span"
+      startUnixNano := 0
+      endUnixNano := 0
+      attributes := [("control.attr", Otel.Value.string "CANARY_REQUESTED_MODEL")]
+      status := { code := .error, message := "CANARY_PROVIDER_CODE" } }
+  let controlLog : Otel.LogRecord :=
+    { timeUnixNano := 0
+      observedTimeUnixNano := 0
+      severityNumber := 0
+      severityText := "INFO"
+      body := Otel.Value.string "CANARY_REFUSAL_PARAM"
+      attributes := [("control.attr", Otel.Value.string "CANARY_URL")] }
+  let controlCounter : CounterRecord :=
+    { name := "control.counter"
+      value := .int 1
+      attributes := [("control.attr", Otel.Value.string "CANARY_OBSERVED_MODEL")] }
+  let controlOk :=
+    spansContain [controlSpan] "CANARY_REQUESTED_MODEL"
+      && spansContain [controlSpan] "CANARY_PROVIDER_CODE"
+      && logsContain [controlLog] "CANARY_REFUSAL_PARAM"
+      && logsContain [controlLog] "CANARY_URL"
+      && countersContain [controlCounter] "CANARY_OBSERVED_MODEL"
+  expect "the privacy detector finds canaries in span, status-body, log-body, log-attribute and counter controls"
+    controlOk "a synthetic canary control was not detected"
+
+  let allCanariesAbsent :=
+    canaries.all fun canary =>
+      !spansContain allSpans canary
+        && !logsContain allLogs canary
+        && !countersContain allCounters canary
+  expect "requested/observed model, URL, header, credential, payload and deployment canaries are absent from spans, logs and counters"
+    allCanariesAbsent
+    s!"present={canaries.filter fun canary =>
+      spansContain allSpans canary || logsContain allLogs canary || countersContain allCounters canary}"
+
+  let errorCodeCanaryAbsent :=
+    !spansContain allSpans "CANARY_PROVIDER_CODE"
+      && !logsContain allLogs "CANARY_PROVIDER_CODE"
+      && !countersContain allCounters "CANARY_PROVIDER_CODE"
+      && !spansContain allSpans "CANARY_REFUSAL_PARAM"
+      && !logsContain allLogs "CANARY_REFUSAL_PARAM"
+      && !countersContain allCounters "CANARY_REFUSAL_PARAM"
+  expect "provider error code and refusal param canaries are absent while closed outcomes and provider status remain"
+    (errorCodeCanaryAbsent && closedFactsOk)
+    "a provider error code or refusal param canary appeared"
+
+  let statusBodiesOk :=
+    allSpans.all fun span => span.status.message == "" && span.events.isEmpty
+      && allLogs.all fun record =>
+          logBodyString record == some LlmOtel.terminalLogBody
+            && record.severityNumber == Otel.Severity.error.number
+  expect "span status messages are empty, log bodies are fixed and no exception events are recorded"
+    (statusBodiesOk && allSpans.length == 4 && allLogs.length == 2)
+    s!"spans={allSpans.length}, logs={allLogs.length}, statusBodies={statusBodiesOk}"
   okRef.get
 
 private def runScenario (scenario : String) : IO Bool := do
@@ -493,11 +1182,17 @@ private def runScenario (scenario : String) : IO Bool := do
   | "config" => checkConfig
   | "spans" => checkSpans
   | "http-spans" => checkHttpSpans
+  | "terminal-usage" => checkTerminalUsage
+  | "terminal-labels" => checkTerminalLabels
+  | "terminal-privacy" => checkTerminalPrivacy
+  | "terminal-truncation" => checkTerminalTruncation
   | _ =>
       IO.println s!"FAIL {scenario}: unknown scenario"
       pure false
 
-private def allScenarios : List String := ["config", "spans", "http-spans"]
+private def allScenarios : List String :=
+  ["config", "spans", "http-spans", "terminal-usage", "terminal-labels",
+    "terminal-privacy", "terminal-truncation"]
 
 unsafe def main (args : List String) : IO UInt32 := do
   let _ := surfaceControl

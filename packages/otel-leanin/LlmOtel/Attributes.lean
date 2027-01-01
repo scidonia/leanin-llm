@@ -91,18 +91,62 @@ def usageRoleName : UsageRole → String
   | .owner => "owner"
   | .relay => "relay"
 
-/-- The closed attempt outcome category name; the provider error code and refusal detail are
+/-- The closed terminal outcome category; provider error code strings and refusal details are
+dropped at this boundary and never reach a terminal fact. -/
+inductive OutcomeCategory where
+  | success
+  | providerError
+  | malformedStream
+  | truncated
+  | limitBreach
+  | transportFailure
+  | deadline
+  | cancelled
+  | refused
+deriving DecidableEq, Repr
+
+/-- Map an attempt outcome to its closed category, keeping the provider status when present. -/
+def outcomeCategory : AttemptOutcome → OutcomeCategory
+  | .success => .success
+  | .providerError _ _ => .providerError
+  | .malformedStream => .malformedStream
+  | .truncated => .truncated
+  | .limitBreach _ => .limitBreach
+  | .transportFailure => .transportFailure
+  | .deadline => .deadline
+  | .cancelled => .cancelled
+  | .refused _ => .refused
+
+/-- The closed terminal outcome category name; the provider error code and refusal detail are
 never exported. -/
-def attemptOutcomeName : AttemptOutcome → String
+def outcomeCategoryName : OutcomeCategory → String
   | .success => "success"
-  | .providerError _ _ => "provider_error"
+  | .providerError => "provider_error"
   | .malformedStream => "malformed_stream"
   | .truncated => "truncated"
-  | .limitBreach _ => "limit_breach"
+  | .limitBreach => "limit_breach"
   | .transportFailure => "transport_failure"
   | .deadline => "deadline"
   | .cancelled => "cancelled"
-  | .refused _ => "refused"
+  | .refused => "refused"
+
+/-- The closed attempt outcome category name. -/
+def attemptOutcomeName (outcome : AttemptOutcome) : String :=
+  outcomeCategoryName (outcomeCategory outcome)
+
+/-- The closed provider HTTP status carried by a provider-error outcome, if any. -/
+def providerStatus? (outcome : AttemptOutcome) : Option Nat :=
+  match outcome with
+  | .providerError (some status) _ => some status
+  | _ => none
+
+/-- The fixed severity of a terminal attempt log record: success is `info`, truncation, limit
+breach, deadline and cancellation are `warn`, and provider errors, malformed streams, transport
+failures and refusals are `error`. -/
+def outcomeSeverity : OutcomeCategory → Otel.Severity
+  | .success => .info
+  | .truncated | .limitBreach | .deadline | .cancelled => .warn
+  | .providerError | .malformedStream | .transportFailure | .refused => .error
 
 /-- The closed usage availability name. -/
 def usageAvailabilityName : UsageAvailability → String
@@ -162,11 +206,25 @@ def attemptStartAttributes (config : Config) (facts : AttemptFacts) : Attributes
   , (attrUsageRole, Value.string (usageRoleName facts.usageRole)) ] ++
     deploymentAttributes config facts.deploymentId
 
-/-- Attempt-end attributes from the payload-free terminal observation: closed outcome category,
-usage availability/completeness, trailing-usage flag, SSE event count, response byte count and
-bounded provider status, together with provider, operation, usage role and the validated
-deployment id and configured model label. -/
-def attemptEndAttributes (config : Config) (observation : Observation) : Attributes :=
+/-- The fixed body string of every structured terminal attempt log record. -/
+def terminalLogBody : String := "llm attempt terminal"
+
+/-- The fixed usage counter instrument names: one per known usage count, with nested categories
+kept separate and the provider-reported total kept apart from the derived input-plus-output sum. -/
+def counterInputTokens : String := "llm.usage.input_tokens"
+def counterOutputTokens : String := "llm.usage.output_tokens"
+def counterTotalReportedTokens : String := "llm.usage.total_reported_tokens"
+def counterCacheReadTokens : String := "llm.usage.cache_read_tokens"
+def counterCacheWriteTokens : String := "llm.usage.cache_write_tokens"
+def counterReasoningTokens : String := "llm.usage.reasoning_tokens"
+
+/-- Closed terminal attributes shared by the structured log and the usage counter increments:
+provider, operation, optional response mode, usage role, validated deployment id with configured
+model label, outcome category, usage availability, trailing-usage flag, SSE event count, response
+byte count and bounded provider status. No model strings, provider error code, refusal detail or
+payload content enters this list. -/
+def terminalAttributes (config : Config) (observation : Observation)
+    (mode : Option Mode) : Attributes :=
   let outcomeAttrs : Attributes :=
     [ (attrOutcome, Value.string (attemptOutcomeName observation.outcome))
     , (attrUsageAvailability,
@@ -175,13 +233,78 @@ def attemptEndAttributes (config : Config) (observation : Observation) : Attribu
     , (attrSseEvents, Value.int (Int.ofNat observation.sseEvents))
     , (attrResponseBytes, Value.int (Int.ofNat observation.responseBytes)) ]
   let statusAttrs : Attributes :=
-    match observation.outcome with
-    | .providerError (some status) _ => [(attrProviderStatus, Value.int (Int.ofNat status))]
-    | _ => []
+    match providerStatus? observation.outcome with
+    | some status => [(attrProviderStatus, Value.int (Int.ofNat status))]
+    | none => []
+  let modeAttrs : Attributes :=
+    match mode with
+    | none => []
+    | some responseMode => [(attrMode, Value.string (modeName responseMode))]
   [ (attrProvider, Value.string observation.provider.value)
-  , (attrOperation, Value.string (operationName observation.operation))
-  , (attrUsageRole, Value.string (usageRoleName observation.usageRole)) ] ++
+  , (attrOperation, Value.string (operationName observation.operation)) ] ++
+    modeAttrs ++
+    [ (attrUsageRole, Value.string (usageRoleName observation.usageRole)) ] ++
     deploymentAttributes config observation.deploymentId ++ outcomeAttrs ++ statusAttrs
+
+/-- Attempt-end attributes from the payload-free terminal observation: closed outcome category,
+usage availability/completeness, trailing-usage flag, SSE event count, response byte count and
+bounded provider status, together with provider, operation, usage role and the validated
+deployment id and configured model label. -/
+def attemptEndAttributes (config : Config) (observation : Observation) : Attributes :=
+  terminalAttributes config observation none
+
+/-- The known usage counts carried into a terminal emission task; a missing count is absent, while
+a known zero is retained as a genuine zero. -/
+structure TerminalCounts where
+  input : Option Nat := none
+  output : Option Nat := none
+  totalReported : Option Nat := none
+  cacheRead : Option Nat := none
+  cacheWrite : Option Nat := none
+  reasoning : Option Nat := none
+deriving DecidableEq, Repr
+
+/-- Extract only known usage counts; missing counts stay absent and nested categories remain
+separate from input/output. -/
+def knownCount? : Count → Option Nat
+  | .known value => some value
+  | .missing => none
+
+/-- Build the closed terminal counts from a usage report. -/
+def TerminalCounts.ofUsage (usage : UsageReport) : TerminalCounts :=
+  { input := knownCount? usage.input
+    output := knownCount? usage.output
+    totalReported := knownCount? usage.totalReported
+    cacheRead := knownCount? usage.cacheRead
+    cacheWrite := knownCount? usage.cacheWrite
+    reasoning := knownCount? usage.reasoning }
+
+/-- The closed facts carried by one queued terminal-emission task: the closed outcome category and
+severity, closed attributes, known counts, usage role and the valid attempt span context if one
+exists. Raw model strings, provider error codes and refusal details are not part of this value. -/
+structure TerminalFacts where
+  outcome : OutcomeCategory
+  severity : Otel.Severity
+  attributes : Attributes
+  counts : TerminalCounts
+  usageRole : UsageRole
+  spanContext : Option SpanContext
+deriving Repr
+
+/-- Build the closed terminal facts of one terminal observation, including the configured model
+label lookup by validated deployment id and the attempt span context only when it is valid. -/
+def terminalFacts (config : Config) (observation : Observation)
+    (mode : Option Mode) (spanContext : Option SpanContext) : TerminalFacts :=
+  let category := outcomeCategory observation.outcome
+  { outcome := category
+    severity := outcomeSeverity category
+    attributes := terminalAttributes config observation mode
+    counts := TerminalCounts.ofUsage observation.usage
+    usageRole := observation.usageRole
+    spanContext :=
+      match spanContext with
+      | some context => if context.isValid then some context else none
+      | none => none }
 
 /-- Attempt-end span status: success is `ok`, every other closed outcome is `error`; the
 message stays empty. -/

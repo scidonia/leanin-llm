@@ -1,4 +1,5 @@
 import LlmOtel.Config
+import LlmOtel.Queue
 import LlmOtel.Attributes
 import LlmOtel.Adapter
 
