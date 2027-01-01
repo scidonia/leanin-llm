@@ -65,6 +65,61 @@ nix develop "path:$PWD" -c lake build
   Upstream completion and downstream delivery are distinguished, usage facts from that single
   observation are retained on early-close, limit and deadline paths, and no second provider
   observation or attempt is made.
+- `packages/otel-leanin/`: the optional OpenTelemetry adapter package (`LlmOtel`), an independent
+  Lake package with its own `lean-toolchain` (Lean 4.35.0) and committed `lake-manifest.json`,
+  requiring the root `Llm` package by path `../..` and `«leanin-otel-api»` from
+  `https://github.com/scidonia/leanin-otel.git` at tag `v0.4.0`, subdirectory `packages/api`
+  (`leanin` is pinned to the revision that release materializes). It implements the core
+  `Llm.Instrumentation.Hooks` surface over an application-supplied `Otel.Telemetry`; the root
+  package, `packages/client-leanin` and `packages/gateway-leanin` carry no dependency on it.
+  Build the package on its own from the repository root with
+  `nix develop "path:$PWD" -c bash -c 'cd packages/otel-leanin && lake build'`. Its public surface
+  is `LlmOtel.Config` (`httpSpansEnabled`, `modelLabels`, `queueCapacity`; `Config.create`
+  validates every field and refuses invalid configuration with a fixed bounded message that
+  echoes no configuration value, while `Config.default` is HTTP-span deduplication off, an empty
+  model-label mapping and queue capacity 256), the minimal bounded `Otel.ExportQueue` constructor
+  `LlmOtel.Queue.boundedExportQueue`, and `LlmOtel.Adapter` (`Adapter.create`, `Adapter.hooks`,
+  `Adapter.stats`, `Adapter.flush`, `Adapter.shutdown`).
+- Application wiring and adapter behavior: an application constructs an `Otel.Telemetry` value
+  from its own tracer, logger and meter, installs its telemetry, then creates an adapter with
+  `Adapter.create config telemetry` (the six usage counter instruments are created from
+  `telemetry.meter` at creation time). It passes `Adapter.hooks` as the `lifecycleHooks` of the
+  client (`ClientConfig`) or gateway (`GatewayConfig`) configuration. Applications install their
+  own exporters and own `flush`/`shutdown` of their telemetry handles: `Adapter.flush` waits for
+  accepted terminal-emission tasks and `Adapter.shutdown` (idempotent) drains and stops only the
+  adapter's bounded terminal-emission queue worker, never flushing or shutting down the
+  application's tracer, logger or meter. `Config.httpSpansEnabled` is the explicit HTTP-span
+  deduplication switch: when `true` the adapter starts no ingress or attempt spans and returns
+  default handles, while still recording terminal usage counters and structured logs without
+  span context; when `false` (the default) it emits live `llm.ingress` server spans and child
+  `llm.attempt` client spans correlated through the lifecycle handles. Enabling `httpSpansEnabled`
+  when no HTTP server spans are emitted elsewhere loses span coverage. Terminal observations are
+  enqueued on a bounded queue of `Config.queueCapacity` (default 256) without blocking the
+  inference path: enqueue returns immediately, a full queue drops the task and increments
+  `overflowDrops`, enqueue after shutdown increments `shutdownDrops`, and `Adapter.stats` reports
+  the queue's `accepted`, `exportedRecords`, `failedRecords`, `overflowDrops`, `shutdownDrops`,
+  pending and in-flight counts and worker state. Exceptions from tracer, logger, meter, span and
+  queue consumer paths are contained on every hook and worker callback, so an adapter failure
+  never fails an inference exchange. The package performs no exporter or collector I/O on the
+  inference path and declares no exporter, collector or HTTP package dependency.
+- Privacy and configuration rules: exported span attributes, span status messages, log attributes,
+  log bodies and counter attributes carry only fixed attribute keys with closed-enum strings,
+  booleans, validated deployment ids, configured model labels and natural-number values; every
+  structured log body is the fixed string `llm attempt terminal`, span status messages stay empty,
+  and no exception event is recorded. Raw request or response content, URLs, headers, credentials,
+  arbitrary exception text, provider error code strings, refusal parameters, and raw caller or
+  observed model strings are never read into any exported record. `Config.modelLabels` is the
+  only source of model labels: keys are validated deployment ids (non-empty, at most 64
+  characters in `[A-Za-z0-9._-]`, duplicates refused) and values are non-empty printable ASCII
+  labels of at most 128 UTF-8 bytes; an absent, invalid or unmapped deployment id emits no model
+  label. Six usage counters (`llm.usage.input_tokens`, `llm.usage.output_tokens`,
+  `llm.usage.total_reported_tokens`, `llm.usage.cache_read_tokens`,
+  `llm.usage.cache_write_tokens`, `llm.usage.reasoning_tokens`) increment only for known usage
+  counts and only on owner-role observations; relay-role observations emit span and log terminal
+  facts without token counter increments. Truncation, limit-breach and usage
+  availability/completeness facts (`llm.outcome`, `llm.usage.availability`,
+  `llm.trailing_usage`, `llm.sse_events`, `llm.response_bytes`) are exported separately from the
+  usage counters, retaining observed known counts when a response is truncated.
 - Handler-to-producer handoff is owned per exchange by `Handoff.HandoffOwner`. Before dispatch a
   handler reserves a bounded pending slot (`maxPendingHandoffs`, validated nonzero) and deposits
   the opened exchange under an independent expiry measured from deposit (`handoffDeadlineMs`,
@@ -91,8 +146,19 @@ nix develop "path:$PWD" -c lake build
   fragments, sanitised pre-commit errors, sibling isolation, late claim, pending-event limit,
   response bound, early close, upstream/downstream distinction and deadline races), and
   `closure` runs only the closure check.
+- `tests/otel/`: the OpenTelemetry adapter check area. `tests/otel/run.sh` builds the package
+  check executables `otel-check` and `otel-import-closure-check` by name under
+  `packages/otel-leanin` and runs `otel-check` scenarios against deterministic recording tracer,
+  logger, meter and sink implementations with no real exporter, collector, network or model:
+  `config`, `spans`, `http-spans`, `terminal-usage`, `terminal-truncation`, `terminal-labels`,
+  `terminal-privacy`, `queue-pressure`, `containment` and `inference-path`. Its `closure`
+  scenario runs `otel-import-closure-check` (the package closure, manifest pin and root/client/
+  gateway isolation check), builds the client check target `client-check` first, then runs
+  `tests/client/run.sh closure` and `tests/gateway/run.sh closure` for the existing packages'
+  closures. Run all scenarios or a selection with
+  `nix develop "path:$PWD" -c bash tests/otel/run.sh [scenario ...]`.
 - `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/gateway`,
-  `tests/handoff`). Run one area with
+  `tests/handoff`, `tests/otel`). Run one area with
   `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with
   `nix develop "path:$PWD" -c bash tests/gate/run.sh`. The gateway area runs with
   `nix develop "path:$PWD" -c bash tests/gateway/run.sh`.
