@@ -2,6 +2,7 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import Llm.Deployment
 import Llm.DeepSeek.Plan
+import Llm.Instrumentation
 import Llm.Lifecycle
 import Llm.Limits
 import LlmClientLeanin.Error
@@ -24,9 +25,11 @@ structure ResponseHead where
 deriving DecidableEq, Repr
 
 /-- Per-exchange options. `deadlineMs` is an optional absolute offset in milliseconds on the
-client's clock; no option is shared between exchanges. -/
+client's clock; `parentIngress` supplies a caller-owned ingress handle whose boundary the client
+does not instrument itself. No option is shared between exchanges. -/
 structure ExchangeOptions where
   deadlineMs : Option Nat := none
+  parentIngress : Option Llm.Instrumentation.IngressHandle := none
 deriving DecidableEq, Repr
 
 /-- The native finite response bytes and the single terminal observation of the exchange. -/
@@ -61,6 +64,9 @@ structure ClientConfig where
     IO (Except CredentialError Llm.DeepSeek.Credential)
   /-- The caller's runtime hooks. -/
   hooks : LeanIn.Runtime.Hooks
+  /-- The caller's lifecycle instrumentation hooks for ingress and attempt boundaries, distinct
+  from the scheduler runtime `hooks`; the no-op default leaves inference behavior unchanged. -/
+  lifecycleHooks : Llm.Instrumentation.Hooks := Llm.Instrumentation.Hooks.noop
   /-- The caller's clock, used for every per-exchange deadline. -/
   clock : LeanIn.Runtime.Clock
   /-- Optional additional PEM CA file; verification is always enabled and never disabled. -/
