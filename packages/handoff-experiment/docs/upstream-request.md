@@ -6,6 +6,10 @@ It describes a current limitation observed through the pinned public streaming r
 a request-scoped cancellation and observation signal for a streaming handler before it commits a
 response head.
 
+The pinned route's current shared-sweep limitation for overlapping claims, including why
+`onBodyFailure` carries no exchange identity and why concurrent handoff is deferred, is recorded
+in [concurrent-handoff-limits.md](concurrent-handoff-limits.md).
+
 ## Context at the pinned versions
 
 In `http-server-leanin` `v0.37.0`, the streaming H1 route dispatches a `PinnedResponsePlanHandler`

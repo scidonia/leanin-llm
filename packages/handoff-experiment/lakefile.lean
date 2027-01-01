@@ -26,3 +26,7 @@ lean_exe «handoff-experiment-check» where
 lean_exe «handoff-wire-check» where
   root := `HandoffExperiment.WireCheck
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+lean_exe «handoff-overlap-check» where
+  root := `HandoffExperiment.OverlapCheck
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
