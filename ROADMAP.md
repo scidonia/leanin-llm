@@ -58,10 +58,13 @@ gateway is built.
   assertion is revised structurally when `tests/client` is added.
 - **M2 — Handoff ownership and committed-framing experiment.** Independent of M0 and M1. A
   disposable experiment over the pinned HTTP server proves a bounded claim-once handler-to-producer
-  exchange owner that reaps an abandoned exchange when the head write fails, and records on the
-  wire that normal producer return auto-ends a stream while a committed producer failure omits the
-  chunk terminator with a sibling still served. It also records a draft upstream request for
-  request-scoped pre-head cancellation.
+  exchange owner that reaps an abandoned exchange when the head write fails for a single-request
+  exchange, and records on the wire that normal producer return auto-ends a stream while a
+  committed producer failure omits the chunk terminator with a sibling still served. The pinned
+  route callback has no exchange identity, so the shared sweep is single-request-only; concurrent
+  handoff is deferred, no isolated concurrent reclamation is claimed, and the shared sweep is not
+  used for concurrent gateway requests. It also records a draft upstream request for request-scoped
+  pre-head cancellation.
 
 M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
 
@@ -163,7 +166,7 @@ M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
     {
       "id": "M2",
       "title": "Handoff ownership and committed-framing experiment",
-      "outcome": "A pinned-server experiment demonstrates a bounded claim-once handler-to-producer exchange owner that reaps an abandoned exchange when the head write fails with no orphan task or leaked permit and one terminal record, records on the wire that normal producer return auto-ends a stream while a committed producer failure omits the chunk terminator and leaves a sibling connection serving, and includes a draft upstream request for request-scoped pre-head cancellation with H1 half-close and pipelining semantics.",
+      "outcome": "A pinned-server experiment demonstrates a bounded claim-once handler-to-producer exchange owner that reaps an abandoned exchange when the head write fails for a single-request exchange with no orphan task or leaked permit and one terminal record, records on the wire that normal producer return auto-ends a stream while a committed producer failure omits the chunk terminator and leaves a sibling connection serving, and includes a draft upstream request for request-scoped pre-head cancellation with H1 half-close and pipelining semantics. The pinned route callback has no exchange identity, so the shared sweep is single-request-only; concurrent handoff is deferred, no isolated concurrent reclamation is claimed, and the shared sweep must not be used for concurrent gateway requests.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/handoff-experiment/",
@@ -172,7 +175,7 @@ M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "the experiment check forces a head write failure after a valid upstream head and shows the handoff owner reaps the exchange once with no orphan task or leaked permit and one terminal record",
+        "the experiment check forces a head write failure after a valid upstream head and shows the handoff owner reaps the exchange once with no orphan task or leaked permit and one terminal record for a single-request exchange, while a two-claim check makes the shared sweep's single-request-only limitation observable and keeps concurrent handoff deferred",
         "the raw-wire check proves normal producer return produces clean terminal framing, while a committed producer failure leaves no chunk terminator and a sibling connection still serves",
         "the draft upstream request describes request-scoped pre-head cancellation and what is observable versus bounded by timeout",
         "each contract is pinned per the build-first-review workflow"
