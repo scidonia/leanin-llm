@@ -141,67 +141,107 @@ private partial def drainStreamPinned (runner : Exchange.Runner)
         drainStreamPinned runner handle limit acc'
   | _ => pure acc
 
-private def deliveryOfError : LlmClientLeanin.ExchangeError → Delivery.DeliveryOutcome
+private def deliveryOfTerminalOutcome : Llm.Lifecycle.AttemptOutcome → Delivery.DeliveryOutcome
   | .limitBreach breach => .limitBreach breach
   | .deadline => .deadline
   | .cancelled => .closedEarly
   | _ => .failed
 
-private def deliveryOfOutcome : Llm.Lifecycle.AttemptOutcome → Delivery.DeliveryOutcome
-  | .success => .delivered
+private def deliveryOnDownstreamStop (observation : Llm.Lifecycle.Observation) :
+    Delivery.DeliveryOutcome :=
+  match observation.outcome with
+  | .success => .closedEarly
   | .limitBreach breach => .limitBreach breach
   | .deadline => .deadline
   | .cancelled => .closedEarly
   | _ => .failed
+
+private def cleanWatcher (watcher : LeanIn.Runtime.PinnedTask Unit) : LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.Pinned.handle
+    (do
+      LeanIn.Runtime.Pinned.cancel watcher LeanIn.Runtime.Pinned.cancelledError
+      let _ ← LeanIn.Runtime.Pinned.await watcher
+      pure ())
+    (fun _ => pure ())
 
 private partial def deliverClaimed (runner : Exchange.Runner) (entry : Handoff.Entry)
     (sink : HttpServerLeanin.ResponseSink) : LeanIn.Runtime.Pinned Unit := do
-  let body : LeanIn.Runtime.Pinned Unit := do
-    let rec loop : LeanIn.Runtime.Pinned Unit := do
-      match ← Exchange.Runner.next runner entry.handle with
-      | .error error =>
-          let observation ← Exchange.Runner.result runner entry.handle
-          LeanIn.Runtime.Pinned.liftIO
-            (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation
-              (deliveryOfError error))
-          throw (.userError "the upstream stream failed before a clean end")
-      | .ok none =>
-          let observation ← Exchange.Runner.result runner entry.handle
-          if observation.outcome == .success then
-            match ← sink.end with
-            | .ok =>
-                LeanIn.Runtime.Pinned.liftIO
-                  (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation
-                    .delivered)
+  let finalized ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+  let ending ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+  let watcher ← LeanIn.Runtime.Pinned.spawn do
+    let _ ← sink.waitClosed
+    let isEnding ← LeanIn.Runtime.Pinned.handle
+      (LeanIn.Runtime.Pinned.liftIO ending.get) (fun _ => pure true)
+    if !isEnding then
+      Exchange.Runner.recoverClaimed runner entry deliveryOnDownstreamStop
+    pure ()
+  let finishAndThrow (observation : Llm.Lifecycle.Observation)
+      (delivery : Delivery.DeliveryOutcome) (message : String) :
+      LeanIn.Runtime.Pinned Unit := do
+    LeanIn.Runtime.Pinned.liftIO
+      (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation delivery)
+    LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+    throw (.userError message)
+  let rec loop : LeanIn.Runtime.Pinned Unit := do
+    match ← sink.status with
+    | .closed =>
+        Exchange.Runner.cancel runner entry.handle
+        let observation ← Exchange.Runner.result runner entry.handle
+        finishAndThrow observation (deliveryOnDownstreamStop observation)
+          "the downstream response closed before delivery completed"
+    | .ok =>
+        match ← Exchange.Runner.next runner entry.handle with
+        | .error _ =>
+            let observation ← Exchange.Runner.result runner entry.handle
+            finishAndThrow observation (deliveryOfTerminalOutcome observation.outcome)
+              "the upstream stream failed before a clean end"
+        | .ok none =>
+            let observation ← Exchange.Runner.result runner entry.handle
+            match observation.outcome with
+            | .success | .limitBreach (.responseBytes _ _) =>
+                LeanIn.Runtime.Pinned.liftIO (ending.set true)
+                match ← sink.status with
+                | .closed =>
+                    LeanIn.Runtime.Pinned.liftIO
+                      (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId
+                        observation .closedEarly)
+                    LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+                    throw (.userError
+                      "the downstream response closed before the terminal framing")
+                | .ok =>
+                    match ← sink.end with
+                    | .ok =>
+                        LeanIn.Runtime.Pinned.liftIO
+                          (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId
+                            observation .delivered)
+                        LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+                    | .closed =>
+                        LeanIn.Runtime.Pinned.liftIO
+                          (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId
+                            observation .closedEarly)
+                        LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+                        throw (.userError
+                          "the downstream response closed before the terminal framing")
+            | _ =>
+                finishAndThrow observation (deliveryOfTerminalOutcome observation.outcome)
+                  "the upstream stream ended without a clean protocol completion"
+        | .ok (some bytes) =>
+            match ← sink.write bytes with
+            | .ok => loop
             | .closed =>
-                LeanIn.Runtime.Pinned.liftIO
-                  (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation
-                    .closedEarly)
-          else
-            LeanIn.Runtime.Pinned.liftIO
-              (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation
-                (deliveryOfOutcome observation.outcome))
-            throw (.userError "the upstream stream ended without a clean protocol completion")
-      | .ok (some bytes) =>
-          match ← sink.write bytes with
-          | .ok => loop
-          | .closed =>
-              Exchange.Runner.cancel runner entry.handle
-              let observation ← Exchange.Runner.result runner entry.handle
-              LeanIn.Runtime.Pinned.liftIO
-                (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation
-                  .closedEarly)
-    loop
-  try
-    body
-  catch error =>
-    let observation? ← Exchange.Runner.observationOf runner entry.handle
-    match observation? with
-    | some observation =>
-        LeanIn.Runtime.Pinned.liftIO
-          (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation .failed)
-    | none => LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.releaseClaimedOnly runner entry.id)
-    throw error
+                Exchange.Runner.cancel runner entry.handle
+                let observation ← Exchange.Runner.result runner entry.handle
+                finishAndThrow observation (deliveryOnDownstreamStop observation)
+                  "the downstream response closed before delivery completed"
+  let cleanup : LeanIn.Runtime.Pinned Unit := do
+    cleanWatcher watcher
+    let already ← LeanIn.Runtime.Pinned.handle
+      (LeanIn.Runtime.Pinned.liftIO finalized.get) (fun _ => pure false)
+    if !already then
+      Exchange.Runner.recoverClaimed runner entry deliveryOnDownstreamStop
+      LeanIn.Runtime.Pinned.handle
+        (LeanIn.Runtime.Pinned.liftIO (finalized.set true)) (fun _ => pure ())
+  LeanIn.Runtime.Pinned.finally loop cleanup
 
 private def streamProducer (runner : Exchange.Runner) (handoffId : Handoff.HandoffId)
     (sink : HttpServerLeanin.ResponseSink) : LeanIn.Runtime.Pinned Unit := do

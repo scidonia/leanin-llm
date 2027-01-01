@@ -365,3 +365,293 @@ and its bounded permit is available for a subsequent accepted streaming request.
 **Scenarios and group.** `stream-late-claim`; group `streaming`.
 
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-late-claim`
+
+### GS6 — A configured pending-event byte limit settles each streaming exchange promptly with the valid prefix, retained partial usage and one upstream POST, without consuming sibling stream capacity
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's exchange observer, driven by
+`tests/gateway/run.sh`.
+
+**Boundary.** Raw downstream response head bytes, decoded bytes, terminal chunk and connection
+close; the stub's request count and recorded upstream request; the observer's recorded exchange
+list; and permit visibility through a sibling streaming request on the same route.
+
+**Given.** A route is configured with `exchangeDeadlineMs := 5000`, `maxInFlight := 1`,
+`streamLimits := { maxPendingEventBytes := 64, maxResponseBytes := some 1024 }` and an exchange
+observer recording each terminal exchange. The request fixture is `requests/stream_true.json`.
+The response fixture `responses/stream_limit_pending.sse` is exactly `125` bytes: a complete first
+event `data: {"usage":{"prompt_tokens":11,"completion_tokens":7}}` with its blank line (`60`
+bytes), then an unterminated `65`-byte `data: x…` line whose final byte is the offending byte;
+the valid prefix is the first `124` bytes. Row `single` uses stub scenario
+`stream-limit-single`, which writes the chunked `200 text/event-stream` head and the whole
+`125`-byte fixture in one chunk and holds the socket open (up to `8000` ms), observed with a
+`4000` ms bounded read. Row `crossing` uses stub scenario `stream-limit-crossing`, which writes
+the head and the first `124` bytes, waits for the sync file `limit-crossing-release` (bounded
+`2000` ms) and then writes the last byte and holds the socket; the client reads incrementally
+with predicate `decoded == validPrefix`, writes the release file when reached and keeps the
+connection open. The detector control calls core
+`Llm.DeepSeek.observeChunkProgress { maxPendingEventBytes := 4 }` on `"data: x"` and expects
+breach `.pendingEventBytes 5 4` with accepted bytes `4`. The sibling request uses stub scenario
+`stream-limit-sibling`, returning `responses/stream_limit_sibling.sse` with the forbidden headers
+and `X-Request-Id: synthetic-request-id-limit-sibling`.
+
+**When.** `gateway-check` sends the `requests/stream_true.json` request under stub scenario
+`stream-limit-single`, sends it again under stub scenario `stream-limit-crossing`, evaluates the
+core pending-event detector control, and then sends one sibling streaming request under stub
+scenario `stream-limit-sibling` on the same route.
+
+**Then.** Both rows and the sibling request establish these relations:
+
+1. Both rows return head present, status `200`, `Transfer-Encoding` containing `chunked`,
+   decoded bytes exactly the `124`-byte valid prefix (size `124`), no terminal chunk and an
+   incomplete chunked stream, so the connection closes without a synthetic protocol terminator.
+1. Each row increases credential lookup count by exactly `1` and stub request count by exactly
+   `1`, and records one upstream `POST /chat/completions` with `Accept: text/event-stream` and
+   body bytes equal `requests/stream_true.json` byte-for-byte.
+1. The observer adds exactly one record per row whose observation outcome is
+   `.limitBreach (.pendingEventBytes 65 64)`, delivery is `.limitBreach (.pendingEventBytes
+   65 64)`, `upstreamCompleted == false`, `observation.responseBytes == 124`, `sseEvents == 1`,
+   usage availability `.partial` with input `.known 11`, output `.known 7` and total reported
+   `.missing`.
+1. The sibling request returns status `200`, chunked framing, a terminal chunk with decoded
+   bytes equal `responses/stream_limit_sibling.sse` byte-for-byte, one `X-Request-Id:
+   synthetic-request-id-limit-sibling`, one upstream `POST /chat/completions` with
+   `Accept: text/event-stream` and the unchanged request body, and one record with observation
+   `.success`, delivery `.delivered` and `upstreamCompleted == true`; after it the record list
+   retains exactly two `.limitBreach (.pendingEventBytes _ _)` records and no sibling exchange
+   is reaped.
+1. The core detector control reports breach `.pendingEventBytes 5 4` with accepted bytes `4`.
+
+**Why.** A hard pending-event byte limit is enforced at the configured bound through the
+streaming route: each exchange delivers only the valid byte prefix before the first offending
+byte, settles promptly with one retained partial-usage record and no synthetic terminator, and
+releases its permit so a sibling streaming request still succeeds.
+
+**Scenarios and group.** `stream-pending-limit`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-pending-limit`
+
+### GS7 — The observation-only response byte bound continues full delivery and retains the response breach in one exchange record without truncating bytes
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's exchange observer, driven by
+`tests/gateway/run.sh`.
+
+**Boundary.** Raw downstream streaming response bytes and terminal chunk, the stub's recorded
+request count and upstream request, and the observer's recorded exchange list.
+
+**Given.** A route is configured with `exchangeDeadlineMs := 5000`, `maxInFlight := 1`,
+`streamLimits := { maxPendingEventBytes := 1048576, maxResponseBytes := some 588 }` and an
+exchange observer recording each terminal exchange. The request fixture is
+`requests/stream_true.json`; the response fixture is `responses/stream_success.sse` (`602`
+bytes) under stub scenario `stream-success` with
+`X-Request-Id: synthetic-request-id-stream` and the forbidden headers. Rows `first` and
+`second` each send one normal streaming request. The detector control calls core
+`Llm.DeepSeek.observeChunk { maxResponseBytes := some 4 }` on `"data: x\n\n"` and
+`Llm.DeepSeek.classifyCleanEnd` and expects `.limitBreach (.responseBytes 5 4)`.
+
+**When.** `gateway-check` sends the `requests/stream_true.json` request twice under stub
+scenario `stream-success` and evaluates the core response-bound detector control.
+
+**Then.** Each row establishes these relations:
+
+1. The response returns status `200` with complete chunked framing, a terminal chunk, and
+   decoded response body bytes equal all `602` bytes of `responses/stream_success.sse`
+   byte-for-byte with exactly one `X-Request-Id: synthetic-request-id-stream`, so the
+   observation-only bound truncates no bytes.
+1. Credential lookup count and stub request count each increase by exactly `1`, and the
+   captured upstream request is a single `POST /chat/completions` with `Accept:
+   text/event-stream` and body bytes equal `requests/stream_true.json` byte-for-byte.
+1. Exactly one record is added per row whose observation outcome is
+   `.limitBreach (.responseBytes 589 588)`, delivery is `.delivered`, `upstreamCompleted ==
+   false`, `observation.responseBytes == 588`, `sseEvents == 2`, and usage availability is
+   `.partial` with input `.known 11`, output `.known 7` and total reported `.known 18`, with no
+   second provider observation.
+1. The core detector control reports `.limitBreach (.responseBytes 5 4)`.
+
+**Why.** The configured maximum response byte count is observed and recorded as a breach while
+the native SSE response remains fully delivered under chunked framing, preserving the delivery
+outcome and accumulated usage exactly once.
+
+**Scenarios and group.** `stream-response-bound`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-response-bound`
+
+### GS8 — An early client close cancels the streaming exchange promptly, records closedEarly delivery with partial usage, and returns the permit for a later completed exchange
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's exchange observer, driven by
+`tests/gateway/run.sh`.
+
+**Boundary.** Raw downstream streaming response bytes and terminal chunk, the stub's recorded
+request count and held socket, the observer's recorded exchange list, and permit availability
+through a control request on the same route.
+
+**Given.** A route is configured with `exchangeDeadlineMs := 5000`, `maxInFlight := 1` and an
+exchange observer recording each terminal exchange. The fixture `responses/stream_hold.sse` is
+`273` bytes containing one SSE event with usage `prompt_tokens 5`, `completion_tokens 4` and
+`total_tokens 9`. Stub scenario `stream-hold` writes the chunked `200 text/event-stream` head
+and that fixture in one chunk, then holds the socket open awaiting close (up to `8000` ms). The
+client reads incrementally with predicate `decoded == holdFixture` under a `4000` ms cap and
+closes the connection on reach (`closeOnReach = true`). The control request uses stub scenario
+`stream-success` and fixture `responses/stream_success.sse` with a normal complete read
+(usage `prompt_tokens 11`, `completion_tokens 7`, `total_tokens 18`).
+
+**When.** `gateway-check` sends the streaming `requests/stream_true.json` request under stub
+scenario `stream-hold`, closes its socket on reaching the held fixture, observes the terminal
+record, and then sends a control streaming request under stub scenario `stream-success` on the
+same route.
+
+**Then.** The held exchange, its record and the control request establish these relations:
+
+1. The held exchange returns head present, status `200`, `Transfer-Encoding` containing
+   `chunked`, decoded bytes equal `responses/stream_hold.sse` byte-for-byte, no terminal chunk
+   and an incomplete chunked stream.
+1. The observer adds exactly one record within the bounded `400` ms wait with observation
+   outcome `.cancelled`, `upstreamCompleted == false`, delivery `.closedEarly`, usage
+   availability `.partial` with input `.known 5`, output `.known 4` and total reported
+   `.known 9`, and `sseEvents == 1`.
+1. Credential lookup count and stub request count each increase by exactly `1` with one
+   captured upstream `POST /chat/completions` carrying `Accept: text/event-stream` and body
+   bytes equal `requests/stream_true.json` byte-for-byte.
+1. The control request succeeds on the same route with status `200`, chunked framing, a
+   terminal chunk, decoded bytes equal `responses/stream_success.sse` byte-for-byte and exactly
+   one `X-Request-Id: synthetic-request-id-stream`, and adds one record with observation
+   `.success`, `upstreamCompleted == true`, delivery `.delivered` and usage availability
+   `.complete` with input `.known 11` and output `.known 7`, proving the permit returned and
+   the record and usage detectors fire on a completed exchange.
+
+**Why.** Closing the downstream connection before upstream completion cancels the exchange
+promptly, preserves the single observation with closedEarly delivery and the partial usage seen
+so far, and frees the bounded streaming permit for a subsequent accepted exchange.
+
+**Scenarios and group.** `stream-early-close`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-early-close`
+
+### GS9 — Upstream completion is preserved as a success observation while an early downstream close records closedEarly delivery with complete usage
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's exchange observer, driven by
+`tests/gateway/run.sh`.
+
+**Boundary.** Raw downstream streaming response bytes and terminal chunk, the stub's recorded
+request count and release-file gate, the observer's recorded exchange list, and the subsequent
+control request's response and record.
+
+**Given.** A route is configured with `exchangeDeadlineMs := 5000`, `maxInFlight := 1` and an
+exchange observer recording each terminal exchange. The request fixture is
+`requests/stream_true.json`; the response fixture is `responses/stream_usage.sse` (`485`
+bytes: two chat-completion chunk events, the second carrying usage `prompt_tokens 11`,
+`completion_tokens 7`, `total_tokens 18`, plus `data: [DONE]`), with the `[DONE]` substring
+detector positively controlled on that fixture. Stub scenario `stream-delivery-distinction`
+writes the chunked `200 text/event-stream` head and the whole usage fixture in one chunk, then
+waits for the sync file `delivery-upstream-end-release` (up to `4000` ms) before writing the
+terminal chunk and ending cleanly. The client reads incrementally until decoded bytes contain
+`[DONE]`, closes its socket early, writes `delivery-upstream-end-release` and returns its raw
+bytes. The control request uses stub scenario `stream-success` and fixture
+`responses/stream_success.sse` with a normal complete read.
+
+**When.** `gateway-check` sends the `requests/stream_true.json` request under stub scenario
+`stream-delivery-distinction`, closes its socket on `[DONE]` and writes the release file,
+observes the terminal record, and then sends a control streaming request under stub scenario
+`stream-success` on the same route.
+
+**Then.** The close exchange, its record and the control request establish these relations:
+
+1. The close exchange returns head present, status `200`, chunked framing, decoded bytes equal
+   all `485` bytes of `responses/stream_usage.sse` byte-for-byte, and no terminal chunk because
+   the client closed before terminal framing.
+1. The observer adds exactly one record whose observation outcome is `.success`,
+   `upstreamCompleted == true`, delivery is `.closedEarly`, usage availability is `.complete`
+   with input `.known 11`, output `.known 7` and total reported `.known 18`, and
+   `sseEvents == 3`.
+1. Credential lookup count and stub request count each increase by exactly `1`, with one
+   captured upstream `POST /chat/completions` carrying `Accept: text/event-stream` and body
+   bytes equal `requests/stream_true.json` byte-for-byte, no second provider observation and no
+   synthetic terminal chunk.
+1. The control normal read returns status `200`, a terminal chunk, decoded bytes equal
+   `responses/stream_success.sse` byte-for-byte, one `X-Request-Id:
+   synthetic-request-id-stream`, and one record with observation `.success`,
+   `upstreamCompleted == true`, delivery `.delivered` and usage availability `.complete` with
+   input `.known 11`, output `.known 7` and total reported `.known 18`.
+1. The `[DONE]` detector control fires on `responses/stream_usage.sse`.
+
+**Why.** Upstream completion is recorded as a success observation independent of downstream
+delivery, while an early client close records closedEarly delivery with the complete usage
+accumulated before the upstream ended, retaining one observation and no synthetic framing.
+
+**Scenarios and group.** `stream-delivery-distinction`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-delivery-distinction`
+
+### GS10 — Deadline races and late cancellation preserve the first winning exchange outcome, keep one record, and leave sibling streaming capacity available
+
+**Actor.** The raw loopback HTTP/1.1 streaming client inside `gateway-check`, the scripted
+loopback HTTPS upstream stub, and the route's exchange observer, driven by
+`tests/gateway/run.sh`.
+
+**Boundary.** Loopback response status, headers, decoded bytes, terminal chunk and connection
+close; the stub's request count and recorded upstream requests; the observer's recorded
+exchange list; credential lookup count; and permit availability through sibling streaming
+requests on the same route.
+
+**Given.** A route is configured with `exchangeDeadlineMs := 150`, `maxInFlight := 1` and an
+exchange observer recording each terminal exchange. The request fixture is
+`requests/stream_true.json`; the response fixtures are `responses/stream_hold.sse` (`273`
+bytes, usage `5/4/9`) and `responses/stream_success.sse`. Sibling requests use stub scenario
+`stream-success`. Rows: (a) stub `stream-slow-head` withholds response headers for `5000` ms,
+observed with a `3000` ms bounded read, expecting the finite error envelope; (b) stub
+`stream-stall-body` writes the chunked head and `responses/stream_hold.sse` then holds,
+observed with a `3000` ms bounded exchange; (c) stub `stream-delayed-complete` writes the head
+and after `140` ms writes `responses/stream_success.sse` and the terminal chunk, observed with
+a `4000` ms bounded exchange; (d) a second `stream-stall-body` exchange where the client reads
+incrementally with predicate `decoded == holdFixture`, closes the connection on reach
+(`closeOnReach = true`) under a `4000` ms cap, and an exchange with `exchangeDeadlineMs := 150`
+still running waits for its terminal record within a `400` ms bounded observation.
+
+**When.** `gateway-check` sends one streaming `requests/stream_true.json` request per row (a),
+(b), (c) and (d) under the named stub scenarios, evaluates the deadline error detector control
+on the existing finite deadline path, and after each row sends a sibling streaming request under
+stub scenario `stream-success` on the same route.
+
+**Then.** Each row and its sibling request establish these relations:
+
+1. Row (a) returns within the bounded read status `504` with
+   `error.code == "upstream_deadline_exceeded"`, `error.type == "server_error"` and
+   `error.param == null`, with one captured upstream `POST /chat/completions` carrying `Accept:
+   text/event-stream` and the unchanged request body and one record with observation
+   `.deadline`, delivery `.deadline` and `upstreamCompleted == false`.
+1. Row (b) returns head present, status `200`, chunked framing, decoded bytes equal
+   `responses/stream_hold.sse` byte-for-byte, no terminal chunk and an incomplete chunked
+   stream; it records one record with observation `.deadline`, delivery `.deadline`,
+   `upstreamCompleted == false` and usage availability `.partial` with input `.known 5` and
+   output `.known 4`, and after `60` ms the record count is unchanged (no overwrite).
+1. Row (c) returns head present, status `200`, chunked framing and exactly one record within the
+   bound whose outcome is either the success branch (observation `.success`,
+   `upstreamCompleted == true`, delivery `.delivered`, complete response with terminal chunk,
+   decoded bytes equal `responses/stream_success.sse` and usage availability `.complete`) or the
+   deadline branch (observation `.deadline`, delivery `.deadline`, `upstreamCompleted == false`,
+   no terminal chunk and decoded bytes a byte prefix of `responses/stream_success.sse`); after
+   `60` ms there is exactly one record, one upstream POST and one credential lookup.
+1. Row (d) returns head present, status `200`, chunked framing, decoded bytes equal
+   `responses/stream_hold.sse` byte-for-byte, no terminal chunk and an incomplete chunked
+   stream; within the `400` ms bounded observation exactly one record is added with observation
+   outcome `.cancelled`, `upstreamCompleted == false`, delivery `.closedEarly` and usage
+   availability `.partial` with input `.known 5`, output `.known 4` and total reported
+   `.known 9`; after `120` ms the record count is still `before + 1`, so the later
+   deadline/cancellation does not overwrite or duplicate the settled outcome; and one captured
+   upstream `POST /chat/completions` carries `Accept: text/event-stream` and the unchanged
+   request body.
+1. The sibling request after each row succeeds with status `200`, chunked framing, a terminal
+   chunk, decoded bytes equal `responses/stream_success.sse` byte-for-byte, and one record with
+   observation `.success`, delivery `.delivered` and `upstreamCompleted == true`.
+
+**Why.** When a configured deadline or a downstream close races an upstream outcome, exactly the
+first winning observation settles once with matching delivery and preserved usage, one upstream
+POST occurs, no later event overwrites the record, and the bounded permit remains available for
+the next streaming exchange.
+
+**Scenarios and group.** `stream-deadline-races`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh stream-deadline-races`

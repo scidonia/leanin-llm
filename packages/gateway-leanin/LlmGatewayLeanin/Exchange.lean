@@ -3,6 +3,7 @@ import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
+import LeanIn.Task.Slot
 import LeanIn.Task.Sync
 import Std.Sync.Mutex
 import LlmClientLeanin
@@ -94,6 +95,7 @@ structure Runner where
   state : Std.Mutex RunnerState
   maxInFlight : Nat
   exchangeDeadlineMs : Nat
+  clock : LeanIn.Runtime.Clock
   handoff : Handoff.HandoffOwner
   observer : Delivery.ExchangeObserver
   reaperStop : IO.Ref Bool
@@ -242,6 +244,44 @@ private def runOnRunnerAsync {α : Type} (runner : Runner)
     | .closed => throw (.userError "the gateway runner channel closed")
     | .empty => throw (.userError "the gateway runner channel reported empty")
 
+/-- Short bounded settle window used when downstream delivery stops: an upstream exchange whose clean
+end is already in flight is allowed to settle first-wins before the exchange is cancelled. -/
+def closeSettleGraceMs : Nat := 50
+
+private def recoverClaimedAsync (runner : Runner) (entry : Handoff.Entry)
+    (deliveryFor : Llm.Lifecycle.Observation → Delivery.DeliveryOutcome) :
+    LeanIn.Task.Async Unit := do
+  let slot ← LeanIn.Task.Async.ofIO
+    (LeanIn.Task.Slot.new : IO (LeanIn.Task.Slot (Option Llm.Lifecycle.Observation)))
+  let _ ← LeanIn.Task.Async.spawn (do
+    let observation ← LlmClientLeanin.ExchangeHandle.result entry.handle
+    LeanIn.Task.Async.ofIO do
+      let _ ← LeanIn.Task.Slot.complete slot (some observation)
+      pure ())
+  let _ ← LeanIn.Task.Async.spawn (do
+    let _ ← runner.clock.sleep (Std.Time.Millisecond.Offset.ofNat closeSettleGraceMs)
+    LeanIn.Task.Async.ofIO do
+      let _ ← LeanIn.Task.Slot.complete slot (none : Option Llm.Lifecycle.Observation)
+      pure ())
+  let chosen ← LeanIn.Task.Slot.await slot
+  let observation ← match chosen with
+    | some observation => pure observation
+    | none => do
+        let _ ← LlmClientLeanin.ExchangeHandle.cancel entry.handle
+        LlmClientLeanin.ExchangeHandle.result entry.handle
+  LeanIn.Task.Async.ofIO
+    (finalizeClaimed runner entry.id entry.exchangeId observation (deliveryFor observation))
+
+/-- Recover a claimed exchange whose downstream delivery stopped: wait a bounded settle window for
+also an in-flight upstream clean end to win first, otherwise cancel the exchange once, and emit the
+single terminal record with the observation-derived delivery outcome. -/
+def recoverClaimed (runner : Runner) (entry : Handoff.Entry)
+    (deliveryFor : Llm.Lifecycle.Observation → Delivery.DeliveryOutcome) :
+    LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.Pinned.handle
+    (runOnRunnerAsync runner (recoverClaimedAsync runner entry deliveryFor))
+    (fun _ => pure ())
+
 /-- Create a runner with its dedicated carrier executor and the independent handoff reaper. -/
 def new (config : GatewayConfig) : IO Runner := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -249,7 +289,7 @@ def new (config : GatewayConfig) : IO Runner := do
   let clientConfig : LlmClientLeanin.ClientConfig := {
     deployments := config.deployments
     requestLimits := config.requestLimits
-    streamLimits := {}
+    streamLimits := config.streamLimits
     finiteMaxResponseBytes := config.maxResponseBytes
     maxResponseBytes := config.maxResponseBytes
     credentialStore := safeCredentialStore config
@@ -273,6 +313,7 @@ def new (config : GatewayConfig) : IO Runner := do
     state := state
     maxInFlight := config.maxInFlight
     exchangeDeadlineMs := config.exchangeDeadlineMs
+    clock := config.clock
     handoff := handoff
     observer := config.onExchange
     reaperStop := reaperStop

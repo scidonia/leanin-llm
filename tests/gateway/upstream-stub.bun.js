@@ -38,6 +38,14 @@ const streamSuccessSse = fs.readFileSync(
 const streamToolFragmentsSse = fs.readFileSync(
   path.join(fixturesDir, "responses", "stream_tool_fragments.sse"),
 );
+const streamLimitPendingSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "stream_limit_pending.sse"),
+);
+const streamLimitSiblingSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "stream_limit_sibling.sse"),
+);
+const streamHoldSse = fs.readFileSync(path.join(fixturesDir, "responses", "stream_hold.sse"));
+const streamUsageSse = fs.readFileSync(path.join(fixturesDir, "responses", "stream_usage.sse"));
 
 const state = {
   scenario: "success",
@@ -202,6 +210,37 @@ async function waitForFile(name, attempts = 1000) {
   const file = path.join(syncDir, name);
   for (let i = 0; i < attempts; i += 1) {
     if (fs.existsSync(file)) return true;
+    await Bun.sleep(5);
+  }
+  return false;
+}
+
+function waitSocketClose(socket, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    if (socket.destroyed) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.off("close", finish);
+      socket.off("error", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    socket.on("close", finish);
+    socket.on("error", finish);
+  });
+}
+
+async function waitFileOrClose(name, socket, attempts = 2000) {
+  const file = path.join(syncDir, name);
+  for (let i = 0; i < attempts; i += 1) {
+    if (fs.existsSync(file)) return true;
+    if (socket.destroyed) return false;
     await Bun.sleep(5);
   }
   return false;
@@ -427,6 +466,88 @@ function handleRequest(socket, request) {
   }
   if (scenario === "stream-late-claim") {
     sendStreamHead(socket, [], "text/event-stream");
+    return;
+  }
+  if (scenario === "stream-limit-single") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    writeStreamChunk(socket, streamLimitPendingSse);
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "stream-limit-crossing") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    const prefix = streamLimitPendingSse.subarray(0, streamLimitPendingSse.length - 1);
+    const offending = streamLimitPendingSse.subarray(streamLimitPendingSse.length - 1);
+    writeStreamChunk(socket, prefix);
+    (async () => {
+      try {
+        const released = await waitFileOrClose("limit-crossing-release", socket, 2000);
+        if (!released || socket.destroyed) return;
+        writeStreamChunk(socket, offending);
+        await waitSocketClose(socket, 8000);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "stream-limit-sibling") {
+    sendStreamFixture(
+      socket,
+      streamLimitSiblingSse,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-request-id-limit-sibling"],
+      ],
+      [streamLimitSiblingSse.length],
+    );
+    return;
+  }
+  if (scenario === "stream-hold") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    writeStreamChunk(socket, streamHoldSse);
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "stream-stall-body") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    writeStreamChunk(socket, streamHoldSse);
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "stream-delivery-distinction") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    writeStreamChunk(socket, streamUsageSse);
+    fs.writeFileSync(path.join(syncDir, "delivery-chunks-sent"), "sent\n");
+    (async () => {
+      try {
+        const released = await waitForFile("delivery-upstream-end-release", 4000);
+        if (!released || socket.destroyed) return;
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "stream-delayed-complete") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    (async () => {
+      try {
+        await Bun.sleep(140);
+        if (socket.destroyed || !socket.writable) return;
+        writeStreamChunk(socket, streamSuccessSse);
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
     return;
   }
   if (scenario === "stream-sibling") {
