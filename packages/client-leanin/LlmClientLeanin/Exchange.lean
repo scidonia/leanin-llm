@@ -15,6 +15,7 @@ import TransportLeanin.Config
 import TransportLeanin.Error
 import TransportLeanin.Client.Error
 import Llm.DeepSeek
+import Llm.Instrumentation
 import Llm.Lifecycle
 import LlmClientLeanin.Error
 import LlmClientLeanin.Config
@@ -38,6 +39,12 @@ offending byte or any later byte. `StreamLimits.maxResponseBytes` is deliberatel
 observation-only: native bytes continue to be delivered unchanged, the observer retains the
 breach, and clean end promotes it to `.limitBreach`. `ClientConfig.maxResponseBytes` and
 `finiteMaxResponseBytes` are transport-level body bounds distinct from `StreamLimits`.
+
+Lifecycle instrumentation: each exchange keeps its own ingress handle, ownership flag, hook
+surface and attempt handle in its per-exchange state. `Exchange.start` fires the attempt-start
+hook before spawning the opening task, and the first accepted settlement fires the attempt-end
+hook and, when this exchange owns the ingress boundary, the ingress-end hook once outside the
+state mutex before publishing the result and cleanup waiters.
 -/
 
 namespace LlmClientLeanin
@@ -54,10 +61,14 @@ private structure ExchangeState where
   deploymentId : DeploymentId
   usageRole : UsageRole
   mode : Mode
+  lifecycleHooks : Llm.Instrumentation.Hooks
+  ingressHandle : Llm.Instrumentation.IngressHandle
+  ownsIngress : Bool
   finiteMax : Nat
   streamLimits : StreamLimits
   maxResponseBytes : Nat
   attempt : AttemptState := { phase := .admitted, cleanedUp := false }
+  attemptHandle : Llm.Instrumentation.AttemptHandle := Llm.Instrumentation.AttemptHandle.none
   observation? : Option Observation := none
   terminalError? : Option ExchangeError := none
   cleanupCount : Nat := 0
@@ -72,6 +83,17 @@ private structure ExchangeState where
   streamReleased : Bool := false
   standalone? : Option TransportLeanin.Client.Standalone := none
   standaloneReleased : Bool := false
+
+/-- The accepted first-wins settlement handed to the end hooks and the result waiters. -/
+private structure Settlement where
+  observation : Observation
+  terminalError? : Option ExchangeError
+  outcome : AttemptOutcome
+  mode : Mode
+  lifecycleHooks : Llm.Instrumentation.Hooks
+  attemptHandle : Llm.Instrumentation.AttemptHandle
+  ingressHandle : Llm.Instrumentation.IngressHandle
+  ownsIngress : Bool
 
 private structure ExchangeHandleImpl where
   openCell : LeanIn.Task.Join (Except ExchangeError TransportLeanin.Client.StreamHandle)
@@ -162,6 +184,19 @@ private def outcomeOfError : ExchangeError → AttemptOutcome
   | .closed => .transportFailure
   | .wrongLane => .transportFailure
 
+/-- Map the terminal attempt outcome to the closed ingress outcome carried to the ingress-end
+hook. -/
+private def ingressOutcomeOf : AttemptOutcome → Llm.Instrumentation.IngressOutcome
+  | .success => .completed
+  | .refused _ => .refused
+  | .cancelled => .cancelled
+  | .deadline => .deadline
+  | .limitBreach _ => .limitBreach
+  | .providerError _ _ => .failed
+  | .malformedStream => .failed
+  | .truncated => .failed
+  | .transportFailure => .failed
+
 private def errorOfOutcome : AttemptOutcome → Option ExchangeError
   | .success => none
   | .cancelled => some .cancelled
@@ -191,13 +226,13 @@ report whether this call fixed it. Every late finish leaves the state unchanged.
 private def claimFinish (handle : ExchangeHandle) (requested : AttemptOutcome)
     (exchangeError? : Option ExchangeError := none)
     (snapshotOverride : Option Llm.DeepSeek.ObserveSnapshot := none) :
-    LeanIn.Task.Async (Option (Observation × Option ExchangeError)) := do
+    LeanIn.Task.Async (Option Settlement) := do
   let impl := exchangeHandleImpl handle
   LeanIn.Task.Async.ofIO (impl.state.atomically do
     let state ← get
     let result := Llm.Lifecycle.AttemptState.finish state.attempt requested
     if !result.accepted then
-      pure (none : Option (Observation × Option ExchangeError))
+      pure (none : Option Settlement)
     else
       let snapshot :=
         match snapshotOverride with
@@ -219,22 +254,44 @@ private def claimFinish (handle : ExchangeHandle) (requested : AttemptOutcome)
         attempt := result.state
         observation? := some observation
         terminalError? := terminalError }
-      pure (some (observation, terminalError)))
+      pure (some {
+        observation := observation
+        terminalError? := terminalError
+        outcome := result.outcome
+        mode := state.mode
+        lifecycleHooks := state.lifecycleHooks
+        attemptHandle := state.attemptHandle
+        ingressHandle := state.ingressHandle
+        ownsIngress := state.ownsIngress }))
 
 /-- Publish a settled outcome to the opening and result waiters. Called after cleanup so both
 waiters observe the one cleanup release. -/
-private def publishFinish (handle : ExchangeHandle)
-    (settled? : Option (Observation × Option ExchangeError)) : LeanIn.Task.Async Unit := do
+private def publishFinish (handle : ExchangeHandle) (settled? : Option Settlement) :
+    LeanIn.Task.Async Unit := do
   let impl := exchangeHandleImpl handle
   match settled? with
   | none => pure ()
-  | some (observation, terminalError?) => do
+  | some settled => do
       let push ← LeanIn.Task.Async.push
-      match terminalError? with
+      match settled.terminalError? with
       | some error =>
           LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst impl.openCell push (.error error))
       | none => pure ()
-      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst impl.settleCell push observation)
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst impl.settleCell push settled.observation)
+
+/-- Fire the end hooks for the one accepted settlement, outside the state mutex: the attempt-end
+hook first with the cached payload-free observation, then the ingress-end hook when this exchange
+owns its ingress boundary. Every hook is contained by the core helpers. -/
+private def fireEndHooks (settled : Settlement) : LeanIn.Task.Async Unit := do
+  LeanIn.Task.Async.ofIO
+    (Llm.Instrumentation.Hooks.runAttemptEnd settled.lifecycleHooks settled.attemptHandle
+      settled.observation)
+  if settled.ownsIngress then
+    LeanIn.Task.Async.ofIO
+      (Llm.Instrumentation.Hooks.runIngressEnd settled.lifecycleHooks settled.ingressHandle
+        { outcome := ingressOutcomeOf settled.outcome, mode := some settled.mode })
+  else
+    pure ()
 
 private def releaseStream (handle : ExchangeHandle) : LeanIn.Task.Async Unit := do
   let impl := exchangeHandleImpl handle
@@ -299,6 +356,7 @@ private def settleExchange (handle : ExchangeHandle) (outcome : AttemptOutcome)
   match settled? with
   | none => pure ()
   | some settled => do
+      fireEndHooks settled
       cleanupExchange handle
       publishFinish handle (some settled)
 
@@ -603,8 +661,17 @@ the handle is returned before the response head arrives. -/
 def start {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : ClientConfig)
     (summary : Llm.Request.RequestSummary) (deploymentId : DeploymentId)
     (usageRole : UsageRole) (mode : Mode) (origin : Http.Client.Origin)
-    (request : Http.Request) (options : ExchangeOptions) :
+    (request : Http.Request) (options : ExchangeOptions)
+    (ingressHandle : Llm.Instrumentation.IngressHandle) (ownsIngress : Bool) :
     LeanIn.Task.Async ExchangeHandle := do
+  let attemptHandle ← LeanIn.Task.Async.ofIO
+    (Llm.Instrumentation.Hooks.runAttemptStart config.lifecycleHooks {
+      provider := summary.provider
+      operation := summary.operation
+      mode := mode
+      usageRole := usageRole
+      deploymentId := some deploymentId.value
+      parent := some ingressHandle })
   let deadlineAt ←
     match options.deadlineMs with
     | none => pure (none : Option Nat)
@@ -643,9 +710,13 @@ def start {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : ClientC
     deploymentId := deploymentId
     usageRole := usageRole
     mode := mode
+    lifecycleHooks := config.lifecycleHooks
+    ingressHandle := ingressHandle
+    ownsIngress := ownsIngress
     finiteMax := config.finiteMaxResponseBytes
     streamLimits := config.streamLimits
-    maxResponseBytes := config.maxResponseBytes } : ExchangeState))
+    maxResponseBytes := config.maxResponseBytes
+    attemptHandle := attemptHandle } : ExchangeState))
   let handle := mkExchangeHandle {
     openCell := openCell
     settleCell := settleCell

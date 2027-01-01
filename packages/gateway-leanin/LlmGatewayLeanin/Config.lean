@@ -3,6 +3,7 @@ import LeanIn.Runtime.Clock
 import Llm.Deployment
 import Llm.DeepSeek.Plan
 import Llm.Limits
+import Llm.Instrumentation
 import LlmClientLeanin.Config
 import LlmGatewayLeanin.Error
 import LlmGatewayLeanin.Delivery
@@ -91,6 +92,9 @@ structure GatewayConfig where
     IO (Except LlmClientLeanin.CredentialError Llm.DeepSeek.Credential)
   /-- The caller's runtime hooks. -/
   hooks : LeanIn.Runtime.Hooks
+  /-- The caller's lifecycle instrumentation hooks for ingress and attempt boundaries, distinct
+  from the scheduler runtime `hooks`; the no-op default leaves gateway behavior unchanged. -/
+  lifecycleHooks : Llm.Instrumentation.Hooks := Llm.Instrumentation.Hooks.noop
   /-- The caller's clock used for exchange deadlines. -/
   clock : LeanIn.Runtime.Clock
   /-- Optional additional PEM CA file for loopback TLS verification. -/
@@ -134,7 +138,8 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     (streamLimits : Llm.Limits.StreamLimits := {})
     (handoffDeadlineMs : Nat := 5000)
     (maxPendingHandoffs : Nat := 4)
-    (onExchange : Delivery.ExchangeObserver := fun _ => pure ()) :
+    (onExchange : Delivery.ExchangeObserver := fun _ => pure ())
+    (lifecycleHooks : Llm.Instrumentation.Hooks := Llm.Instrumentation.Hooks.noop) :
     Except GatewayError GatewayConfig := do
   let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
     | .ok registry => pure registry
@@ -161,6 +166,7 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     readDeadlineMs := readDeadlineMs
     credentialStore := credentialStore
     hooks := hooks
+    lifecycleHooks := lifecycleHooks
     clock := clock
     caFile := caFile
     serverName := serverName
