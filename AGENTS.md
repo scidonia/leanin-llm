@@ -12,6 +12,11 @@
   under `packages/` are outside that target unless built by name.
 - `lake build` is compilation evidence: the package loads and its modules elaborate. It is not
   evidence that an exchange, a stream, a gateway route or a telemetry path behaves as claimed.
+- `packages/gateway-leanin` builds outside the root default target. Its library and check
+  executables (`gateway-check` and `gateway-import-closure-check`) are built by name through
+  `nix develop "path:$PWD" -c bash tests/gateway/run.sh`; run that area from the repository root
+  inside the pinned dev shell. The gateway area needs the dev shell's `cc`, OpenSSL headers and
+  libraries, libuv headers and libraries, and Bun.
 - `nix flake check` checks the flake's outputs and treefmt formatting on a clean tree. It builds
   no library and proves no behavior.
 
@@ -21,8 +26,16 @@
   modules, observation, pricing inputs, errors and lifecycle transitions). It imports no LeanIn,
   HTTP transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
-  their interfaces are decided.
-- `tests/`: executed behavior checks, kept outside the default library target.
+  their interfaces are decided. `packages/gateway-leanin` is the loopback HTTP/1.1 gateway
+  package (`LlmGatewayLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`
+  `http-server-leanin` with no OpenTelemetry requirement; the root core and `packages/client-leanin`
+  keep no HTTP-server or gateway dependency.
+- `tests/`: executed behavior checks, kept outside the default library target. `tests/gateway`
+  holds the gateway checks and their fixtures; `tests/gateway/run.sh` generates ephemeral loopback
+  TLS certificates in a temporary directory outside the repository, starts the scripted Bun HTTPS
+  upstream stub `tests/gateway/upstream-stub.bun.js` on loopback, runs `gateway-check` and
+  `gateway-import-closure-check`, and accepts optional scenario or group names (`closure` runs only
+  the closure check).
 
 ## Fixtures
 
@@ -30,3 +43,7 @@
   names and payloads.
 - Never commit a credential, token, connection string, full provider URL, customer payload or
   captured exchange carrying any of them.
+- Gateway fixtures are synthetic request and response JSON files under `tests/gateway/fixtures`,
+  using synthetic bearer/provider credentials, model names and payloads. Runtime TLS certificates
+  and upstream-stub state are created in a temporary directory outside the repository and removed
+  on exit; never commit generated certificates, stub state or real provider responses.
