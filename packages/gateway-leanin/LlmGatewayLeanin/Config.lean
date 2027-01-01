@@ -5,6 +5,7 @@ import Llm.DeepSeek.Plan
 import Llm.Limits
 import LlmClientLeanin.Config
 import LlmGatewayLeanin.Error
+import LlmGatewayLeanin.Delivery
 
 /-!
 # `LlmGatewayLeanin.Config`
@@ -100,6 +101,17 @@ structure GatewayConfig where
   connectTimeoutMs : Nat := 10000
   /-- Finite drain deadline in milliseconds. -/
   drainDeadlineMs : Nat := 5000
+  /-- Stream observation bounds. `maxPendingEventBytes` is a hard exchange limit in stream mode;
+  `maxResponseBytes` is observation-only. -/
+  streamLimits : Llm.Limits.StreamLimits := {}
+  /-- Independent pending-handoff expiry in milliseconds, measured from deposit on the clock. -/
+  handoffDeadlineMs : Nat := 5000
+  /-- Maximum reserved plus pending handoff entries. -/
+  maxPendingHandoffs : Nat := 4
+  /-- The payload-free terminal exchange observer, called once with the terminal record of each
+  streaming exchange that yields an observation, including streaming pre-commit failures. Finite
+  exchanges are not observed. -/
+  onExchange : Delivery.ExchangeObserver := fun _ => pure ()
 
 namespace GatewayConfig
 
@@ -118,7 +130,11 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     (caFile : Option String := none)
     (serverName : Option String := none)
     (connectTimeoutMs : Nat := 10000)
-    (drainDeadlineMs : Nat := 5000) :
+    (drainDeadlineMs : Nat := 5000)
+    (streamLimits : Llm.Limits.StreamLimits := {})
+    (handoffDeadlineMs : Nat := 5000)
+    (maxPendingHandoffs : Nat := 4)
+    (onExchange : Delivery.ExchangeObserver := fun _ => pure ()) :
     Except GatewayError GatewayConfig := do
   let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
     | .ok registry => pure registry
@@ -131,6 +147,10 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     throw (.invalidRequest (some "exchangeDeadlineMs"))
   if readDeadlineMs == 0 then
     throw (.invalidRequest (some "readDeadlineMs"))
+  if handoffDeadlineMs == 0 then
+    throw (.invalidRequest (some "handoffDeadlineMs"))
+  if maxPendingHandoffs == 0 then
+    throw (.invalidRequest (some "maxPendingHandoffs"))
   pure {
     deployments := registry
     bearer := bearer
@@ -146,6 +166,10 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     serverName := serverName
     connectTimeoutMs := connectTimeoutMs
     drainDeadlineMs := drainDeadlineMs
+    streamLimits := streamLimits
+    handoffDeadlineMs := handoffDeadlineMs
+    maxPendingHandoffs := maxPendingHandoffs
+    onExchange := onExchange
   }
 
 end GatewayConfig

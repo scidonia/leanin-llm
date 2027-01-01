@@ -173,6 +173,16 @@ def responseContentType (upstreamHeaders : List (String × String)) : String :=
 private def defaultContentTypeHeader : Http.Header :=
   Http.Header.ofValid "Content-Type" "application/json" (by decide)
 
+private def defaultStreamingContentTypeHeader : Http.Header :=
+  Http.Header.ofValid "Content-Type" "text/event-stream" (by decide)
+
+/-- Whether a value is a safe `text/event-stream` media type with only valid parameters. -/
+def isEventStreamMediaType (value : String) : Bool :=
+  isSafeMediaTypeValue value &&
+    match (trimAscii value).splitOn ";" with
+    | [] => false
+    | media :: _ => lowerAscii (trimAscii media) == "text/event-stream"
+
 /-- The maximum length of a relayed `x-request-id` value. -/
 def maxRequestIdLength : Nat := 128
 
@@ -253,6 +263,28 @@ def responseHeaders (upstreamHeaders : List (String × String)) : Array Http.Hea
     match Http.Header.ofText? "Content-Type" value with
     | .ok header => #[header]
     | .error _ => #[defaultContentTypeHeader]
+  appendOptionalHeader contentTypeHeaders "X-Request-Id" (responseRequestId? upstreamHeaders)
+
+/-- The validated `Content-Type` to relay for an upstream streaming response head, or
+`text/event-stream` when the upstream sent no safe `Content-Type`. -/
+def streamingResponseContentType (upstreamHeaders : List (String × String)) : String :=
+  let candidate :=
+    upstreamHeaders.findSome? fun (name, value) =>
+      if lowerAscii name == "content-type" && isSafeMediaTypeValue value then
+        some (trimAscii value)
+      else none
+  candidate.getD "text/event-stream"
+
+/-- Build the minimal positive-allowlisted response headers for a streaming success response:
+validated `Content-Type` (default `text/event-stream`) and optional bounded `x-request-id`;
+server-owned chunked framing writes `Transfer-Encoding`, and no `Content-Length`, `Retry-After`,
+cookie, redirect, authentication challenge, routing or hop-by-hop field is ever included. -/
+def streamingResponseHeaders (upstreamHeaders : List (String × String)) : Array Http.Header :=
+  let value := streamingResponseContentType upstreamHeaders
+  let contentTypeHeaders :=
+    match Http.Header.ofText? "Content-Type" value with
+    | .ok header => #[header]
+    | .error _ => #[defaultStreamingContentTypeHeader]
   appendOptionalHeader contentTypeHeaders "X-Request-Id" (responseRequestId? upstreamHeaders)
 
 /-- The fixed JSON content-type header of a gateway error response. -/

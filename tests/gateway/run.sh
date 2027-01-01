@@ -9,6 +9,9 @@
 # Scenario names select focused gateway-check runs (route-method, route-target, route-version,
 # route-headers, media-type-charset, route-expect-continue-refusal,
 # route-expect-no-header-control, auth-missing, auth-accepted, admission, body-limit-exact,
+# stream-parity, stream-tool-fragments, stream-precommit-errors, stream-sibling-isolation,
+# stream-late-claim, stream-pending-limit, stream-response-bound, stream-early-close,
+# stream-delivery-distinction, stream-deadline-races,
 # body-limit-too-large, body-limit-streamed, body-trailers, body-read-deadline-stalled,
 # body-read-deadline-control, unknown-extension,
 # trailing-whitespace, deployment, deployment-duplicate-key, forwarding,
@@ -22,7 +25,8 @@
 # upstream-status-500-retry, upstream-malformed, upstream-deadline,
 # upstream-oversized, upstream-transport, credential-missing, credential-refused,
 # credential-throws, credential-ordering, capacity, or the groups route, auth, admission,
-# deployment, forwarding, headers, upstream-errors, credential, expect, body-deadline, all);
+# deployment, forwarding, headers, upstream-errors, credential, expect, body-deadline,
+# streaming, all);
 # `closure` selects only the closure check.
 set -euo pipefail
 export LC_ALL=C
