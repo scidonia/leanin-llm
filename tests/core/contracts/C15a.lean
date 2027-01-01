@@ -351,8 +351,11 @@ def expectedLlmFiles : List String := [
   "Json.lean",
   "Lifecycle.lean",
   "Limits.lean",
+  "OpenAI.lean",
+  "OpenAI/Inspect.lean",
   "Pricing.lean",
   "Request.lean",
+  "Snapshot.lean",
   "Usage.lean"
 ]
 
@@ -798,8 +801,54 @@ def main : IO Unit := do
       ensure (!containsSubstr assembledBodyText token)
         s!"{spec.group}: option token {token} appears in assembled body"
 
-  -- A10. Absent-provider admission refusals.
-  for providerName in ["openai", "anthropic", "azure", "other"] do
+  -- A10. Provider admission boundary: openai chatCompletions is admitted; other providers
+  -- and unsupported openai operations are refused before body parsing.
+  let openaiProvider ← expectOk "provider openai" (ProviderId.ofString "openai")
+  ensure (ProviderId.value openaiProvider == "openai")
+    "openai provider wire name control failed"
+  let openaiBody :=
+    "{\"model\":\"gpt-syn-chat\",\"messages\":[{\"role\":\"user\",\"content\":\"synthetic provider wire prompt\"}]}"
+  let openaiAdmitted ← expectOk "openai chatCompletions admission"
+    (Llm.Request.admit RequestLimits.default {
+      provider := openaiProvider
+      operation := .chatCompletions
+      body := openaiBody.toUTF8
+      nativeHeaders := []
+    })
+  let openaiSummary := Llm.Request.summary openaiAdmitted
+  ensure (openaiSummary.provider == openaiProvider)
+    "openai admission: provider changed"
+  ensure (ProviderId.value openaiSummary.provider == "openai")
+    s!"openai admission: provider wire name {ProviderId.value openaiSummary.provider}"
+  ensure (openaiSummary.operation == .chatCompletions)
+    "openai admission: operation changed"
+  ensure (openaiSummary.requestedModel == "gpt-syn-chat")
+    s!"openai admission: requestedModel {openaiSummary.requestedModel}"
+  ensure (openaiSummary.mode == .finite)
+    s!"openai admission: mode {repr openaiSummary.mode}, expected finite"
+  ensure (openaiSummary.bodyBytesCount == openaiBody.toUTF8.size)
+    s!"openai admission: bodyBytesCount {openaiSummary.bodyBytesCount}"
+  ensure (openaiSummary.nativeHeaderCount == 0)
+    "openai admission: nativeHeaderCount changed"
+
+  -- Refusal detector control: the same refusal detector matches an actually refused provider.
+  let refusedControl ← expectOk "provider refusal control" (ProviderId.ofString "other")
+  let refusedControlRes := Llm.Request.admit RequestLimits.default {
+    provider := refusedControl
+    operation := .chatCompletions
+    body := "not json".toUTF8
+    nativeHeaders := []
+  }
+  match refusedControlRes with
+  | .error error =>
+      ensure (error.code == .unsupportedParameter && error.param == some "provider")
+        "refusal detector control: refused provider did not yield unsupported provider"
+      expectRefusal "refusal detector control" refusedControlRes
+        .unsupportedParameter (some "provider")
+  | .ok _ =>
+      throw <| IO.userError "refusal detector control: expected refused provider, got ok"
+
+  for providerName in ["anthropic", "azure", "other"] do
     let provider ← expectOk s!"provider {providerName}"
       (ProviderId.ofString providerName)
     expectRefusal s!"absent provider {providerName}"
@@ -809,6 +858,14 @@ def main : IO Unit := do
         body := "not json".toUTF8
         nativeHeaders := []
       }) .unsupportedParameter (some "provider")
+  for operation in [Operation.responses, Operation.messages] do
+    expectRefusal s!"openai unsupported operation {repr operation}"
+      (Llm.Request.admit RequestLimits.default {
+        provider := openaiProvider
+        operation := operation
+        body := "not json".toUTF8
+        nativeHeaders := []
+      }) .unsupportedParameter (some "operation")
   for operation in [Operation.responses, Operation.messages] do
     expectRefusal s!"deepseek unsupported operation {repr operation}"
       (Llm.Request.admit RequestLimits.default {
@@ -825,21 +882,27 @@ def main : IO Unit := do
       && llmFiles.contains "DeepSeek/Observe.lean"
       && llmFiles.contains "Request.lean")
     "Llm module walker control: listed files lack existing DeepSeek or Request modules"
-  let moduleTokens := ["OpenAI", "Anthropic", "Azure", "openai", "anthropic", "azure"]
-  ensure (moduleTokens.any (fun token => containsSubstr "OpenAI/Responses.lean" token))
-    "module-name detector control did not match OpenAI/Responses.lean"
+  let moduleTokens := ["Anthropic", "Azure", "anthropic", "azure"]
+  ensure (moduleTokens.any (fun token => containsSubstr "Anthropic/Messages.lean" token))
+    "module-name detector control did not match Anthropic/Messages.lean"
+  ensure (!(moduleTokens.any (fun token => containsSubstr "OpenAI/Inspect.lean" token)))
+    "module-name detector control false-positive on OpenAI/Inspect.lean"
   for name in llmFiles do
     for token in moduleTokens do
       ensure (!containsSubstr name token)
         s!"Llm module boundary: unexpected provider module {name}"
   let forbiddenImports := [
     "LeanIn", "Http", "Gateway", "Otel", "Telemetry",
-    "OpenAI", "Anthropic", "Azure", "openai", "anthropic", "azure"
+    "Anthropic", "Azure", "anthropic", "azure"
   ]
   ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Gateway" token))
     "import detector control did not match import Llm.Gateway"
   ensure (containsSubstr "import Llm.Gateway" "Gateway")
     "import detector control did not match Gateway in import Llm.Gateway"
+  ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Anthropic" token))
+    "import detector control did not match Anthropic in import Llm.Anthropic"
+  ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Azure" token))
+    "import detector control did not match Azure in import Llm.Azure"
   ensure (!(forbiddenImports.any (fun token => containsSubstr "import Llm.Limits" token)))
     "import detector control false-positive on import Llm.Limits"
   for name in llmFiles do

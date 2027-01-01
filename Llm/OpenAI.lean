@@ -1,0 +1,18 @@
+import Llm.Request
+import Llm.OpenAI.Inspect
+
+/-!
+# `Llm.OpenAI`
+
+Provider facade for OpenAI: request admission through the provider-dispatched
+`Llm.Request.admit`.
+-/
+
+namespace Llm.OpenAI
+
+/-- Admit an OpenAI native request under the request limits. -/
+def admit (limits : Llm.Limits.RequestLimits) (input : Llm.Request.RequestInput) :
+    Except Llm.Error.Error Llm.Request.ValidatedRequest :=
+  Llm.Request.admit limits input
+
+end Llm.OpenAI

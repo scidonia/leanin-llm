@@ -1,36 +1,16 @@
-import Llm.Limits
-import Llm.Usage
+import Llm.Snapshot
 
 /-!
 # `Llm.DeepSeek.Snapshot`
 
-The payload-free facts observed from one DeepSeek response stream. Kept in its own module so the
-observer and the attempt lifecycle can both refer to the snapshot without an import cycle.
+The payload-free facts observed from one DeepSeek response stream. The snapshot type itself is
+the provider-neutral `Llm.Snapshot.ObserveSnapshot`; this module preserves the `Llm.DeepSeek.ObserveSnapshot`
+name for the observer and the attempt lifecycle.
 -/
 
 namespace Llm.DeepSeek
 
-open Llm.Limits
-open Llm.Usage
-
 /-- Read-only facts of an observed DeepSeek stream, with no payload, message or raw bytes. -/
-structure ObserveSnapshot where
-  usage : UsageReport
-  finishReason : Option String
-  observedModel : Option String
-  done : Bool
-  trailingUsage : Bool
-  eventCount : Nat
-  jsonEventCount : Nat
-  invalidEventCount : Nat
-  usageEventCount : Nat
-  observedBytes : Nat
-  breach : Option LimitBreach
-  sawErrorEvent : Bool
-  errorEventType : Option String
-  errorEventCode : Option String
-  pendingEventAtEnd : Bool
-  observationTruncated : Bool
-deriving DecidableEq, Repr
+abbrev ObserveSnapshot := Llm.Snapshot.ObserveSnapshot
 
 end Llm.DeepSeek

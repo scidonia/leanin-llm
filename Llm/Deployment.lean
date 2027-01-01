@@ -55,6 +55,9 @@ def value (provider : ProviderId) : String := by
 /-- The DeepSeek provider identifier, wire name `"deepseek"`. -/
 def deepSeek : ProviderId := mkProviderId "deepseek"
 
+/-- The OpenAI provider identifier, wire name `"openai"`. -/
+def openAI : ProviderId := mkProviderId "openai"
+
 end ProviderId
 
 /-- The provider exchange operation a request is addressed to. -/
