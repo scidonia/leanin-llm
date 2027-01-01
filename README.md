@@ -25,9 +25,10 @@ nix develop "path:$PWD" -c lake build
   `Llm.OpenAI.Finite`), versioned pricing, first-wins exchange lifecycle and terminal
   observation. The accepted provider order is DeepSeek Chat Completions → OpenAI Chat
   Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants. DeepSeek and
-  OpenAI Chat Completions are implemented in the pure core; OpenAI Responses, Anthropic
-  Messages and Azure remain counterexample-only, OpenAI streaming observation is not
-  implemented, and the direct client and gateway remain DeepSeek-only: the shared SSE framing
+  OpenAI Chat Completions (request admission, deployment planning, finite-response
+  classification and streaming observation) are implemented in the pure core; OpenAI
+  Responses, Anthropic Messages and Azure remain counterexample-only, and the direct client
+  and gateway remain DeepSeek-only: the shared SSE framing
   preserves named `event:` names without applying DeepSeek `[DONE]` or final-usage assumptions
   to the counterexamples. Hand-written synthetic counterexample
   fixtures under `tests/fixtures/providers/` are exercised by the pure core check

@@ -30,7 +30,10 @@ They are not captured exchanges or records from a live provider.
   convention: `openai_chat/`, `openai_responses/`, `anthropic_messages/` and `azure/`. Each
   group holds `options.txt` (provider, operation, path, query and header descriptor),
   `request.json` and a small synthetic `.sse` stream (`stream_final_usage.sse` for
-  `openai_chat`, `stream_named_events.sse` for the other three). They cover the accepted
+  `openai_chat`, `stream_named_events.sse` for the other three). The `openai_chat` group also
+  holds the streaming observation fixtures `stream_text_tool_deltas.sse`,
+  `stream_missing_usage.sse` and `stream_usage_zeros.sse`, covering text and tool-call delta
+  accumulation, missing usage and explicit zero usage. They cover the accepted
   provider order DeepSeek Chat Completions → OpenAI Chat Completions → OpenAI Responses →
   Anthropic Messages → Azure hosting variants; the pure core implements DeepSeek and OpenAI Chat
   Completions while OpenAI Responses, Anthropic Messages and Azure remain counterexample-only
@@ -39,11 +42,14 @@ They are not captured exchanges or records from a live provider.
   named SSE events with no unnamed data event, streams without `[DONE]`, completion in named
   terminal events, usage in first/last/intermediate frames, and provider-specific options or
   deployment/query selection outside the JSON body (`options.txt` carries provider, path,
-  query and headers separately from `request.json`). The `openai_chat` stream is the
-  unnamed-data `[DONE]` final-usage comparison. These fixtures are hand-written synthetic
-  counterexamples for the pure core check (`tests/core/scenarios/provider_wire_check.lean`)
-  and pinned contract `C15a`, with no customer data, credential, token, connection string,
-  full provider URL or origin, and implement no provider route.
+  query and headers separately from `request.json`). The `openai_chat` `stream_final_usage.sse`
+  stream is the unnamed-data `[DONE]` final-usage comparison; the three `openai_chat` streaming
+  observation fixtures are exercised by `tests/core/scenarios/openai_stream_check.lean` and
+  pinned by contracts `C17a` and `C17b`. The counterexample fixtures are exercised by the pure
+  core check `tests/core/scenarios/provider_wire_check.lean`, and the whole provider corpus is
+  pinned for inventory, encoding and privacy by contract `C15a`. All are hand-written synthetic
+  fixtures with no customer data, credential, token, connection string, full provider URL or
+  origin, and implement no provider route.
 
 ## Provenance
 

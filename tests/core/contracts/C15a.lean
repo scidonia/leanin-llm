@@ -312,6 +312,12 @@ def groups : List GroupSpec := [
   }
 ]
 
+def groupFixtureNames (spec : GroupSpec) : List String :=
+  ["options.txt", "request.json", spec.stream] ++
+    (if spec.group == "openai_chat" then
+      ["stream_text_tool_deltas.sse", "stream_missing_usage.sse", "stream_usage_zeros.sse"]
+    else [])
+
 def readGroupDescriptor (root : System.FilePath) (spec : GroupSpec) :
     IO (String × String × WireDescriptor) := do
   let optionsText ← readTextFixture root spec.group "options.txt"
@@ -354,6 +360,7 @@ def expectedLlmFiles : List String := [
   "OpenAI.lean",
   "OpenAI/Finite.lean",
   "OpenAI/Inspect.lean",
+  "OpenAI/Observe.lean",
   "OpenAI/Plan.lean",
   "Pricing.lean",
   "Request.lean",
@@ -378,7 +385,7 @@ def main : IO Unit := do
   for spec in groups do
     let groupEntries ← listNames (providersDir / spec.group)
     exactSet s!"tests/fixtures/providers/{spec.group}" groupEntries
-      ["options.txt", "request.json", spec.stream]
+      (groupFixtureNames spec)
   let requestEntries ← listNames (fixturesDir / "requests")
   ensure (!requestEntries.isEmpty) "tests/fixtures/requests is empty"
   let responseEntries ← listNames (fixturesDir / "responses")
@@ -395,7 +402,7 @@ def main : IO Unit := do
     ensure (containsSubstr detectorControl token)
       s!"forbidden fixture token detector control failed for {token}"
   for spec in groups do
-    for name in ["options.txt", "request.json", spec.stream] do
+    for name in groupFixtureNames spec do
       let text ← readTextFixture root spec.group name
       for token in forbiddenTokens do
         ensure (!containsSubstr text token)
