@@ -1,0 +1,5 @@
+data: {"id":"chatcmpl-syn-multi-1","object":"chat.completion.chunk","created":1700000017,"model":"deepseek-chat",
+data: "choices":[{"index":0,"delta":{"content":"multi data"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-syn-reason-1","object":"chat.completion.chunk","created":1700000003,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Synthetic step one. "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-reason-1","object":"chat.completion.chunk","created":1700000003,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"Synthetic step two."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-reason-1","object":"chat.completion.chunk","created":1700000003,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Synthetic answer."},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-syn-reason-1","object":"chat.completion.chunk","created":1700000003,"model":"deepseek-reasoner","choices":[],"usage":{"prompt_tokens":18,"completion_tokens":12,"total_tokens":30,"completion_tokens_details":{"reasoning_tokens":8}}}
+
+data: [DONE]
+

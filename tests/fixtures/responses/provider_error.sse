@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-syn-error-1","object":"chat.completion.chunk","created":1700000010,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"Before error"},"finish_reason":null}]}
+
+data: {"error":{"message":"synthetic provider failure payload","type":"server_error","code":"overloaded"}}
+
+data: [DONE]
+
