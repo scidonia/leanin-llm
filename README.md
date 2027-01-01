@@ -108,7 +108,9 @@ nix develop "path:$PWD" -c lake build
   for one connection never reaps an unrelated concurrent exchange, and a late claim fails visibly
   without a terminal chunk, a second read or a double release. No shared sweep is used, and the
   pinned `onBodyFailure` callback, which carries no exchange identity, is a no-op. Route stop
-  drains the handoff owner and runner.
+  stops admission and settles every admitted finite and streaming exchange through the runner's
+  bounded shutdown path, returning an explicit incomplete-drain diagnostic when the configured
+  `shutdownDeadlineMs` budget is insufficient.
 - Exchange lanes are bounded and own fixed carrier sets. The gateway runner owns one dedicated
   upstream carrier executor (`LeanIn.Runtime.Executor 256` with one carrier) shared by every
   exchange on the route, distinct from the route's fixed server carrier group (`Route.start`
@@ -137,7 +139,9 @@ nix develop "path:$PWD" -c lake build
   runner carriers; a settlement is first-wins (one cleanup, one permit release, one terminal
   record, one upstream cancel/close attempt), a repeat shutdown is a no-op, and an expired budget
   returns an explicit incomplete-drain report naming the remaining count and exchange ids rather
-  than hanging.
+  than hanging. `Exchange.Runner.shutdown` returns that `Exchange.ShutdownReport` (`complete`,
+  `remaining`, `diagnostic`), and read-only runner and server observations expose the remaining
+  ids, incomplete count, last report and fixed carrier thread counts and ids.
 - Observable settlement is not physical kernel I/O interruption. Settlement fixes the first-wins
   observation outcome, runs the single cleanup, releases the permit once, emits the single
   terminal record and attempts to cancel or close the upstream. It does not recall a native write
