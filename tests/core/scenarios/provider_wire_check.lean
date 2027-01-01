@@ -322,8 +322,13 @@ def expectedLlmFiles : List String := [
   "Json.lean",
   "Lifecycle.lean",
   "Limits.lean",
+  "OpenAI.lean",
+  "OpenAI/Finite.lean",
+  "OpenAI/Inspect.lean",
+  "OpenAI/Plan.lean",
   "Pricing.lean",
   "Request.lean",
+  "Snapshot.lean",
   "Usage.lean"
 ]
 
@@ -339,19 +344,25 @@ def checkLlmModuleBoundary (root : System.FilePath) : IO Unit := do
   ensure (actual.contains "DeepSeek/Sse.lean" && actual.contains "DeepSeek/Observe.lean"
       && actual.contains "Request.lean")
     "detector control: listed Llm files do not include existing DeepSeek modules"
-  let forbiddenNames := ["OpenAI", "Anthropic", "Azure", "openai", "anthropic", "azure"]
-  ensure (forbiddenNames.any (fun token => containsSubstr "OpenAI/Responses.lean" token))
-    "detector control: module-name detector did not match OpenAI/Responses.lean"
+  let forbiddenNames := ["Anthropic", "Azure", "anthropic", "azure"]
+  ensure (forbiddenNames.any (fun token => containsSubstr "Anthropic/Messages.lean" token))
+    "detector control: module-name detector did not match Anthropic/Messages.lean"
+  ensure (!(forbiddenNames.any (fun token => containsSubstr "OpenAI/Inspect.lean" token)))
+    "detector control: module-name detector false-positive on OpenAI/Inspect.lean"
   for name in actual do
     for token in forbiddenNames do
       ensure (!containsSubstr name token)
         s!"Llm module boundary: unexpected provider module {name}"
   let forbiddenImports := [
     "LeanIn", "Http", "Gateway", "Otel", "Telemetry",
-    "OpenAI", "Anthropic", "Azure", "openai", "anthropic", "azure"
+    "Anthropic", "Azure", "anthropic", "azure"
   ]
   ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Gateway" token))
     "detector control: import detector did not match import Llm.Gateway"
+  ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Anthropic" token))
+    "detector control: import detector did not match Anthropic in import Llm.Anthropic"
+  ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Azure" token))
+    "detector control: import detector did not match Azure in import Llm.Azure"
   ensure (!(forbiddenImports.any (fun token => containsSubstr "import Llm.Limits" token)))
     "detector control: import detector false-positive on import Llm.Limits"
   for name in actual do
@@ -587,9 +598,54 @@ def main : IO Unit := do
       ensure (!containsSubstr deepSeekBody token)
         s!"{spec.group}: option token {token} appears inside sealed body"
 
-  -- No second provider protocol is implemented: absent providers and unsupported operations
-  -- are refused before JSON body parsing.
-  for providerName in ["openai", "anthropic", "azure", "other"] do
+  -- OpenAI Chat Completions core admission is accepted; other providers, unsupported OpenAI
+  -- operations and unsupported DeepSeek operations are refused before JSON body parsing.
+  let openaiProvider ← expectOk "provider openai" (ProviderId.ofString "openai")
+  ensure (ProviderId.value openaiProvider == "openai")
+    "detector control: openai provider wire name mismatch"
+  let openaiBody :=
+    "{\"model\":\"gpt-syn-chat\",\"messages\":[{\"role\":\"user\",\"content\":\"synthetic provider wire openai prompt\"}]}"
+  let openaiAdmitted ← expectOk "openai chatCompletions admission"
+    (Llm.Request.admit RequestLimits.default {
+      provider := openaiProvider
+      operation := .chatCompletions
+      body := openaiBody.toUTF8
+      nativeHeaders := []
+    })
+  let openaiSummary := Llm.Request.summary openaiAdmitted
+  ensure (openaiSummary.provider == openaiProvider)
+    "openai admission: provider changed"
+  ensure (ProviderId.value openaiSummary.provider == "openai")
+    s!"openai admission: provider wire name {ProviderId.value openaiSummary.provider}"
+  ensure (openaiSummary.operation == .chatCompletions)
+    "openai admission: operation changed"
+  ensure (openaiSummary.requestedModel == "gpt-syn-chat")
+    s!"openai admission: requestedModel {openaiSummary.requestedModel}"
+  ensure (openaiSummary.mode == .finite)
+    s!"openai admission: mode {repr openaiSummary.mode}, expected finite"
+  ensure (openaiSummary.bodyBytesCount == openaiBody.toUTF8.size)
+    s!"openai admission: bodyBytesCount {openaiSummary.bodyBytesCount}"
+  ensure (openaiSummary.nativeHeaderCount == 0)
+    "openai admission: nativeHeaderCount changed"
+
+  -- Refusal detector control: the same refusal detector matches an actually refused provider.
+  let refusedControl ← expectOk "provider refusal control" (ProviderId.ofString "other")
+  let refusedControlRes := Llm.Request.admit RequestLimits.default {
+    provider := refusedControl
+    operation := .chatCompletions
+    body := "not json".toUTF8
+    nativeHeaders := []
+  }
+  match refusedControlRes with
+  | .error error =>
+      ensure (error.code == .unsupportedParameter && error.param == some "provider")
+        "detector control: refused provider did not yield unsupported provider"
+      expectRefusal "refusal detector control" refusedControlRes
+        .unsupportedParameter (some "provider")
+  | .ok _ =>
+      throw <| IO.userError "detector control: expected refused provider, got ok"
+
+  for providerName in ["anthropic", "azure", "other"] do
     let provider ← expectOk s!"provider {providerName}"
       (ProviderId.ofString providerName)
     expectRefusal s!"absent provider {providerName}"
@@ -599,6 +655,14 @@ def main : IO Unit := do
         body := "not json".toUTF8
         nativeHeaders := []
       }) .unsupportedParameter (some "provider")
+  for operation in [Operation.responses, Operation.messages] do
+    expectRefusal s!"openai unsupported operation {repr operation}"
+      (Llm.Request.admit RequestLimits.default {
+        provider := openaiProvider
+        operation := operation
+        body := "not json".toUTF8
+        nativeHeaders := []
+      }) .unsupportedParameter (some "operation")
   for operation in [Operation.responses, Operation.messages] do
     expectRefusal s!"deepseek unsupported operation {repr operation}"
       (Llm.Request.admit RequestLimits.default {
