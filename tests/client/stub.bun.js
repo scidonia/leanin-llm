@@ -44,6 +44,8 @@ const state = {
   request_count: 0,
   tls_handshake_failures: 0,
   peer_closed: false,
+  closed_requests: [],
+  socket_end_calls: 0,
   head_sent: false,
   bytes_after_close: 0,
   requests: [],
@@ -57,6 +59,7 @@ function writeReports() {
     `request_count=${state.request_count}`,
     `tls_handshake_failures=${state.tls_handshake_failures}`,
     `peer_closed=${state.peer_closed}`,
+    `socket_end_calls=${state.socket_end_calls}`,
     `head_sent=${state.head_sent}`,
     `bytes_after_close=${state.bytes_after_close}`,
   ];
@@ -81,6 +84,9 @@ function writeReports() {
     out.push(`request_${request.number}_content_length=${headerValues["content-length"] ?? "none"}`);
     out.push(`request_${request.number}_body_size=${request.bodySize}`);
     out.push(`request_${request.number}_body_file=request-${request.number}.body`);
+    out.push(
+      `request_${request.number}_peer_closed=${state.closed_requests.includes(request.number)}`,
+    );
   }
   fs.writeFileSync(path.join(syncDir, "stub.out"), out.join("\n") + "\n");
   fs.writeFileSync(
@@ -121,6 +127,11 @@ function statusText(status) {
   return "Status";
 }
 
+function endSocket(socket) {
+  state.socket_end_calls += 1;
+  socket.end();
+}
+
 function sendResponse(socket, status, extraHeaders, contentType, body) {
   let head = `HTTP/1.1 ${status} ${statusText(status)}\r\n`;
   if (contentType) head += `Content-Type: ${contentType}\r\n`;
@@ -131,7 +142,7 @@ function sendResponse(socket, status, extraHeaders, contentType, body) {
   head += "Connection: close\r\n\r\n";
   writeSocket(socket, head);
   writeSocket(socket, body);
-  socket.end();
+  endSocket(socket);
 }
 
 function sendSimple(socket, status, contentType, body) {
@@ -214,12 +225,13 @@ async function sendStream(socket) {
     }
   }
   writeSocket(socket, "0\r\n\r\n");
-  socket.end();
+  endSocket(socket);
 }
 
 function handleRequest(socket, request) {
   state.request_count += 1;
   const number = state.request_count;
+  socket.requestNumber = number;
   const bodyFile = `request-${number}.body`;
   fs.writeFileSync(path.join(syncDir, bodyFile), request.body);
   const record = {
@@ -297,6 +309,23 @@ function handleRequest(socket, request) {
     }
     return;
   }
+  if (scenario === "stream-observation-pending-limit") {
+    sendChunkedHead(socket);
+    const payload = Buffer.from("data: 1234567", "utf8");
+    if (number === 2) {
+      writeSocket(socket, chunkFrame(payload.subarray(0, 8)));
+      writeReports();
+      (async () => {
+        if (!(await waitForSync(syncDir, "observe-split"))) return;
+        writeSocket(socket, chunkFrame(payload.subarray(8)));
+        writeReports();
+      })().catch(() => socket.destroy());
+    } else {
+      writeSocket(socket, chunkFrame(payload));
+      writeReports();
+    }
+    return;
+  }
   if (scenario === "stream-observation-cap") {
     sendStream(socket).catch(() => socket.destroy());
     return;
@@ -334,6 +363,7 @@ function handleRequest(socket, request) {
 
 function onConnection(socket) {
   state.connection_count += 1;
+  socket.requestNumber = null;
   writeReports();
   socket.setNoDelay(true);
   let buffer = Buffer.alloc(0);
@@ -364,14 +394,16 @@ function onConnection(socket) {
     });
   });
 
-  socket.on("close", () => {
+  const markClosed = () => {
     state.peer_closed = true;
+    const number = socket.requestNumber;
+    if (number !== null && !state.closed_requests.includes(number)) {
+      state.closed_requests.push(number);
+    }
     writeReports();
-  });
-  socket.on("error", () => {
-    state.peer_closed = true;
-    writeReports();
-  });
+  };
+  socket.on("close", markClosed);
+  socket.on("error", markClosed);
 }
 
 const server = tls.createServer(

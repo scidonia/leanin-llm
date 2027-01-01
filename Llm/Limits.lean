@@ -28,9 +28,11 @@ def RequestLimits.exceedsBodyBytes (limits : RequestLimits) (byteCount : Nat) : 
 def RequestLimits.exceedsJsonDepth (limits : RequestLimits) (depth : Nat) : Bool :=
   depth > limits.maxJsonDepth
 
-/-- Response and SSE stream bounds. `maxResponseBytes` is unbounded by default; native response
-bytes are preserved and counted. Pending-event and response bounds are checked before buffering,
-and stream limit breaches are model states, not admission errors. -/
+/-- Response and SSE stream bounds. `maxResponseBytes` is the optional observation-only bound,
+unbounded by default: exceeding it stops optional event dispatch and JSON/usage observation while
+lightweight framing and the hard pending-event bound stay active, recording observation
+truncation separately from any breach. `maxPendingEventBytes` is the hard pending-event bound
+checked before buffering. Stream limit breaches are model states, not admission errors. -/
 structure StreamLimits where
   maxResponseBytes : Option Nat := none
   maxPendingEventBytes : Nat := 1048576
@@ -49,14 +51,17 @@ def StreamLimits.exceedsResponseBytes (limits : StreamLimits) (observedBytes : N
 def StreamLimits.exceedsPendingEventBytes (limits : StreamLimits) (observedBytes : Nat) : Bool :=
   observedBytes > limits.maxPendingEventBytes
 
-/-- A response or stream boundary breach observed while forwarding. At a breach the recorded
-observed byte count is `limit + 1`, the first byte that would exceed the bound. -/
+/-- A stream limit breach carrying the first offending byte count (`limit + 1`) and its bound.
+The bounded scanner records `pendingEventBytes` for the hard pending-event limit; exceeding the
+observation-only `maxResponseBytes` budget sets the scanner's observation-truncation fact instead
+of recording a breach. `responseBytes` remains the closed-vocabulary value for an explicit
+response byte bound at `limit + 1`. -/
 inductive LimitBreach where
   | responseBytes (observedBytes limitBytes : Nat)
   | pendingEventBytes (observedBytes limitBytes : Nat)
 deriving DecidableEq, Repr
 
-/-- The breach recorded when response byte `limit + 1` would exceed a response limit. -/
+/-- The breach value for response byte `limit + 1` against a response limit. -/
 def LimitBreach.responseBytesAt (limitBytes : Nat) : LimitBreach :=
   .responseBytes (limitBytes + 1) limitBytes
 

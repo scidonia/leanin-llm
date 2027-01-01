@@ -67,6 +67,9 @@ def checkSseFixture (name : String) (limits : StreamLimits) (stream : ByteArray)
     let snap := sseFinishedSnapshot limits chunks
     ensure (snap == baseSnapshot) s!"{name}: snapshot differs across chunk partitions"
   ensure (baseSnapshot.breach.isNone) s!"{name}: unexpected breach {repr baseSnapshot.breach}"
+  ensure (!baseSnapshot.observationTruncated) s!"{name}: unexpected observation truncation"
+  ensure (baseSnapshot.framedBytes == baseSnapshot.observedBytes)
+    s!"{name}: framed bytes {baseSnapshot.framedBytes} differ from observed {baseSnapshot.observedBytes}"
 
 def checkSseBreach (name : String) (limits : StreamLimits) (chunks : List ByteArray)
     (expectedBreach : LimitBreach) (expectedObserved : Nat) : IO Unit := do
@@ -76,6 +79,9 @@ def checkSseBreach (name : String) (limits : StreamLimits) (chunks : List ByteAr
     s!"{name}: breach {repr snap.breach}, expected {repr (some expectedBreach)}"
   ensure (snap.observedBytes == expectedObserved)
     s!"{name}: observedBytes {snap.observedBytes}, expected {expectedObserved}"
+  ensure (snap.framedBytes == expectedObserved)
+    s!"{name}: framedBytes {snap.framedBytes}, expected {expectedObserved}"
+  ensure (!snap.observationTruncated) s!"{name}: unexpected observation truncation"
 
 def observeRun (limits : StreamLimits) (chunks : List ByteArray) : ObserveSnapshot :=
   let rec go (chunks : List ByteArray) (state : ObserveState) : ObserveSnapshot :=
@@ -149,28 +155,56 @@ def main : IO Unit := do
     (bytesOfList invalidLineBytes) ["ok"]
   checkSseFixture "empty stream" StreamLimits.default "".toUTF8 []
 
-  -- Response byte limits at limit-1, limit, limit+1 and with a huge single chunk.
+  -- Observation-only response limits: the limit itself is admitted, a byte over sets
+  -- observation truncation and stops optional dispatch, while framing and the hard
+  -- pending-event bound stay active.
   let okStream := "data: ok\n\n".toUTF8
   ensure (okStream.size == 10) "fixture byte count"
   let limitsResp (limit : Nat) : StreamLimits :=
     { maxResponseBytes := some limit, maxPendingEventBytes := 1000 }
   let okAtLimit := sseRun (limitsResp 10) [okStream]
+  let okAtLimitSnap :=
+    Llm.DeepSeek.Sse.snapshot (Llm.DeepSeek.Sse.finish okAtLimit.2)
   ensure (sseDatas okAtLimit.1 == ["ok"]) "response limit admits limit bytes"
-  ensure ((Llm.DeepSeek.Sse.snapshot okAtLimit.2).breach == none) "limit itself admitted"
-  checkSseBreach "response limit limit+1" (limitsResp 9) [okStream]
-    (.responseBytes 10 9) 9
-  let eventsAt9 := sseRun (limitsResp 9) [okStream]
-  ensure (eventsAt9.1.isEmpty) "response breach before event dispatch"
-  checkSseBreach "response limit limit-1" (limitsResp 8) [okStream]
-    (.responseBytes 9 8) 8
+  ensure (okAtLimitSnap.breach == none) "limit itself admitted"
+  ensure (okAtLimitSnap.observedBytes == 10) "limit observed bytes"
+  ensure (okAtLimitSnap.framedBytes == 10) "limit framed bytes"
+  ensure (!okAtLimitSnap.observationTruncated) "limit itself truncated observation"
+  let atNine := sseRun (limitsResp 9) [okStream]
+  let atNineSnap := Llm.DeepSeek.Sse.snapshot (Llm.DeepSeek.Sse.finish atNine.2)
+  ensure atNine.1.isEmpty "response observation truncation stops optional event dispatch"
+  ensure (atNineSnap.breach == none) "response limit records no hard breach"
+  ensure (atNineSnap.observedBytes == 9) "response limit observed admits limit bytes"
+  ensure (atNineSnap.framedBytes == okStream.size) "response limit framing continues"
+  ensure atNineSnap.observationTruncated "response limit observationTruncated is false"
+  let atEight := sseRun (limitsResp 8) [okStream]
+  let atEightSnap := Llm.DeepSeek.Sse.snapshot (Llm.DeepSeek.Sse.finish atEight.2)
+  ensure atEight.1.isEmpty "response observation truncation stops optional dispatch at limit-1"
+  ensure (atEightSnap.breach == none) "response limit limit-1 records no hard breach"
+  ensure (atEightSnap.observedBytes == 8) "response limit limit-1 observed bytes"
+  ensure (atEightSnap.framedBytes == okStream.size) "response limit limit-1 framing continues"
+  ensure atEightSnap.observationTruncated "response limit limit-1 observationTruncated is false"
   let huge := bytesOfList (List.replicate 10000 (0x61 : UInt8))
-  checkSseBreach "response huge single chunk" (limitsResp 100) [huge]
-    (.responseBytes 101 100) 100
-  -- Further bytes after a breach are ignored.
+  let hugeRun := sseRun (limitsResp 100) [huge]
+  let hugeSnap := Llm.DeepSeek.Sse.snapshot (Llm.DeepSeek.Sse.finish hugeRun.2)
+  ensure hugeRun.1.isEmpty "huge events empty"
+  ensure (hugeSnap.breach == some (.pendingEventBytes 1001 1000))
+    s!"huge chunk hard breach after observation stop: {repr hugeSnap.breach}"
+  ensure (hugeSnap.observedBytes == 100)
+    s!"huge observedBytes {hugeSnap.observedBytes}, expected 100"
+  ensure (hugeSnap.framedBytes == 1000)
+    s!"huge framedBytes {hugeSnap.framedBytes}, expected 1000"
+  ensure hugeSnap.observationTruncated "huge observationTruncated is false"
+  -- Further bytes after a hard breach are ignored; framing had continued until the breach.
   let (_, breachedState) := sseRun (limitsResp 5) [okStream, huge]
   let breachedSnap := Llm.DeepSeek.Sse.snapshot (Llm.DeepSeek.Sse.finish breachedState)
-  ensure (breachedSnap.breach == some (.responseBytes 6 5)) "breach retained"
-  ensure (breachedSnap.observedBytes == 5) "bytes after breach ignored"
+  ensure (breachedSnap.breach == some (.pendingEventBytes 1001 1000))
+    s!"breach retained: {repr breachedSnap.breach}"
+  ensure (breachedSnap.observedBytes == 5)
+    s!"breach observedBytes {breachedSnap.observedBytes}, expected 5"
+  ensure (breachedSnap.framedBytes == 1010)
+    s!"breach framedBytes {breachedSnap.framedBytes}, expected 1010"
+  ensure breachedSnap.observationTruncated "breach observationTruncated is false"
 
   -- Pending-event limits at limit-1, limit, limit+1.
   let pendingStream := "data: abc\n\n".toUTF8
@@ -253,6 +287,7 @@ def main : IO Unit := do
     ensure (!snap.sawErrorEvent) "clean: no error event"
     ensure (snap.errorEventType == none && snap.errorEventCode == none) "clean: no error fields"
     ensure (!snap.pendingEventAtEnd) "clean: no pending at end"
+    ensure (!snap.observationTruncated) "clean: observation truncated"
     let usage := usageOf snap
     ensure (usage.availability == .complete) "clean: usage complete"
     ensure (usage.input == .known 10) "clean: input"
@@ -379,6 +414,7 @@ def main : IO Unit := do
   ensure (doneSnap.jsonEventCount == 0) "done: done is not json"
   ensure (doneSnap.invalidEventCount == 0) "done: garbage after done not parsed"
   ensure (!doneSnap.pendingEventAtEnd) "done: no pending at end"
+  ensure (!doneSnap.observationTruncated) "done: observation truncated"
   let doneWithGarbage := observeEnd (observeChunk doneLimits observeStart
     (doneEvent ++ "data: not json\n\n" ++ String.ofList (List.replicate 500 'z')).toUTF8)
   ensure (doneWithGarbage.done && doneWithGarbage.invalidEventCount == 0)
@@ -436,17 +472,24 @@ def main : IO Unit := do
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n"
   let afterUsage := "data: {\"error\":{\"code\":\"x\"}}\n\n"
   let usageBytes := usageEvent.toUTF8.size
-  let breachRespLimits : StreamLimits :=
+  let observationLimits : StreamLimits :=
     { maxResponseBytes := some (usageBytes + 1), maxPendingEventBytes := 1000 }
-  let breachRespSnap := observeRun breachRespLimits [(usageEvent ++ afterUsage).toUTF8]
-  ensure (breachRespSnap.usage.availability == .partial) "breach response: usage partial"
-  ensure (breachRespSnap.usage.input == .known 7) "breach response: input retained"
-  ensure (breachRespSnap.usage.output == .known 3) "breach response: output retained"
-  ensure (breachRespSnap.breach == some (.responseBytes (usageBytes + 2) (usageBytes + 1)))
-    s!"breach response: breach {repr breachRespSnap.breach}"
-  ensure (Llm.DeepSeek.classifyCleanEnd breachRespSnap ==
-    .limitBreach (.responseBytes (usageBytes + 2) (usageBytes + 1)))
-    "breach response: classify limit breach"
+  let observationSnap := observeRun observationLimits [(usageEvent ++ afterUsage).toUTF8]
+  ensure (observationSnap.usage.availability == .partial)
+    "observation bound: usage partial"
+  ensure (observationSnap.usage.input == .known 7) "observation bound: input retained"
+  ensure (observationSnap.usage.output == .known 3) "observation bound: output retained"
+  ensure (observationSnap.breach == none)
+    s!"observation bound: breach {repr observationSnap.breach}, expected none"
+  ensure observationSnap.observationTruncated "observation bound: truncation flag is false"
+  ensure (observationSnap.observedBytes == usageBytes + 1)
+    s!"observation bound: observed {observationSnap.observedBytes}, expected {usageBytes + 1}"
+  ensure (observationSnap.usageEventCount == 1)
+    s!"observation bound: usage events {observationSnap.usageEventCount}"
+  ensure (!observationSnap.sawErrorEvent)
+    "observation bound: event after truncation was parsed"
+  ensure (Llm.DeepSeek.classifyCleanEnd observationSnap == .truncated)
+    s!"observation bound: classify {repr (Llm.DeepSeek.classifyCleanEnd observationSnap)}"
   -- Breach classification wins over malformed and error facts.
   let breachAndError := observeRun smallPending
     [(firstModelRecord ++ "data: not json\n\ndata: {\"error\":{}}\n\n" ++

@@ -106,33 +106,66 @@ def main : IO Unit := do
   checkClassified "error then malformed then [DONE]" errorAndMalformedSnapshot
     (.providerError none (some "overloaded"))
 
-  let breachLimits : StreamLimits :=
+  let observationLimits : StreamLimits :=
     { StreamLimits.default with maxResponseBytes := some 3 }
-  let breachSnapshot := observeStream breachLimits "data: ok\n\n"
-  ensure (breachSnapshot.breach == some (.responseBytes 4 3))
-    s!"breach: snapshot.breach {repr breachSnapshot.breach} differs"
-  checkClassified "breach" breachSnapshot (.limitBreach (.responseBytes 4 3))
+  let observationSnapshot := observeStream observationLimits "data: ok\n\n"
+  ensure (observationSnapshot.breach == none)
+    s!"observation bound: snapshot.breach {repr observationSnapshot.breach} differs"
+  ensure observationSnapshot.observationTruncated
+    "observation bound: snapshot.observationTruncated is false"
+  ensure (observationSnapshot.observedBytes == 3)
+    s!"observation bound: observedBytes {observationSnapshot.observedBytes} differs"
+  checkClassified "observation bound" observationSnapshot .truncated
 
-  -- The error event is folded before the breaching limit is applied to the [DONE] chunk so
-  -- that the snapshot carries both an in-band error and a response-byte breach; the breach
-  -- outcome must dominate the provider error.
+  let pendingBreachLimits : StreamLimits :=
+    { StreamLimits.default with maxPendingEventBytes := 4 }
+  let pendingBreachSnapshot := observeStream pendingBreachLimits "data: ok\n\n"
+  ensure (pendingBreachSnapshot.breach == some (.pendingEventBytes 5 4))
+    s!"pending breach: snapshot.breach {repr pendingBreachSnapshot.breach} differs"
+  ensure (!pendingBreachSnapshot.observationTruncated)
+    "pending breach: snapshot.observationTruncated is true"
+  checkClassified "pending breach" pendingBreachSnapshot
+    (.limitBreach (.pendingEventBytes 5 4))
+
+  -- The error event is folded before the limit is applied to the [DONE] chunk so the snapshot
+  -- carries both an in-band error and the later limit state. Observation truncation does not
+  -- dominate the provider error, while a hard pending-event breach does.
   let breachingErrorStream :=
     "data: {\"error\":{\"code\":\"overloaded\"}}\n\ndata: [DONE]\n\n"
   let errorEventChunk := "data: {\"error\":{\"code\":\"overloaded\"}}\n\n"
   let doneChunk := "data: [DONE]\n\n"
   ensure (breachingErrorStream == errorEventChunk ++ doneChunk)
     "breaching error fixture is not the error event plus [DONE]"
+  let observationErrorState :=
+    Llm.DeepSeek.observeChunk observationLimits
+      (Llm.DeepSeek.observeChunk StreamLimits.default Llm.DeepSeek.observeStart
+        errorEventChunk.toUTF8)
+      doneChunk.toUTF8
+  let observationErrorSnapshot := Llm.DeepSeek.observeEnd observationErrorState
+  ensure observationErrorSnapshot.sawErrorEvent
+    "observation error: snapshot.sawErrorEvent is false"
+  ensure (observationErrorSnapshot.breach == none)
+    s!"observation error: snapshot.breach {repr observationErrorSnapshot.breach} differs"
+  ensure observationErrorSnapshot.observationTruncated
+    "observation error: snapshot.observationTruncated is false"
+  ensure observationErrorSnapshot.done
+    "observation error: snapshot.done is false"
+  checkClassified "observation error" observationErrorSnapshot
+    (.providerError none (some "overloaded"))
+
   let breachingErrorState :=
-    Llm.DeepSeek.observeChunk breachLimits
+    Llm.DeepSeek.observeChunk pendingBreachLimits
       (Llm.DeepSeek.observeChunk StreamLimits.default Llm.DeepSeek.observeStart
         errorEventChunk.toUTF8)
       doneChunk.toUTF8
   let breachingErrorSnapshot := Llm.DeepSeek.observeEnd breachingErrorState
   ensure breachingErrorSnapshot.sawErrorEvent
     "breaching error: snapshot.sawErrorEvent is false"
-  ensure (breachingErrorSnapshot.breach == some (.responseBytes 4 3))
+  ensure (breachingErrorSnapshot.breach == some (.pendingEventBytes 5 4))
     s!"breaching error: snapshot.breach {repr breachingErrorSnapshot.breach} differs"
+  ensure (!breachingErrorSnapshot.observationTruncated)
+    "breaching error: snapshot.observationTruncated is true"
   checkClassified "breaching error" breachingErrorSnapshot
-    (.limitBreach (.responseBytes 4 3))
+    (.limitBreach (.pendingEventBytes 5 4))
 
   IO.println "C8d: PASS"

@@ -39,7 +39,9 @@
   `tests/gateway/stream-peer.bun.js`; `tests/gateway/run.sh` generates ephemeral loopback TLS
   certificates in a temporary directory outside the repository, starts the stub on loopback, runs
   `gateway-check` and `gateway-import-closure-check`, and accepts optional scenario or group names
-  (`streaming` selects the ten streaming scenarios; `closure` runs only the closure check).
+  (`streaming` selects the twelve streaming scenarios, including
+  `stream-observation-pending-limit` and `stream-observation-eof-unverified`; `closure` runs
+  only the closure check).
 - Gateway streaming scenarios are deterministic loopback checks: stub scenario selection, body
   gates, held sockets and mid-body resets are driven by files in a temporary sync directory, no
   real provider, network or model is contacted, and configured exchange and handoff deadlines are
@@ -57,8 +59,10 @@
   JSON responses, streaming request bodies (`stream_true.json`, `stream_true_reasoner.json`) and
   synthetic SSE response streams under `tests/gateway/fixtures/responses`
   (`stream_success.sse`, `stream_tool_fragments.sse`, `stream_usage.sse`, `stream_hold.sse`,
-  `stream_limit_pending.sse`, `stream_limit_sibling.sse`), using synthetic bearer/provider
-  credentials, model names and payloads. Runtime TLS certificates and upstream-stub state
-  (scenario selector, sync gates, request records) are created in a temporary directory outside
-  the repository and removed on exit; never commit generated certificates, stub state or real
-  provider responses.
+  `stream_limit_pending.sse`, `stream_limit_sibling.sse`, `stream_limit_observation.sse` (13
+  ASCII bytes `data: 1234567`), `stream_no_completion.sse` (SSE stream without `[DONE]`) and
+  `stream_observation_sibling.sse` (14 ASCII bytes `data: [DONE]\n\n`)), using synthetic
+  bearer/provider credentials, model names and payloads. Runtime TLS certificates and
+  upstream-stub state (scenario selector, sync gates, request records) are created in a
+  temporary directory outside the repository and removed on exit; never commit generated
+  certificates, stub state or real provider responses.

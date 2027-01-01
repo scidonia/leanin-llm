@@ -27,9 +27,18 @@ nix develop "path:$PWD" -c lake build
   LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`. It exposes `Client.new`, `openExchange`, `runFinite`
   and `withExchange` over the core's opaque plan and prepared upstream request, with loopback TLS
   verification, per-exchange cancellation and deadlines, and no HTTP server, gateway or
-  OpenTelemetry dependency. `StreamLimits.maxPendingEventBytes` is a hard stream-exchange limit;
-  `StreamLimits.maxResponseBytes` remains an observation-only bound over continued native delivery
-  and transport body limits stay distinct.
+  OpenTelemetry dependency. `StreamLimits.maxPendingEventBytes` is a hard stream-exchange limit
+  checked before buffering that stays active after optional observation stops.
+  `StreamLimits.maxResponseBytes` is observation-only and defaults to unbounded: exceeding it
+  stops optional event dispatch and JSON/usage observation while native delivery, lightweight
+  framing and the hard pending limit continue; previously observed usage is retained at partial
+  availability and observation truncation is exposed separately as `observationTruncated` on
+  the terminal observation, apart from the terminal exchange outcome. Clean-end classification
+  uses a hard pending-event breach, an in-band provider error or malformed event, verified
+  `[DONE]` completion through framing, or `truncated`, so the observation budget itself never
+  becomes a limit breach. The transport body limits
+  (`ClientConfig.maxResponseBytes` and
+  `ClientConfig.finiteMaxResponseBytes`) stay distinct and enforced.
 - `packages/gateway-leanin/`: the loopback HTTP/1.1 gateway package (`LlmGatewayLeanin`), pinned to
   LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0` (`http-server-leanin`), built outside the root
   default target. It exposes `POST /deepseek/v1/chat/completions` on
@@ -45,26 +54,43 @@ nix develop "path:$PWD" -c lake build
   framing, with only a validated `Content-Type` (`text/event-stream`, or an absent upstream
   content type defaulted to it) and optional bounded `x-request-id`; `Content-Length`,
   `Retry-After`, cookies, redirects, authentication challenges, routing and hop-by-hop headers
-  are never copied. A clean upstream end writes the terminal chunk; a producer failure, limit
-  breach or downstream early close leaves the stream without a fabricated terminal chunk or
-  synthetic protocol event. Every refusal and pre-commit streaming failure returns a bounded
+  are never copied. Clean downstream terminal framing requires the verified-completion outcome:
+  the terminal chunk is written only when the client settles `success` on a clean upstream end
+  with the provider completion marker (`[DONE]`) observed, no hard pending-event breach, no
+  in-band provider error and no malformed event, while a clean upstream HTTP end without the
+  marker (including after the observation budget runs out) records unverified completion as
+  outcome `truncated` and delivery `failed` with no terminal chunk; a hard pending-event limit
+  breach writes only the accepted framed prefix and closes without a terminal chunk, and a
+  producer failure or downstream early close also leaves the stream without a fabricated
+  terminal chunk or synthetic protocol event. Every refusal and
+  pre-commit streaming failure returns a bounded
   sanitised provider-shaped finite error envelope with no streaming commitment and no provider
   body, URL, account detail or credential. No provider call occurs on any refusal, and provider
   credentials are resolved and sent only on the upstream leg.
 - Gateway streaming configuration and records live in `GatewayConfig` and `Delivery`.
-  `streamLimits.maxPendingEventBytes` is a hard stream-exchange limit: the exchange settles
-  promptly on the offending byte, delivers only the valid prefix, retains earlier usage facts and
-  releases upstream once. `streamLimits.maxResponseBytes` is observation-only: a response breach
-  is recorded in the exchange observation while native delivery continues unabridged; the
-  gateway's own `maxResponseBytes` transport bound stays distinct. Each streaming exchange,
-  including a pre-commit streaming failure, invokes `onExchange` exactly once with a payload-free
-  terminal record carrying a local exchange id, the single
-  `Llm.Lifecycle.Observation` from the direct client, `upstreamCompleted` (true only when the
-  client settled success on a clean protocol end) and a separate downstream delivery outcome
-  (`preCommitError`, `notRun`, `delivered`, `closedEarly`, `limitBreach`, `failed`, `deadline`).
-  Upstream completion and downstream delivery are distinguished, usage facts from that single
-  observation are retained on early-close, limit and deadline paths, and no second provider
-  observation or attempt is made.
+  `streamLimits.maxPendingEventBytes` is a hard stream-exchange limit checked before buffering:
+  the exchange settles promptly on the offending byte, delivers only the accepted framed prefix,
+  retains earlier usage facts and releases upstream once; this limit stays active after optional
+  observation stops. `streamLimits.maxResponseBytes` is observation-only, defaults to unbounded
+  (`none`), and exceeding it stops optional event dispatch and JSON/usage observation while
+  native delivery, lightweight framing and the hard pending limit continue; previously observed
+  usage is retained at partial availability and observation truncation is exposed separately as
+  `observation.observationTruncated` on the terminal record, apart from the observation outcome
+  and delivery outcome. The gateway's own `maxResponseBytes` transport bound stays distinct and
+  enforced. Clean downstream terminal framing requires verified provider completion (`[DONE]`): a
+  valid stream with `[DONE]` after the observation budget delivers all bytes with a terminal
+  chunk and outcome `success` with `upstreamCompleted` true; a hard pending-event breach writes
+  only the accepted framed prefix and closes with no terminal chunk; and a clean upstream HTTP
+  end without the provider completion marker after the observation budget runs out records
+  outcome `truncated`, `observationTruncated` true, `upstreamCompleted` false and delivery
+  `failed` with no terminal chunk. Each streaming exchange, including a pre-commit streaming
+  failure, invokes `onExchange` exactly once with a payload-free terminal record carrying a local
+  exchange id, the single `Llm.Lifecycle.Observation` from the direct client,
+  `upstreamCompleted` (true only when the client settled success on verified provider completion)
+  and a separate downstream delivery outcome (`preCommitError`, `notRun`, `delivered`,
+  `closedEarly`, `limitBreach`, `failed`, `deadline`). Upstream completion and downstream delivery
+  are distinguished, usage facts from that single observation are retained on early-close, limit
+  and deadline paths, and no second provider observation or attempt is made.
 - Handler-to-producer handoff is owned per exchange by `Handoff.HandoffOwner`. Before dispatch a
   handler reserves a bounded pending slot (`maxPendingHandoffs`, validated nonzero) and deposits
   the opened exchange under an independent expiry measured from deposit (`handoffDeadlineMs`,
@@ -87,10 +113,11 @@ nix develop "path:$PWD" -c lake build
   (`tests/gateway/upstream-stub.bun.js`) on loopback, drives raw loopback HTTP/1.1 requests
   (including two concurrent streaming connections through `tests/gateway/stream-peer.bun.js`),
   and runs the compiler-resolved import-closure check. Optional scenario or group names focus
-  the run: the `streaming` group runs the ten streaming scenarios (finite/streaming parity, tool
-  fragments, sanitised pre-commit errors, sibling isolation, late claim, pending-event limit,
-  response bound, early close, upstream/downstream distinction and deadline races), and
-  `closure` runs only the closure check.
+  the run: the `streaming` group runs the twelve streaming scenarios (finite/streaming parity,
+  tool fragments, sanitised pre-commit errors, sibling isolation, late claim, pending-event
+  limit, observation pending limit (`stream-observation-pending-limit`), observation clean-EOF
+  unverified completion (`stream-observation-eof-unverified`), response bound, early close,
+  upstream/downstream distinction and deadline races), and `closure` runs only the closure check.
 - `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/gateway`,
   `tests/handoff`). Run one area with
   `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with

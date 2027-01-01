@@ -101,8 +101,14 @@ structure GatewayConfig where
   connectTimeoutMs : Nat := 10000
   /-- Finite drain deadline in milliseconds. -/
   drainDeadlineMs : Nat := 5000
-  /-- Stream observation bounds. `maxPendingEventBytes` is a hard exchange limit in stream mode;
-  `maxResponseBytes` is observation-only. -/
+  /-- Stream observation bounds, independent of this configuration's transport `maxResponseBytes`
+  body bound. `maxPendingEventBytes` is a hard exchange limit in stream mode, checked before
+  buffering and staying active after optional observation stops: a breach writes only the
+  accepted framed prefix and fails without a clean downstream terminator. `maxResponseBytes` is
+  observation-only and defaults to unbounded (`none`): exceeding it stops optional event dispatch
+  and JSON/usage observation while lightweight framing and the hard pending-event limit
+  continue, and observation truncation is exposed separately on the terminal record's
+  observation. Clean downstream terminal framing requires verified provider completion. -/
   streamLimits : Llm.Limits.StreamLimits := {}
   /-- Independent pending-handoff expiry in milliseconds, measured from deposit on the clock. -/
   handoffDeadlineMs : Nat := 5000

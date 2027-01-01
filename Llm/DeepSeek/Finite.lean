@@ -44,6 +44,7 @@ def malformedSnapshot (bytes : ByteArray) : ObserveSnapshot :=
     errorEventType := none
     errorEventCode := none
     pendingEventAtEnd := false
+    observationTruncated := false
   }
 
 private def hasErrorObject (members : List (String × JsonNode)) : Bool :=
@@ -80,6 +81,7 @@ private def snapshotOfMembers (members : List (String × JsonNode))
     errorEventType := errorFields.errorType
     errorEventCode := errorFields.errorCode
     pendingEventAtEnd := false
+    observationTruncated := false
   }
 
 /-- Strictly parse a complete finite response body as a JSON object and return its payload-free

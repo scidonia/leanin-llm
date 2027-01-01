@@ -17,13 +17,15 @@ Nested cache and reasoning counts stay separate from input/output totals, repeat
 replaces rather than sums, and every observed fact is retained on truncation, breach or
 malformed events.
 
-Bound semantics: the scanner records both a pending-event breach (`StreamLimits.maxPendingEventBytes`)
-and a response-byte breach (`StreamLimits.maxResponseBytes`) as model states and stops consuming
-bytes after the first breach. In the client, a pending-event breach is a hard exchange limit
-(settled promptly; only the valid leading prefix before the offending byte is delivered), while a
-response-byte breach is observation-only (raw bytes continue to be delivered and the retained
-breach is promoted at clean end). Both bounds record `limit + 1` as the first offending byte and
-never count that byte in `observedBytes`.
+Bound semantics: the scanner records only a hard pending-event breach
+(`StreamLimits.maxPendingEventBytes`) as a model state and stops consuming bytes after it,
+excluding the offending `limit + 1` byte from `observedBytes` and `framedBytes`. The optional
+`StreamLimits.maxResponseBytes` bound limits observation only: a byte that would exceed it sets
+`observationTruncated` and stops JSON/usage fact accumulation and optional event dispatch, while
+lightweight framing and the hard pending-event limit continue so a later `[DONE]` sentinel is
+still recognized and a later oversized event is still detected. Previously observed facts and
+usage survive truncation, and truncation is exposed on the snapshot separately from `breach` and
+from the terminal outcome.
 -/
 
 namespace Llm.DeepSeek
@@ -116,11 +118,22 @@ private def handleEvent (facts : ObserveFacts) (event : SseEvent) : ObserveFacts
       | .ok _ =>
           { facts1 with invalidEventCount := facts1.invalidEventCount + 1 }
 
+/-- Lightweight event handling once observation is truncated: recognize only the `[DONE]`
+provider completion sentinel without JSON parsing, fact accumulation or event counts. -/
+private def handleFramedEvent (facts : ObserveFacts) (event : SseEvent) : ObserveFacts :=
+  if facts.done then
+    facts
+  else if event.data == "[DONE]" then
+    { facts with done := true }
+  else
+    facts
+
 private def foldOneChunk (limits : StreamLimits) (impl : ObserveStateImpl)
     (chunk : ByteArray) : ObserveStateImpl :=
   let (sse', facts') :=
-    Sse.foldChunk limits impl.sse impl.facts chunk
+    Sse.foldChunkFramed limits impl.sse impl.facts chunk
       (fun facts event => handleEvent facts event)
+      (fun facts event => handleFramedEvent facts event)
   { sse := sse', facts := facts' }
 
 /-- Replay a chunk byte by byte, stopping immediately after the byte that dispatches the
@@ -147,8 +160,10 @@ private def nextChunkState (limits : StreamLimits) (impl : ObserveStateImpl)
     else
       whole
 
-/-- Fold one response chunk into the observer. Events are dispatched through the bounded SSE
-scanner; `[DONE]` sets `done` and stops consuming further events or bytes. -/
+/-- Fold one response chunk into the observer. While observation is active, events are parsed
+and accumulated through the bounded SSE scanner; after observation truncation only lightweight
+framing continues, recognizing `[DONE]` without JSON parsing. `[DONE]` sets `done` and stops
+consuming further events or bytes, and a hard pending-event breach also stops consumption. -/
 def observeChunk (limits : StreamLimits) (state : ObserveState) (chunk : ByteArray) :
     ObserveState :=
   let impl := observeStateImpl state
@@ -158,20 +173,22 @@ def observeChunk (limits : StreamLimits) (state : ObserveState) (chunk : ByteArr
     mkObserveState (nextChunkState limits impl chunk)
 
 /-- The result of folding one chunk into the observer: the updated observer state, the accepted
-leading byte count of the chunk and any limit breach now recorded. On a breach the accepted
-count is the number of bytes strictly before the first offending byte, equal to the increase in
-the scanner's `observedBytes`; the offending byte and every later byte are excluded. With no
-breach the accepted count is the chunk length (or zero when observation was already finished). -/
+leading byte count of the chunk and any hard limit breach now recorded. On a hard breach the
+accepted count is the number of bytes strictly before the first offending byte, equal to the
+increase in the scanner's `framedBytes`; the offending byte and every later byte are excluded.
+With no hard breach the accepted count is the chunk length (or zero when observation was already
+finished). -/
 structure ObserveProgress where
   state : ObserveState
   acceptedBytes : Nat
   breach : Option LimitBreach
 
 /-- Fold one chunk into the observer and report how many leading bytes of the chunk were
-accepted, together with any limit breach reached during the fold. This is the pure progress
+accepted, together with any hard limit breach reached during the fold. This is the pure progress
 projection of `observeChunk`: the returned state equals `observeChunk limits state chunk`, the
-accepted prefix is the bytes strictly before the first offending byte on a breach, and earlier
-usage facts remain retained on the returned state. -/
+accepted prefix is the framed bytes strictly before the first offending byte on a hard breach,
+and earlier usage facts remain retained on the returned state. Observation-only truncation sets
+`observationTruncated` on the returned state without recording a breach. -/
 def observeChunkProgress (limits : StreamLimits) (state : ObserveState)
     (chunk : ByteArray) : ObserveProgress :=
   let impl := observeStateImpl state
@@ -184,13 +201,15 @@ def observeChunkProgress (limits : StreamLimits) (state : ObserveState)
     { state := mkObserveState nextImpl
       acceptedBytes :=
         match after.breach with
-        | some _ => after.observedBytes - before.observedBytes
+        | some _ => after.framedBytes - before.framedBytes
         | none => chunk.size
       breach := after.breach }
 
 /-- End the stream observation: finish the SSE scanner and return every observed fact, with
 usage availability derived from whether usage was observed and the stream ended cleanly with
-`[DONE]` and no breach. -/
+`[DONE]`, no hard breach and no observation truncation. Usage observed before observation
+truncation keeps its counts at `.partial` availability, and truncation is exposed separately
+from `breach` and the terminal outcome. -/
 def observeEnd (state : ObserveState) : ObserveSnapshot :=
   let impl := observeStateImpl state
   let sseFinished := Sse.finish impl.sse
@@ -199,7 +218,8 @@ def observeEnd (state : ObserveState) : ObserveSnapshot :=
   let availability : UsageAvailability :=
     if !facts.usageObserved then
       .unknown
-    else if facts.done && sseSnapshot.breach.isNone then
+    else if facts.done && sseSnapshot.breach.isNone &&
+        !sseSnapshot.observationTruncated then
       .complete
     else
       .partial
@@ -219,11 +239,14 @@ def observeEnd (state : ObserveState) : ObserveSnapshot :=
     errorEventType := facts.errorEventType
     errorEventCode := facts.errorEventCode
     pendingEventAtEnd := sseSnapshot.pendingEventAtEnd
+    observationTruncated := sseSnapshot.observationTruncated
   }
 
-/-- Deterministically classify a clean transport end from the observed facts: a limit breach
-wins, then an in-band provider error (with the recorded code, never a payload), then malformed
-events, then success only when `[DONE]` was observed, otherwise truncation. -/
+/-- Deterministically classify a clean transport end from the observed facts: a hard limit
+breach wins, then an in-band provider error (with the recorded code, never a payload), then
+malformed events, then success only when `[DONE]` was observed (including through lightweight
+framing after observation truncation), otherwise truncation. Observation truncation alone does
+not produce a limit breach or alter the terminal outcome. -/
 def classifyCleanEnd (snapshot : ObserveSnapshot) : Llm.Lifecycle.AttemptOutcome :=
   match snapshot.breach with
   | some breach => .limitBreach breach

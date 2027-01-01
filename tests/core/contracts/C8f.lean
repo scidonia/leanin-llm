@@ -154,7 +154,10 @@ def main : IO Unit := do
     errorSnapshot.eventCount
     errorSnapshot.trailingUsage
     errorSnapshot.observedBytes
+    errorSnapshot.observationTruncated
   ensure (observation == expectedObservation)
     "observation is not exactly the retained provider-neutral fields"
+  ensure (observation.observationTruncated == errorSnapshot.observationTruncated)
+    "observation observationTruncated differs from snapshot"
 
   IO.println "C8f: PASS"
