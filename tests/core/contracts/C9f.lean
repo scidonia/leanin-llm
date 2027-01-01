@@ -210,7 +210,8 @@ def expectedContractNames : List String :=
   ["c1.contract.md", "c2.contract.md", "c3.contract.md", "c4.contract.md",
    "c5.contract.md", "c6.contract.md", "c7.contract.md", "c8.contract.md",
    "c9.contract.md", "c10.contract.md", "c11.contract.md", "c12.contract.md",
-   "c13.contract.md", "c14.contract.md", "c15.contract.md", "c16.contract.md"]
+   "c13.contract.md", "c14.contract.md", "c15.contract.md", "c16.contract.md",
+   "c17.contract.md"]
   ++ ["C1", "C2"].flatMap (fun p =>
       "abcde".toList.map (fun c => p ++ String.ofList [c] ++ ".lean"))
   ++ ["C3"].flatMap (fun p =>
@@ -225,7 +226,7 @@ def expectedContractNames : List String :=
       "abcdefghi".toList.map (fun c => p ++ String.ofList [c] ++ ".lean"))
   ++ ["C10a.lean", "C11a.lean", "C12a.lean", "C12b.lean", "C13a.lean",
       "C14a.lean", "C14b.lean", "C15a.lean", "C16a.lean",
-      "C16b.lean", "C16c.lean", "C16d.lean"]
+      "C16b.lean", "C16c.lean", "C16d.lean", "C17a.lean", "C17b.lean"]
 
 def expectedScenarioNames : List String := [
   "json_check.lean",
@@ -237,7 +238,8 @@ def expectedScenarioNames : List String := [
   "lifecycle_check.lean",
   "fixture_check.lean",
   "provider_wire_check.lean",
-  "openai_chat_check.lean"
+  "openai_chat_check.lean",
+  "openai_stream_check.lean"
 ]
 
 def main : IO Unit := do

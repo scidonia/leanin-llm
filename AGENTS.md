@@ -25,9 +25,9 @@
 - `Llm.lean`, `Llm/`: the pure core (provider-neutral exchange model, provider and wire-protocol
   modules, observation, pricing inputs, errors and lifecycle transitions). It implements DeepSeek
   and OpenAI Chat Completions (OpenAI Chat request admission, deployment planning,
-  provider-prepared upstream request and finite-response classification); OpenAI Responses,
-  Anthropic Messages and Azure remain counterexample-only, no OpenAI streaming observation is
-  implemented, and no OpenAI client or gateway route is added. It imports no LeanIn, HTTP
+  provider-prepared upstream request, finite-response classification and streaming
+  observation); OpenAI Responses, Anthropic Messages and Azure remain counterexample-only, and
+  no OpenAI client or gateway route is added. It imports no LeanIn, HTTP
   transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/gateway-leanin` is the loopback HTTP/1.1 gateway
@@ -123,12 +123,17 @@
 - Provider counterexample fixtures under `tests/fixtures/providers/` are hand-written synthetic
   files grouped by provider convention (`openai_chat/`, `openai_responses/`,
   `anthropic_messages/`, `azure/`): each group holds `options.txt`, `request.json` and a small
-  synthetic `.sse` stream. The pure core check `tests/core/scenarios/provider_wire_check.lean`
-  exercises them through the shared SSE scanner and observer framing, generic upstream
-  assembly and admission refusals, covering named SSE
+  synthetic `.sse` stream; `openai_chat/` also holds the streaming observation fixtures
+  `stream_text_tool_deltas.sse`, `stream_missing_usage.sse` and `stream_usage_zeros.sse`. The
+  pure core check `tests/core/scenarios/provider_wire_check.lean`
+  exercises the counterexample streams through the shared SSE scanner and observer framing,
+  generic upstream assembly and admission refusals, covering named SSE
   events with no unnamed data event, streams without `[DONE]`, completion in named terminal
   events, usage in first/last/intermediate frames, and provider options/deployment/query
-  selection outside the JSON body. They implement no provider route or protocol beyond the
+  selection outside the JSON body. The `openai_chat/` streaming observation fixtures are
+  exercised by `tests/core/scenarios/openai_stream_check.lean` and pinned by contracts `C17a`
+  and `C17b`, and the whole provider fixture corpus is pinned for inventory, encoding and
+  privacy by `C15a`. They implement no provider route or protocol beyond the
   pure-core surfaces; the pure core implements DeepSeek and OpenAI Chat Completions while OpenAI
   Responses, Anthropic Messages and Azure remain counterexample-only, and the direct client and
   gateway remain DeepSeek-only.

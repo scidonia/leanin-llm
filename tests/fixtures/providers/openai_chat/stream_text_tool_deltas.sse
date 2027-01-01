@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-syn-tt-1","object":"chat.completion.chunk","created":0,"model":"gpt-syn-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"syn "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-tt-1","object":"chat.completion.chunk","created":0,"model":"gpt-syn-chat","choices":[{"index":0,"delta":{"content":"text ✓"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-tt-1","object":"chat.completion.chunk","created":0,"model":"gpt-syn-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-syn-tool-1","type":"function","function":{"name":"syn_tool","arguments":"{\"arg\":\""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-tt-1","object":"chat.completion.chunk","created":0,"model":"gpt-syn-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"part\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-tt-1","object":"chat.completion.chunk","created":0,"model":"gpt-syn-chat","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-syn-tt-1","object":"chat.completion.chunk","created":0,"model":"gpt-syn-chat","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
+
+data: [DONE]
+
