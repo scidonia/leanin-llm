@@ -32,8 +32,7 @@
   (`"stream": true`, native SSE over server-owned chunked framing) DeepSeek Chat Completions
   requests with per-exchange handoff ownership and a payload-free observer for streaming
   exchanges and dispatched finite exchange attempts (finite delivery `responseUnconfirmed`);
-  the
-  root core and `packages/client-leanin` keep no HTTP-server or gateway dependency.
+  the root core and `packages/client-leanin` keep no HTTP-server or gateway dependency.
 - `tests/`: executed behavior checks, kept outside the default library target. `tests/gateway`
   holds the gateway checks, their synthetic fixtures, the scripted Bun HTTPS upstream stub
   `tests/gateway/upstream-stub.bun.js` and the raw concurrent streaming peer
