@@ -1,0 +1,6 @@
+provider: openai
+operation: chat_completions
+path: /v1/chat/completions
+query: -
+header: OpenAI-Organization: org-syn-placeholder
+header: OpenAI-Project: proj-syn-placeholder

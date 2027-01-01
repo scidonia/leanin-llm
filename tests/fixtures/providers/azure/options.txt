@@ -1,0 +1,5 @@
+provider: azure
+operation: chat_completions
+path: /openai/deployments/deploy-syn-azure/chat/completions
+query: api-version=2024-syn-01
+header: api-key: placeholder-syn-azure-key

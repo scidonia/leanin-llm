@@ -1,0 +1,6 @@
+provider: openai
+operation: responses
+path: /v1/responses
+query: -
+header: OpenAI-Organization: org-syn-placeholder
+header: OpenAI-Beta: responses-syn-v1
