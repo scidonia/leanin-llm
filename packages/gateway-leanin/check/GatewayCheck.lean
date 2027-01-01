@@ -2219,6 +2219,45 @@ private def readPeerCapture (path : String) : IO (Option ByteArray) := do
       pure none
   catch _ => pure none
 
+private def stallScenarioConfig (ctx : CheckState)
+    (records : IO.Ref (Array Delivery.GatewayExchangeRecord)) : IO GatewayConfig :=
+  makeConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    maxResponseBytes := 65536 * 1024
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    streamLimits := { maxPendingEventBytes := 1024 * 1024, maxResponseBytes := none }
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+
+private def checkStallControlExchange (ctx : CheckState) (port : Nat) (label : String)
+    (records : IO.Ref (Array Delivery.GatewayExchangeRecord))
+    (chatBody streamFixture : ByteArray) (expectedRecords : Nat) : IO Unit := do
+  setScenario ctx "stream-success"
+  let controlBefore ← snapshot ctx
+  let controlResponse ← sendStreamRawAtPort ctx port
+    (rawRequestAtPort ctx port chatBody)
+  assertStreamSuccess ctx (label ++ ".control") controlResponse streamFixture
+    (expectedRequestId? := some "synthetic-request-id-stream")
+  let controlRecorded ← waitForCondition
+    (do pure ((← records.get).size >= expectedRecords)) 400
+  expect ctx (label ++ ".control_recorded") controlRecorded
+  let recordsAfterControl ← records.get
+  expectNat ctx (label ++ ".records_after_control") expectedRecords
+    recordsAfterControl.size
+  match recordsAfterControl.toList.reverse with
+  | controlRecord :: _ =>
+      expect ctx (label ++ ".control_record_delivered")
+        (controlRecord.observation.outcome == .success &&
+          controlRecord.upstreamCompleted && controlRecord.delivery == .delivered)
+  | [] => recordFailure ctx (label ++ ".control_record_missing")
+  expectNat ctx (label ++ ".control_lookup_count") (controlBefore.1 + 1)
+    (← ctx.lookups.get)
+  expectNat ctx (label ++ ".control_upstream_request_count")
+    (controlBefore.2 + 1) (← stubRequestCount ctx)
+  checkUpstreamRequest ctx (label ++ ".control_request")
+    (controlBefore.2 + 1) chatBody "text/event-stream"
+
 private def scenarioCrossLaneCapacity (ctx : CheckState) : IO Unit := do
   ctx.storeMode.set "ok"
   let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
@@ -2564,6 +2603,594 @@ private def scenarioCancelQueuedData (ctx : CheckState) : IO Unit := do
   match stopped with
   | .ok () => pure ()
   | .error error => recordFailure ctx s!"cancel-queued-data.server_outcome: {error}"
+
+private def scenarioStallAfterChunk (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["sac-a-request", "sac-a-first-chunk-sent", "sac-a-release",
+      "sac-b-request", "sac-b-start", "sac-peer-a-prefix", "sac-peer-a-first-chunk",
+      "sac-peer-a-capture", "sac-peer-a-complete", "sac-peer-b-capture",
+      "sac-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let aRequestId := "synthetic-request-id-sac-a"
+  let bRequestId := "synthetic-request-id-sac-b"
+  setScenario ctx "stream-stall-after-chunk"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-after-chunk", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aObserved ← waitForPath (ctx.syncDir ++ "/sac-peer-a-first-chunk") 1200
+  expect ctx "stall-after-chunk.a_first_chunk_observed" aObserved
+  let aStubChunk ← waitForPath (ctx.syncDir ++ "/sac-a-first-chunk-sent") 400
+  expect ctx "stall-after-chunk.a_stub_first_chunk_sent" aStubChunk
+  expectNat ctx "stall-after-chunk.records_while_a_held" 0 (← records.get).size
+  expectNat ctx "stall-after-chunk.active_while_a_held" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  expectNat ctx "stall-after-chunk.in_flight_while_a_held" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  IO.FS.writeFile (ctx.syncDir ++ "/sac-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/sac-peer-b-complete") 2000
+  expect ctx "stall-after-chunk.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-after-chunk.b_recorded_before_a_release" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/sac-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_after_chunk_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-after-chunk.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-after-chunk.b_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/sac-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_after_chunk_a_prefix_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "stall-after-chunk.a_prefix_head_present" parsed.headPresent
+      expectNat ctx "stall-after-chunk.a_prefix_status" 200 parsed.status
+      expect ctx "stall-after-chunk.a_prefix_decoded_nonempty" (!parsed.decoded.isEmpty)
+      expect ctx "stall-after-chunk.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-after-chunk.a_prefix_incomplete" (!parsed.complete)
+      expect ctx "stall-after-chunk.a_prefix_is_fixture_prefix"
+        (isBytePrefix parsed.decoded streamFixture)
+  | none => recordFailure ctx "stall-after-chunk.a_prefix_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-after-chunk.records_before_a_release" 1 recordsHeld.size
+  expect ctx "stall-after-chunk.a_record_absent_before_release"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-after-chunk.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-after-chunk.request_count_before_release" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-after-chunk.lookup_count_before_release" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-after-chunk.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-after-chunk.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  expectEq ctx "stall-after-chunk.a_upstream_peer_closed_while_held" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-after-chunk.a_upstream_stub_ended_while_held" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  IO.FS.writeFile (ctx.syncDir ++ "/sac-a-release") "release\n"
+  let aCompleted ← waitForPath (ctx.syncDir ++ "/sac-peer-a-complete") 2000
+  expect ctx "stall-after-chunk.a_wire_complete_after_release" aCompleted
+  let peerExit ← child.wait
+  expect ctx "stall-after-chunk.peer_exit_zero" (peerExit == 0)
+  match ← readPeerCapture (ctx.syncDir ++ "/sac-peer-a-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_after_chunk_a_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-after-chunk.a" parsed streamFixture
+        (expectedRequestId? := some aRequestId)
+  | none => recordFailure ctx "stall-after-chunk.a_capture_missing"
+  let aRecorded ← waitForCondition (do pure ((← records.get).size >= 2)) 600
+  expect ctx "stall-after-chunk.a_recorded_after_release" aRecorded
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-after-chunk.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-after-chunk.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-after-chunk.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-after-chunk.a_final_delivered_success"
+        (aRecord.observation.outcome == .success && aRecord.upstreamCompleted &&
+          aRecord.delivery == .delivered && aRecord.observation.usage.availability == .complete &&
+          aRecord.observation.usage.input == .known 11 &&
+          aRecord.observation.usage.output == .known 7 &&
+          aRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-after-chunk.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered && bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-after-chunk.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-after-chunk.ab_record_shape"
+  expectEq ctx "stall-after-chunk.a_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-after-chunk.a_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-after-chunk.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-after-chunk.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-after-chunk.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-after-chunk.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-after-chunk.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-after-chunk.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-after-chunk" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-after-chunk.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-after-chunk.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-after-chunk.server_outcome: {error}"
+
+private def scenarioStallWaitingHeaders (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["swh-a-request", "swh-a-release", "swh-b-request", "swh-b-start",
+      "swh-peer-a-prefix", "swh-peer-a-held", "swh-peer-a-capture",
+      "swh-peer-a-complete", "swh-peer-b-capture", "swh-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let aRequestId := "synthetic-request-id-swh-a"
+  let bRequestId := "synthetic-request-id-swh-b"
+  setScenario ctx "stream-stall-waiting-headers"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-waiting-headers", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aHeld ← waitForPath (ctx.syncDir ++ "/swh-peer-a-held") 1200
+  expect ctx "stall-waiting-headers.a_upstream_request_held" aHeld
+  expectNat ctx "stall-waiting-headers.records_while_a_held" 0 (← records.get).size
+  expectNat ctx "stall-waiting-headers.active_while_a_held" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  IO.FS.writeFile (ctx.syncDir ++ "/swh-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/swh-peer-b-complete") 2000
+  expect ctx "stall-waiting-headers.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-waiting-headers.b_recorded_before_a_head_release" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/swh-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_waiting_headers_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-waiting-headers.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-waiting-headers.b_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/swh-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_waiting_headers_a_prefix_size" (toString bytes.size)
+      expectNat ctx "stall-waiting-headers.a_prefix_size" 0 bytes.size
+      expect ctx "stall-waiting-headers.a_prefix_no_head" (!parsed.headPresent)
+      expect ctx "stall-waiting-headers.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-waiting-headers.a_prefix_incomplete" (!parsed.complete)
+  | none => recordFailure ctx "stall-waiting-headers.a_prefix_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-waiting-headers.records_before_a_release" 1 recordsHeld.size
+  expect ctx "stall-waiting-headers.a_record_absent_before_head_release"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-waiting-headers.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-waiting-headers.request_count_before_release" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-waiting-headers.lookup_count_before_release" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-waiting-headers.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-waiting-headers.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  expectEq ctx "stall-waiting-headers.a_upstream_peer_closed_while_held" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-waiting-headers.a_upstream_stub_ended_while_held" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  IO.FS.writeFile (ctx.syncDir ++ "/swh-a-release") "release\n"
+  let aCompleted ← waitForPath (ctx.syncDir ++ "/swh-peer-a-complete") 2000
+  expect ctx "stall-waiting-headers.a_wire_complete_after_release" aCompleted
+  let peerExit ← child.wait
+  expect ctx "stall-waiting-headers.peer_exit_zero" (peerExit == 0)
+  match ← readPeerCapture (ctx.syncDir ++ "/swh-peer-a-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_waiting_headers_a_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-waiting-headers.a" parsed streamFixture
+        (expectedRequestId? := some aRequestId)
+  | none => recordFailure ctx "stall-waiting-headers.a_capture_missing"
+  let aRecorded ← waitForCondition (do pure ((← records.get).size >= 2)) 600
+  expect ctx "stall-waiting-headers.a_recorded_after_release" aRecorded
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-waiting-headers.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-waiting-headers.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-waiting-headers.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-waiting-headers.a_final_delivered_success"
+        (aRecord.observation.outcome == .success && aRecord.upstreamCompleted &&
+          aRecord.delivery == .delivered &&
+          aRecord.observation.usage.availability == .complete &&
+          aRecord.observation.usage.input == .known 11 &&
+          aRecord.observation.usage.output == .known 7 &&
+          aRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-waiting-headers.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered &&
+          bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-waiting-headers.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-waiting-headers.ab_record_shape"
+  expectEq ctx "stall-waiting-headers.a_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-waiting-headers.a_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-waiting-headers.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-waiting-headers.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-waiting-headers.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-waiting-headers.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-waiting-headers.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-waiting-headers.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-waiting-headers" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-waiting-headers.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-waiting-headers.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-waiting-headers.server_outcome: {error}"
+
+private def scenarioStallDownstreamWrites (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["sdw-a-request", "sdw-a-first-chunk-sent", "sdw-a-upstream-backpressured",
+      "sdw-b-request", "sdw-b-start", "sdw-a-close", "sdw-peer-a-prefix",
+      "sdw-peer-a-paused", "sdw-peer-a-closed", "sdw-peer-b-capture",
+      "sdw-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let bRequestId := "synthetic-request-id-sdw-b"
+  setScenario ctx "stream-stall-downstream-writes"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-downstream-writes", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aPaused ← waitForPath (ctx.syncDir ++ "/sdw-peer-a-paused") 1200
+  expect ctx "stall-downstream-writes.a_head_paused" aPaused
+  let aChunkSent ← waitForPath (ctx.syncDir ++ "/sdw-a-first-chunk-sent") 800
+  expect ctx "stall-downstream-writes.a_first_chunk_sent" aChunkSent
+  let backpressureReady ← waitForPath
+    (ctx.syncDir ++ "/sdw-a-upstream-backpressured") 3200
+  expect ctx "stall-downstream-writes.upstream_backpressure_observed" backpressureReady
+  let backpressureText ← readSyncText ctx "sdw-a-upstream-backpressured"
+  expect ctx "stall-downstream-writes.upstream_backpressure_reached"
+    (containsSubstr backpressureText "reached=true")
+  emit "stall_downstream_writes_backpressure_signal"
+    (trimText (String.intercalate ";" (backpressureText.splitOn "\n")))
+  expectNat ctx "stall-downstream-writes.records_while_a_paused" 0
+    (← records.get).size
+  expectNat ctx "stall-downstream-writes.active_while_a_paused" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  expectNat ctx "stall-downstream-writes.in_flight_while_a_paused" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectEq ctx "stall-downstream-writes.a_upstream_peer_closed_while_paused" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  IO.FS.writeFile (ctx.syncDir ++ "/sdw-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/sdw-peer-b-complete") 2000
+  expect ctx "stall-downstream-writes.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-downstream-writes.b_recorded_before_a_close" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/sdw-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_downstream_writes_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-downstream-writes.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-downstream-writes.b_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/sdw-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_downstream_writes_a_prefix_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "stall-downstream-writes.a_prefix_head_present" parsed.headPresent
+      expectNat ctx "stall-downstream-writes.a_prefix_status" 200 parsed.status
+      expect ctx "stall-downstream-writes.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-downstream-writes.a_prefix_incomplete" (!parsed.complete)
+  | none => recordFailure ctx "stall-downstream-writes.a_prefix_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-downstream-writes.records_before_a_close" 1 recordsHeld.size
+  expect ctx "stall-downstream-writes.a_record_absent_before_close"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-downstream-writes.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-downstream-writes.request_count_before_close" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-downstream-writes.lookup_count_before_close" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-downstream-writes.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-downstream-writes.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  IO.FS.writeFile (ctx.syncDir ++ "/sdw-a-close") "close\n"
+  let aClosed ← waitForPath (ctx.syncDir ++ "/sdw-peer-a-closed") 800
+  expect ctx "stall-downstream-writes.a_peer_closed" aClosed
+  let upstreamClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 800
+  expect ctx "stall-downstream-writes.a_upstream_peer_closed" upstreamClosed
+  let aRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner")) 800
+  expect ctx "stall-downstream-writes.a_settled" aRecorded
+  let peerExit ← child.wait
+  expect ctx "stall-downstream-writes.peer_exit_zero" (peerExit == 0)
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-downstream-writes.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-downstream-writes.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-downstream-writes.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-downstream-writes.a_final_cancelled_closed_early"
+        (aRecord.observation.outcome == .cancelled &&
+          aRecord.delivery == .closedEarly && !aRecord.upstreamCompleted)
+      expect ctx "stall-downstream-writes.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered &&
+          bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-downstream-writes.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-downstream-writes.ab_record_shape"
+  expectEq ctx "stall-downstream-writes.a_upstream_stub_ended" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-downstream-writes.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-downstream-writes.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-downstream-writes.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-downstream-writes.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-downstream-writes.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-downstream-writes.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-downstream-writes" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-downstream-writes.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-downstream-writes.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-downstream-writes.server_outcome: {error}"
+
+private def scenarioStallCancelled (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["sca-a-request", "sca-a-first-chunk-sent", "sca-b-request",
+      "sca-b-start", "sca-a-close", "sca-peer-a-prefix",
+      "sca-peer-a-first-chunk", "sca-peer-a-closed", "sca-peer-b-capture",
+      "sca-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let bRequestId := "synthetic-request-id-sca-b"
+  setScenario ctx "stream-stall-cancelled"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-cancelled", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aFirstChunk ← waitForPath (ctx.syncDir ++ "/sca-peer-a-first-chunk") 1200
+  expect ctx "stall-cancelled.a_first_chunk_observed" aFirstChunk
+  let aStubChunk ← waitForPath (ctx.syncDir ++ "/sca-a-first-chunk-sent") 400
+  expect ctx "stall-cancelled.a_stub_first_chunk_sent" aStubChunk
+  expectNat ctx "stall-cancelled.records_while_a_held" 0 (← records.get).size
+  expectNat ctx "stall-cancelled.active_while_a_held" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  expectNat ctx "stall-cancelled.in_flight_while_a_held" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectEq ctx "stall-cancelled.a_upstream_peer_closed_while_held" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-cancelled.a_upstream_stub_ended_while_held" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  match ← readPeerCapture (ctx.syncDir ++ "/sca-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_cancelled_a_prefix_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "stall-cancelled.a_prefix_head_present" parsed.headPresent
+      expectNat ctx "stall-cancelled.a_prefix_status" 200 parsed.status
+      expect ctx "stall-cancelled.a_prefix_decoded_nonempty" (!parsed.decoded.isEmpty)
+      expect ctx "stall-cancelled.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-cancelled.a_prefix_incomplete" (!parsed.complete)
+      expect ctx "stall-cancelled.a_prefix_is_fixture_prefix"
+        (isBytePrefix parsed.decoded streamFixture)
+  | none => recordFailure ctx "stall-cancelled.a_prefix_missing"
+  IO.FS.writeFile (ctx.syncDir ++ "/sca-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/sca-peer-b-complete") 2000
+  expect ctx "stall-cancelled.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-cancelled.b_recorded_before_a_cancel" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/sca-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_cancelled_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-cancelled.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-cancelled.b_capture_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-cancelled.records_before_a_cancel" 1 recordsHeld.size
+  expect ctx "stall-cancelled.a_record_absent_before_cancel"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-cancelled.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-cancelled.request_count_before_cancel" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-cancelled.lookup_count_before_cancel" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-cancelled.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-cancelled.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  IO.FS.writeFile (ctx.syncDir ++ "/sca-a-close") "close\n"
+  let aClosed ← waitForPath (ctx.syncDir ++ "/sca-peer-a-closed") 800
+  expect ctx "stall-cancelled.a_peer_closed" aClosed
+  let upstreamClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 800
+  expect ctx "stall-cancelled.a_upstream_peer_closed" upstreamClosed
+  let aRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner")) 800
+  expect ctx "stall-cancelled.a_settled_after_cancel" aRecorded
+  let peerExit ← child.wait
+  expect ctx "stall-cancelled.peer_exit_zero" (peerExit == 0)
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-cancelled.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-cancelled.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-cancelled.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-cancelled.a_final_cancelled_closed_early"
+        (aRecord.observation.outcome == .cancelled &&
+          aRecord.delivery == .closedEarly && !aRecord.upstreamCompleted)
+      expect ctx "stall-cancelled.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered &&
+          bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-cancelled.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-cancelled.ab_record_shape"
+  expectEq ctx "stall-cancelled.a_upstream_stub_ended" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-cancelled.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-cancelled.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-cancelled.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-cancelled.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-cancelled.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-cancelled.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-cancelled" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-cancelled.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-cancelled.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-cancelled.server_outcome: {error}"
 
 private def scenarioStreamLateClaim (ctx : CheckState) : IO Unit := do
   ctx.storeMode.set "ok"
@@ -4725,6 +5352,10 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "lane-capacity-ownership" => scenarioLaneCapacityOwnership ctx
   | "cross-lane-capacity" => scenarioCrossLaneCapacity ctx
   | "cancel-queued-data" => scenarioCancelQueuedData ctx
+  | "stall-after-chunk" => scenarioStallAfterChunk ctx
+  | "stall-waiting-headers" => scenarioStallWaitingHeaders ctx
+  | "stall-downstream-writes" => scenarioStallDownstreamWrites ctx
+  | "stall-cancelled" => scenarioStallCancelled ctx
   | "bounded-shutdown" => scenarioBoundedShutdown ctx
   | "bounded-shutdown-report" => scenarioBoundedShutdownReport ctx
   | "bounded-shutdown-incomplete" => scenarioBoundedShutdownIncomplete ctx
@@ -4773,7 +5404,8 @@ private def individualScenarios : List String := [
   "capacity",
   "stream-parity", "stream-tool-fragments", "stream-precommit-errors",
   "stream-sibling-isolation", "lane-capacity-ownership", "cross-lane-capacity",
-  "cancel-queued-data", "stream-late-claim",
+  "cancel-queued-data", "stall-after-chunk", "stall-waiting-headers",
+  "stall-downstream-writes", "stall-cancelled", "stream-late-claim",
   "stream-pending-limit", "stream-observation-pending-limit",
   "stream-observation-eof-unverified", "stream-response-bound", "stream-early-close",
   "stream-delivery-distinction", "stream-deadline-races", "owner-expiry",
@@ -4818,8 +5450,9 @@ private def expandScenario (name : String) : List String :=
       "stream-response-bound", "stream-early-close", "stream-delivery-distinction",
       "stream-deadline-races", "owner-expiry"]
   | "runtime" => ["lane-capacity-ownership", "cross-lane-capacity", "cancel-queued-data",
-      "bounded-shutdown", "bounded-shutdown-report", "bounded-shutdown-incomplete",
-      "shutdown-data-capacity"]
+      "stall-after-chunk", "stall-waiting-headers", "stall-downstream-writes",
+      "stall-cancelled", "bounded-shutdown", "bounded-shutdown-report",
+      "bounded-shutdown-incomplete", "shutdown-data-capacity"]
   | "finite" => ["finite-record-success", "finite-record-provider-error",
       "finite-record-timeout", "finite-record-no-dispatch", "finite-record-mixed"]
   | "all" => individualScenarios

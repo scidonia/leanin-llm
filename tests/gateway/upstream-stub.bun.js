@@ -754,6 +754,156 @@ function handleRequest(socket, request) {
     })();
     return;
   }
+  if (scenario === "stream-stall-after-chunk") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "sac-a-request"), "a\n");
+      (async () => {
+        try {
+          if (!sendStreamHead(
+            socket,
+            [
+              ...forbiddenHeaders(),
+              ["X-Request-Id", "synthetic-request-id-sac-a"],
+            ],
+            "text/event-stream",
+          )) return;
+          writeStreamChunk(socket, firstStreamEvent);
+          fs.writeFileSync(path.join(syncDir, "sac-a-first-chunk-sent"), "a\n");
+          const released = await waitForFile("sac-a-release", 15000);
+          if (!released || socket.destroyed) {
+            socket.destroy();
+            return;
+          }
+          writeStreamChunk(socket, streamSuccessSse.subarray(firstStreamEvent.length));
+          endStreamChunks(socket);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    fs.writeFileSync(path.join(syncDir, "sac-b-request"), "b\n");
+    sendStreamFixture(
+      socket,
+      streamSuccessSse,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-request-id-sac-b"],
+      ],
+      [streamSuccessSse.length],
+    );
+    return;
+  }
+  if (scenario === "stream-stall-waiting-headers") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "swh-a-request"), "a\n");
+      (async () => {
+        try {
+          const released = await waitForFile("swh-a-release", 15000);
+          if (!released || socket.destroyed) {
+            socket.destroy();
+            return;
+          }
+          sendStreamFixture(
+            socket,
+            streamSuccessSse,
+            [
+              ...forbiddenHeaders(),
+              ["X-Request-Id", "synthetic-request-id-swh-a"],
+            ],
+            [streamSuccessSse.length],
+          );
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    fs.writeFileSync(path.join(syncDir, "swh-b-request"), "b\n");
+    sendStreamFixture(
+      socket,
+      streamSuccessSse,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-request-id-swh-b"],
+      ],
+      [streamSuccessSse.length],
+    );
+    return;
+  }
+  if (scenario === "stream-stall-downstream-writes") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "sdw-a-request"), "a\n");
+      (async () => {
+        try {
+          if (!sendStreamHead(
+            socket,
+            [
+              ...forbiddenHeaders(),
+              ["X-Request-Id", "synthetic-request-id-sdw-a"],
+            ],
+            "text/event-stream",
+          )) return;
+          writeStreamChunk(socket, firstStreamEvent);
+          fs.writeFileSync(path.join(syncDir, "sdw-a-first-chunk-sent"), "a\n");
+          await sendBackpressureBurst(socket, "sdw-a-upstream-backpressured");
+          await waitSocketClose(socket, 15000);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    fs.writeFileSync(path.join(syncDir, "sdw-b-request"), "b\n");
+    sendStreamFixture(
+      socket,
+      streamSuccessSse,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-request-id-sdw-b"],
+      ],
+      [streamSuccessSse.length],
+    );
+    return;
+  }
+  if (scenario === "stream-stall-cancelled") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "sca-a-request"), "a\n");
+      (async () => {
+        try {
+          if (!sendStreamHead(
+            socket,
+            [
+              ...forbiddenHeaders(),
+              ["X-Request-Id", "synthetic-request-id-sca-a"],
+            ],
+            "text/event-stream",
+          )) return;
+          writeStreamChunk(socket, firstStreamEvent);
+          fs.writeFileSync(path.join(syncDir, "sca-a-first-chunk-sent"), "a\n");
+          await waitSocketClose(socket, 15000);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    fs.writeFileSync(path.join(syncDir, "sca-b-request"), "b\n");
+    sendStreamFixture(
+      socket,
+      streamSuccessSse,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-request-id-sca-b"],
+      ],
+      [streamSuccessSse.length],
+    );
+    return;
+  }
   if (scenario === "stream-lane-capacity") {
     const bodyText = request.body.toString("utf8");
     if (bodyText.includes("deepseek-reasoner")) {

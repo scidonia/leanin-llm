@@ -35,6 +35,31 @@
 //     <syncDir>/cl-b-release and writes B's raw wire bytes to <syncDir>/cl-peer-b-capture.
 //     Signals <syncDir>/sd-peer-b-done, waits for <syncDir>/sd-peer-release-a, resets A and
 //     signals <syncDir>/sd-peer-a-closed.
+//   stall-after-chunk
+//     Opens A (reasoner), waits for A's first decoded chunk, writes that wire prefix to
+//     <syncDir>/sac-peer-a-prefix and signals <syncDir>/sac-peer-a-first-chunk. Waits for
+//     <syncDir>/sac-b-start, opens B (chat), waits for B's completed response, writes B's raw wire bytes to
+//     <syncDir>/sac-peer-b-capture and signals <syncDir>/sac-peer-b-complete. Waits for A's
+//     completed response, writes <syncDir>/sac-peer-a-capture and signals
+//     <syncDir>/sac-peer-a-complete.
+//   stall-waiting-headers
+//     Opens A (reasoner), waits for stub signal <syncDir>/swh-a-request, writes A's current
+//     (empty) wire prefix to <syncDir>/swh-peer-a-prefix and signals
+//     <syncDir>/swh-peer-a-held. Waits for <syncDir>/swh-b-start, opens B (chat), waits for B completion, writes
+//     <syncDir>/swh-peer-b-capture and signals <syncDir>/swh-peer-b-complete. Waits for A
+//     completion, writes <syncDir>/swh-peer-a-capture and signals <syncDir>/swh-peer-a-complete.
+//   stall-downstream-writes
+//     Opens A (reasoner), waits for its streaming response head, pauses socket reads, writes
+//     A's wire prefix to <syncDir>/sdw-peer-a-prefix and signals <syncDir>/sdw-peer-a-paused.
+//     Waits for <syncDir>/sdw-b-start, opens B (chat), waits for B completion, writes
+//     <syncDir>/sdw-peer-b-capture and signals <syncDir>/sdw-peer-b-complete. Waits for
+//     <syncDir>/sdw-a-close, resets A and signals <syncDir>/sdw-peer-a-closed.
+//   stall-cancelled
+//     Opens A (reasoner), waits for A's first decoded chunk, writes that wire prefix to
+//     <syncDir>/sca-peer-a-prefix and signals <syncDir>/sca-peer-a-first-chunk. Waits for
+//     <syncDir>/sca-b-start, opens B (chat), waits for B completion, writes
+//     <syncDir>/sca-peer-b-capture and signals <syncDir>/sca-peer-b-complete. Waits for
+//     <syncDir>/sca-a-close, resets A and signals <syncDir>/sca-peer-a-closed.
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
@@ -46,10 +71,14 @@ const modes = [
   "cancel-queued-data",
   "shutdown-pending",
   "shutdown-data-capacity",
+  "stall-after-chunk",
+  "stall-waiting-headers",
+  "stall-downstream-writes",
+  "stall-cancelled",
 ];
 if (!modes.includes(mode) || !portText || !fixturesDir || !syncDir) {
   console.error(
-    "usage: bun stream-peer.bun.js <sibling|cross-lane-capacity|cancel-queued-data|shutdown-pending|shutdown-data-capacity> <port> <fixturesDir> <syncDir>",
+    "usage: bun stream-peer.bun.js <sibling|cross-lane-capacity|cancel-queued-data|shutdown-pending|shutdown-data-capacity|stall-after-chunk|stall-waiting-headers|stall-downstream-writes|stall-cancelled> <port> <fixturesDir> <syncDir>",
   );
   process.exit(2);
 }
@@ -289,6 +318,116 @@ async function runShutdownDataCapacity() {
   fs.writeFileSync(path.join(syncDir, "sd-peer-a-closed"), "closed\n");
 }
 
+async function waitEnded(state, label, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!state.ended && !state.error) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await Bun.sleep(5);
+  }
+  if (state.error) throw state.error;
+}
+
+async function runStallAfterChunk() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const reasonerBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
+  );
+  const a = openTracked(reasonerBody);
+  const sockA = await a.sock;
+  await waitBuffer(a.sock, a.state, firstChunkComplete, "A first chunk");
+  fs.writeFileSync(path.join(syncDir, "sac-peer-a-prefix"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "sac-peer-a-first-chunk"), "ready\n");
+
+  await waitFile(path.join(syncDir, "sac-b-start"), 10000);
+  const b = openTracked(chatBody);
+  const sockB = await b.sock;
+  await waitEnded(b.state, "B completion");
+  fs.writeFileSync(path.join(syncDir, "sac-peer-b-capture"), Buffer.concat(b.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "sac-peer-b-complete"), "done\n");
+
+  await waitEnded(a.state, "A completion");
+  fs.writeFileSync(path.join(syncDir, "sac-peer-a-capture"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "sac-peer-a-complete"), "done\n");
+  sockA.destroy();
+  sockB.destroy();
+}
+
+async function runStallWaitingHeaders() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const reasonerBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
+  );
+  const a = openTracked(reasonerBody);
+  const sockA = await a.sock;
+  await waitFile(path.join(syncDir, "swh-a-request"), 10000);
+  fs.writeFileSync(path.join(syncDir, "swh-peer-a-prefix"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "swh-peer-a-held"), "held\n");
+
+  await waitFile(path.join(syncDir, "swh-b-start"), 10000);
+  const b = openTracked(chatBody);
+  const sockB = await b.sock;
+  await waitEnded(b.state, "B completion");
+  fs.writeFileSync(path.join(syncDir, "swh-peer-b-capture"), Buffer.concat(b.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "swh-peer-b-complete"), "done\n");
+
+  await waitEnded(a.state, "A completion");
+  fs.writeFileSync(path.join(syncDir, "swh-peer-a-capture"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "swh-peer-a-complete"), "done\n");
+  sockA.destroy();
+  sockB.destroy();
+}
+
+async function runStallDownstreamWrites() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const reasonerBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
+  );
+  const a = openTracked(reasonerBody);
+  const sockA = await a.sock;
+  await waitBuffer(a.sock, a.state, (buffer) => headEnd(buffer) >= 0, "A streaming head");
+  sockA.pause();
+  fs.writeFileSync(path.join(syncDir, "sdw-peer-a-prefix"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "sdw-peer-a-paused"), "paused\n");
+
+  await waitFile(path.join(syncDir, "sdw-b-start"), 10000);
+  const b = openTracked(chatBody);
+  const sockB = await b.sock;
+  await waitEnded(b.state, "B completion");
+  fs.writeFileSync(path.join(syncDir, "sdw-peer-b-capture"), Buffer.concat(b.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "sdw-peer-b-complete"), "done\n");
+
+  await waitFile(path.join(syncDir, "sdw-a-close"), 10000);
+  sockA.on("error", () => {});
+  await resetAndWaitClose(sockA);
+  fs.writeFileSync(path.join(syncDir, "sdw-peer-a-closed"), "closed\n");
+  sockB.destroy();
+}
+
+async function runStallCancelled() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const reasonerBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
+  );
+  const a = openTracked(reasonerBody);
+  const sockA = await a.sock;
+  await waitBuffer(a.sock, a.state, firstChunkComplete, "A first chunk");
+  fs.writeFileSync(path.join(syncDir, "sca-peer-a-prefix"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "sca-peer-a-first-chunk"), "ready\n");
+
+  await waitFile(path.join(syncDir, "sca-b-start"), 10000);
+  const b = openTracked(chatBody);
+  const sockB = await b.sock;
+  await waitEnded(b.state, "B completion");
+  fs.writeFileSync(path.join(syncDir, "sca-peer-b-capture"), Buffer.concat(b.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "sca-peer-b-complete"), "done\n");
+
+  await waitFile(path.join(syncDir, "sca-a-close"), 10000);
+  sockA.on("error", () => {});
+  await resetAndWaitClose(sockA);
+  fs.writeFileSync(path.join(syncDir, "sca-peer-a-closed"), "closed\n");
+  sockB.destroy();
+}
+
 async function runCancelQueuedData() {
   const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
   const reasonerBody = fs.readFileSync(
@@ -327,6 +466,10 @@ try {
   else if (mode === "cross-lane-capacity") await runCrossLaneCapacity();
   else if (mode === "shutdown-pending") await runShutdownPending();
   else if (mode === "shutdown-data-capacity") await runShutdownDataCapacity();
+  else if (mode === "stall-after-chunk") await runStallAfterChunk();
+  else if (mode === "stall-waiting-headers") await runStallWaitingHeaders();
+  else if (mode === "stall-downstream-writes") await runStallDownstreamWrites();
+  else if (mode === "stall-cancelled") await runStallCancelled();
   else await runCancelQueuedData();
   process.exit(0);
 } catch (error) {
