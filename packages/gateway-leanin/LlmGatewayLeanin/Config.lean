@@ -108,7 +108,9 @@ structure GatewayConfig where
   handoffDeadlineMs : Nat := 5000
   /-- Maximum reserved plus pending handoff entries. -/
   maxPendingHandoffs : Nat := 4
-  /-- The payload-free terminal exchange observer, called once per admitted exchange. -/
+  /-- The payload-free terminal exchange observer, called once with the terminal record of each
+  streaming exchange that yields an observation, including streaming pre-commit failures. Finite
+  exchanges are not observed. -/
   onExchange : Delivery.ExchangeObserver := fun _ => pure ()
 
 namespace GatewayConfig

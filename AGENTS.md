@@ -28,14 +28,24 @@
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/gateway-leanin` is the loopback HTTP/1.1 gateway
   package (`LlmGatewayLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`
-  `http-server-leanin` with no OpenTelemetry requirement; the root core and `packages/client-leanin`
-  keep no HTTP-server or gateway dependency.
+  `http-server-leanin` with no OpenTelemetry requirement. It serves finite and streaming
+  (`"stream": true`, native SSE over server-owned chunked framing) DeepSeek Chat Completions
+  requests with per-exchange handoff ownership and a payload-free observer for streaming exchange
+  records; the
+  root core and `packages/client-leanin` keep no HTTP-server or gateway dependency.
 - `tests/`: executed behavior checks, kept outside the default library target. `tests/gateway`
-  holds the gateway checks and their fixtures; `tests/gateway/run.sh` generates ephemeral loopback
-  TLS certificates in a temporary directory outside the repository, starts the scripted Bun HTTPS
-  upstream stub `tests/gateway/upstream-stub.bun.js` on loopback, runs `gateway-check` and
-  `gateway-import-closure-check`, and accepts optional scenario or group names (`closure` runs only
-  the closure check).
+  holds the gateway checks, their synthetic fixtures, the scripted Bun HTTPS upstream stub
+  `tests/gateway/upstream-stub.bun.js` and the raw concurrent streaming peer
+  `tests/gateway/stream-peer.bun.js`; `tests/gateway/run.sh` generates ephemeral loopback TLS
+  certificates in a temporary directory outside the repository, starts the stub on loopback, runs
+  `gateway-check` and `gateway-import-closure-check`, and accepts optional scenario or group names
+  (`streaming` selects the ten streaming scenarios; `closure` runs only the closure check).
+- Gateway streaming scenarios are deterministic loopback checks: stub scenario selection, body
+  gates, held sockets and mid-body resets are driven by files in a temporary sync directory, no
+  real provider, network or model is contacted, and configured exchange and handoff deadlines are
+  short test values with bounded observation waits rather than wall-clock correctness thresholds.
+  Absence assertions for terminal chunks, forbidden headers and provider markers carry affirmative
+  detector controls in the same run.
 
 ## Fixtures
 
@@ -43,7 +53,12 @@
   names and payloads.
 - Never commit a credential, token, connection string, full provider URL, customer payload or
   captured exchange carrying any of them.
-- Gateway fixtures are synthetic request and response JSON files under `tests/gateway/fixtures`,
-  using synthetic bearer/provider credentials, model names and payloads. Runtime TLS certificates
-  and upstream-stub state are created in a temporary directory outside the repository and removed
-  on exit; never commit generated certificates, stub state or real provider responses.
+- Gateway fixtures are synthetic request and response data under `tests/gateway/fixtures`: finite
+  JSON responses, streaming request bodies (`stream_true.json`, `stream_true_reasoner.json`) and
+  synthetic SSE response streams under `tests/gateway/fixtures/responses`
+  (`stream_success.sse`, `stream_tool_fragments.sse`, `stream_usage.sse`, `stream_hold.sse`,
+  `stream_limit_pending.sse`, `stream_limit_sibling.sse`), using synthetic bearer/provider
+  credentials, model names and payloads. Runtime TLS certificates and upstream-stub state
+  (scenario selector, sync gates, request records) are created in a temporary directory outside
+  the repository and removed on exit; never commit generated certificates, stub state or real
+  provider responses.

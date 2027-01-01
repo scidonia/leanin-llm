@@ -4,7 +4,7 @@ import Llm.Lifecycle
 /-!
 # `LlmGatewayLeanin.Delivery`
 
-The payload-free terminal record of one admitted gateway exchange. The record carries the local
+The payload-free terminal record of one admitted streaming gateway exchange. The record carries the local
 gateway exchange id, the single `Llm.Lifecycle.Observation` produced by the direct client, whether
 the upstream exchange completed cleanly, and the downstream delivery outcome. It carries no
 request or response body, header, URL or credential.
@@ -32,7 +32,7 @@ inductive DeliveryOutcome where
   | deadline
 deriving DecidableEq, Repr
 
-/-- The single payload-free terminal record of one admitted exchange. -/
+/-- The single payload-free terminal record of one observed streaming exchange. -/
 structure GatewayExchangeRecord where
   /-- The local gateway exchange id, unique per outbound submission. -/
   exchangeId : Nat
@@ -44,7 +44,8 @@ structure GatewayExchangeRecord where
   delivery : DeliveryOutcome
 deriving DecidableEq, Repr
 
-/-- The observer callback invoked once with each exchange's terminal record. -/
+/-- The observer callback invoked once with the terminal record of each streaming exchange that
+  yields an observation. -/
 abbrev ExchangeObserver := GatewayExchangeRecord → IO Unit
 
 end Delivery
