@@ -1,0 +1,1 @@
+{"model":"deepseek-chat","messages":[{"role":"user","content":"routing marker"}],"base_url":"https://evil.example.test","provider":"other"}

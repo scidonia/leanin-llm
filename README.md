@@ -30,8 +30,31 @@ nix develop "path:$PWD" -c lake build
   OpenTelemetry dependency. `StreamLimits.maxPendingEventBytes` is a hard stream-exchange limit;
   `StreamLimits.maxResponseBytes` remains an observation-only bound over continued native delivery
   and transport body limits stay distinct.
-- `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/handoff`). Run one area with
+- `packages/gateway-leanin/`: the loopback HTTP/1.1 gateway package (`LlmGatewayLeanin`), pinned to
+  LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0` (`http-server-leanin`), built outside the root
+  default target. It exposes `POST /deepseek/v1/chat/completions` on
+  `http://127.0.0.1:<port>`: static bearer authentication before any body byte, an allowlisted
+  ingress header set and media type, a bounded native request body preserved byte-for-byte,
+  strict core admission and one explicit deployment whose requested and upstream models match, and
+  one finite direct-client exchange. Success relays the native finite response bytes with only
+  positive-allowlisted headers (`Content-Type` and optional bounded `x-request-id`); provider
+  error responses preserve a safe upstream status other than 401/403 and may also relay optional
+  `x-request-id` and eligible-status (`429`/`503`) `Retry-After`. Every refusal and upstream failure
+  returns a bounded sanitised provider-shaped error. No provider call occurs on any refusal, and
+  provider credentials are resolved and sent only on the upstream leg. The route is finite-only:
+  streaming SSE, handler-to-producer handoff ownership and pre-head downstream disconnect detection
+  are not implemented or advertised; reads and exchanges are bounded by the configured read and
+  exchange deadlines. The root `Llm` core and `packages/client-leanin` keep no HTTP-server or
+  gateway dependency.
+- `tests/gateway/`: the gateway executed check area: `tests/gateway/run.sh` builds the gateway
+  package's check executables, generates ephemeral loopback TLS certificates in a temporary
+  directory outside the repository, starts the scripted Bun HTTPS upstream stub, drives raw
+  loopback HTTP/1.1 requests, and runs the compiler-resolved import-closure check. Optional
+  scenario or group names focus the run; `closure` runs only the closure check.
+- `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/gateway`,
+  `tests/handoff`). Run one area with
   `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with
-  `nix develop "path:$PWD" -c bash tests/gate/run.sh`.
+  `nix develop "path:$PWD" -c bash tests/gate/run.sh`. The gateway area runs with
+  `nix develop "path:$PWD" -c bash tests/gateway/run.sh`.
 - `tests/gate/run.sh`: builds the root library and runs each discovered `tests/*/run.sh` area
   except itself.

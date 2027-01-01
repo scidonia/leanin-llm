@@ -1,0 +1,153 @@
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
+import Llm.Deployment
+import Llm.DeepSeek.Plan
+import Llm.Limits
+import LlmClientLeanin.Config
+import LlmGatewayLeanin.Error
+
+/-!
+# `LlmGatewayLeanin.Config`
+
+The immutable gateway configuration: the static ingress bearer verifier, the validated deployment
+registry, the request and exchange bounds, and the provider credential lookup. Duplicate
+deployment keys are refused at construction by the core registry, before any route is started.
+The bearer secret is held in an opaque value and never projected into a `Repr`, error or response.
+-/
+
+namespace LlmGatewayLeanin
+
+/-- The exact ingress path of the DeepSeek Chat Completions route. -/
+def chatCompletionsPath : String := "/deepseek/v1/chat/completions"
+
+private structure StaticBearerImpl where
+  secretBytes : ByteArray
+
+/-- The opaque static bearer secret. It cannot be constructed, projected or printed outside this
+module; `verifyHeaderValue` is the only equality check. -/
+@[irreducible] def StaticBearer : Type := StaticBearerImpl
+
+private def mkStaticBearer (bytes : ByteArray) : StaticBearer := by
+  unfold StaticBearer
+  exact { secretBytes := bytes }
+
+private def staticBearerImpl (bearer : StaticBearer) : StaticBearerImpl := by
+  unfold StaticBearer at bearer
+  exact bearer
+
+private def isVisibleAsciiChar (c : Char) : Bool :=
+  let n := c.toNat
+  33 ≤ n && n ≤ 126
+
+namespace StaticBearer
+
+/-- Validate a static bearer secret: non-empty, bounded, visible ASCII only. -/
+def ofString (secret : String) : Except GatewayError StaticBearer :=
+  if secret.isEmpty || secret.length > 4096 || !secret.toList.all isVisibleAsciiChar then
+    .error (.invalidRequest (some "bearer"))
+  else
+    .ok (mkStaticBearer secret.toUTF8)
+
+private def constantTimeEqBytes (a b : ByteArray) : Bool := Id.run do
+  let maxLen := max a.size b.size
+  let mut difference : Nat := if a.size == b.size then 0 else 1
+  for i in [0:maxLen] do
+    let x := if i < a.size then (a.get! i).toNat else 0
+    let y := if i < b.size then (b.get! i).toNat else 0
+    difference := difference ||| (x ^^^ y)
+  return difference == 0
+
+/-- Constant-time verification of a complete `Authorization` header value against this static
+bearer secret. The expected value is exactly `Bearer <secret>`; any absent, malformed, duplicate
+or wrong header is refused by the caller before this check and this check itself accepts only the
+exact value. -/
+def verifyHeaderValue (bearer : StaticBearer) (headerValue : String) : Bool :=
+  let expected := "Bearer ".toUTF8 ++ (staticBearerImpl bearer).secretBytes
+  constantTimeEqBytes headerValue.toUTF8 expected
+
+end StaticBearer
+
+/-- The immutable gateway configuration. Every field is a pure value except the provider
+credential lookup function, which runs only at exchange dispatch. -/
+structure GatewayConfig where
+  /-- The validated deployment registry; built once and immutable for the server's lifetime. -/
+  deployments : Llm.Deployment.DeploymentRegistry
+  /-- The static ingress bearer verifier. -/
+  bearer : StaticBearer
+  /-- Request admission bounds; `maxBodyBytes` also bounds the ingress body accumulation. -/
+  requestLimits : Llm.Limits.RequestLimits := {}
+  /-- Transport bound on the finite upstream response body. -/
+  maxResponseBytes : Nat := 1048576
+  /-- Bounded in-flight exchange permits. -/
+  maxInFlight : Nat := 4
+  /-- Absolute exchange budget including connect, TLS, head and body, in milliseconds. -/
+  exchangeDeadlineMs : Nat := 30000
+  /-- Per-read deadline for connection reads, in milliseconds. -/
+  readDeadlineMs : Nat := 30000
+  /-- The provider credential lookup, consulted only at dispatch after authentication, admission,
+  deployment selection and permit reservation. -/
+  credentialStore : Llm.Deployment.CredentialRef →
+    IO (Except LlmClientLeanin.CredentialError Llm.DeepSeek.Credential)
+  /-- The caller's runtime hooks. -/
+  hooks : LeanIn.Runtime.Hooks
+  /-- The caller's clock used for exchange deadlines. -/
+  clock : LeanIn.Runtime.Clock
+  /-- Optional additional PEM CA file for loopback TLS verification. -/
+  caFile : Option String := none
+  /-- Optional TLS server-name override. -/
+  serverName : Option String := none
+  /-- Total connect budget in milliseconds. -/
+  connectTimeoutMs : Nat := 10000
+  /-- Finite drain deadline in milliseconds. -/
+  drainDeadlineMs : Nat := 5000
+
+namespace GatewayConfig
+
+/-- Build a gateway configuration from trusted deployment entries, refusing duplicate
+`(provider, operation, requestedModel)` keys and invalid configuration before any route starts.
+The returned error's core kind names `duplicateDeployment` when the registry rejects a duplicate. -/
+def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer)
+    (credentialStore : Llm.Deployment.CredentialRef →
+      IO (Except LlmClientLeanin.CredentialError Llm.DeepSeek.Credential))
+    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (requestLimits : Llm.Limits.RequestLimits := {})
+    (maxResponseBytes : Nat := 1048576)
+    (maxInFlight : Nat := 4)
+    (exchangeDeadlineMs : Nat := 30000)
+    (readDeadlineMs : Nat := 30000)
+    (caFile : Option String := none)
+    (serverName : Option String := none)
+    (connectTimeoutMs : Nat := 10000)
+    (drainDeadlineMs : Nat := 5000) :
+    Except GatewayError GatewayConfig := do
+  let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
+    | .ok registry => pure registry
+    | .error error => throw (.core error)
+  if maxInFlight == 0 then
+    throw (.invalidRequest (some "maxInFlight"))
+  if maxResponseBytes == 0 then
+    throw (.invalidRequest (some "maxResponseBytes"))
+  if exchangeDeadlineMs == 0 then
+    throw (.invalidRequest (some "exchangeDeadlineMs"))
+  if readDeadlineMs == 0 then
+    throw (.invalidRequest (some "readDeadlineMs"))
+  pure {
+    deployments := registry
+    bearer := bearer
+    requestLimits := requestLimits
+    maxResponseBytes := maxResponseBytes
+    maxInFlight := maxInFlight
+    exchangeDeadlineMs := exchangeDeadlineMs
+    readDeadlineMs := readDeadlineMs
+    credentialStore := credentialStore
+    hooks := hooks
+    clock := clock
+    caFile := caFile
+    serverName := serverName
+    connectTimeoutMs := connectTimeoutMs
+    drainDeadlineMs := drainDeadlineMs
+  }
+
+end GatewayConfig
+
+end LlmGatewayLeanin
