@@ -35,8 +35,10 @@ gateway is built.
 - Gateway pre-response head disconnect observation is not available from the pinned HTTP server
   handler surface; the gateway path defers that acceptance row and bounds the head wait with an
   explicit timeout. A small experiment validates the single-request handler-to-producer ownership
-  handoff and the committed-stream failure framing rule before gateway work expands; concurrent
-  handoff stays deferred because the pinned route callback has no exchange identity.
+  handoff and the committed-stream failure framing rule before gateway work expands; because the
+  pinned route callback has no exchange identity, the experiment's shared sweep is
+  single-request-only. The gateway owns each exchange with an independently expiring
+  pending-handoff entry and keeps that callback a no-op.
 - The first path pins LeanIn v0.37.0, sc-http-lean v0.37.0, transitive sc-tls v0.9.0, and optional
   leanin-otel-api v0.4.0. Compatibility is confirmed by independent package builds and matching
   materialized manifests.
@@ -67,10 +69,10 @@ gateway is built.
   exchange owner that reaps an abandoned exchange when the head write fails for a single-request
   exchange, and records on the wire that normal producer return auto-ends a stream while a
   committed producer failure omits the chunk terminator with a sibling still served. The pinned
-  route callback has no exchange identity, so the shared sweep is single-request-only; concurrent
-  handoff is deferred, no isolated concurrent reclamation is claimed, and the shared sweep is not
-  used for concurrent gateway requests. It also records a draft upstream request for request-scoped
-  pre-head cancellation.
+  route callback has no exchange identity, so the experiment's shared sweep is single-request-only;
+  no isolated concurrent reclamation is claimed for that sweep. The gateway instead owns each
+  exchange with an independently expiring pending-handoff entry and keeps the callback a no-op. It
+  also records a draft upstream request for request-scoped pre-head cancellation.
 
 M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
 
@@ -172,7 +174,7 @@ M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
     {
       "id": "M2",
       "title": "Handoff ownership and committed-framing experiment",
-      "outcome": "A pinned-server experiment demonstrates a bounded claim-once handler-to-producer exchange owner that reaps an abandoned exchange when the head write fails for a single-request exchange with no orphan task or leaked permit and one terminal record, records on the wire that normal producer return auto-ends a stream while a committed producer failure omits the chunk terminator and leaves a sibling connection serving, and includes a draft upstream request for request-scoped pre-head cancellation with H1 half-close and pipelining semantics. The pinned route callback has no exchange identity, so the shared sweep is single-request-only; concurrent handoff is deferred, no isolated concurrent reclamation is claimed, and the shared sweep must not be used for concurrent gateway requests.",
+      "outcome": "A pinned-server experiment demonstrates a bounded claim-once handler-to-producer exchange owner that reaps an abandoned exchange when the head write fails for a single-request exchange with no orphan task or leaked permit and one terminal record, records on the wire that normal producer return auto-ends a stream while a committed producer failure omits the chunk terminator and leaves a sibling connection serving, and includes a draft upstream request for request-scoped pre-head cancellation with H1 half-close and pipelining semantics. The pinned route callback has no exchange identity, so the experiment's shared sweep is single-request-only and no isolated concurrent reclamation is claimed for that sweep; the gateway owns each exchange with an independently expiring pending-handoff entry and keeps the callback a no-op.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/handoff-experiment/",
@@ -181,7 +183,7 @@ M0 and M2 run concurrently; M1 starts after M0 lands because it consumes CORE1.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "the experiment check forces a head write failure after a valid upstream head and shows the handoff owner reaps the exchange once with no orphan task or leaked permit and one terminal record for a single-request exchange, while a two-claim check makes the shared sweep's single-request-only limitation observable and keeps concurrent handoff deferred",
+        "the experiment check forces a head write failure after a valid upstream head and shows the handoff owner reaps the exchange once with no orphan task or leaked permit and one terminal record for a single-request exchange, while a two-claim check makes the shared sweep's single-request-only limitation observable",
         "the raw-wire check proves normal producer return produces clean terminal framing, while a committed producer failure leaves no chunk terminator and a sibling connection still serves",
         "the draft upstream request describes request-scoped pre-head cancellation and what is observable versus bounded by timeout",
         "each contract is pinned per the build-first-review workflow"

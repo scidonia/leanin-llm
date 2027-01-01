@@ -1,0 +1,1 @@
+{"model":"deepseek-chat","stream":false,"messages":[{"role":"user","content":"Synthetic extension request."}],"x_synthetic_trace":{"id":"trace-syn-1","tags":["inert","extension"]},"temperature":0.25}

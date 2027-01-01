@@ -1,0 +1,11 @@
+: synthetic tool stream comment
+data: {"id":"chatcmpl-syn-tool-1","object":"chat.completion.chunk","created":1700000103,"model":"deepseek-chat","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_syn_1","type":"function","function":{"name":"synthetic_tool","arguments":"{\"q\":\""}}]},"finish_reason":null}]}
+
+: mid-stream comment
+data: {"id":"chatcmpl-syn-tool-1","object":"chat.completion.chunk","created":1700000103,"model":"deepseek-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"synthetic\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-tool-1","object":"chat.completion.chunk","created":1700000103,"model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+data: "usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}
+
+data: [DONE]
+

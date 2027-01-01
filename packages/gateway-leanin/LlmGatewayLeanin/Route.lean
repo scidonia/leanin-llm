@@ -1,0 +1,503 @@
+import Http
+import Http.Server
+import HttpServerLeanin
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
+import LeanIn.Task.Basic
+import Llm.Lifecycle
+import Llm.Request
+import Llm.Deployment
+import LlmGatewayLeanin.Config
+import LlmGatewayLeanin.Error
+import LlmGatewayLeanin.Delivery
+import LlmGatewayLeanin.Handoff
+import LlmGatewayLeanin.Headers
+import LlmGatewayLeanin.Body
+import LlmGatewayLeanin.Policy
+import LlmGatewayLeanin.Exchange
+
+/-!
+# `LlmGatewayLeanin.Route`
+
+The pinned loopback HTTP/1.1 route `POST /deepseek/v1/chat/completions`. The handler checks the
+HTTP version, method, exact target, ingress headers and static bearer before pulling any body
+byte; it then accumulates the body within the configured bound, admits and plans the native
+request through the pure core, and serves the planned mode.
+
+A finite plan performs one bounded finite exchange through the direct client and returns a finite
+response plan. A streaming plan starts its absolute exchange budget before permit queueing,
+reserves a permit and a bounded pending-handoff slot before credential lookup or provider
+dispatch, awaits the upstream head through the direct client within that budget, and returns the
+pinned server's `.streaming` plan with the positive response header allowlist and server-owned
+chunked framing. A pre-commit failure returns the same closed sanitised provider-shaped finite
+error as the finite route with no streaming commitment. On a `200` streaming head the opened
+exchange is deposited in the per-exchange `Handoff` owner; the producer claims it once, forwards
+each native upstream chunk unchanged to the response sink, calls `sink.end` on a clean upstream
+end, and throws on any failure so the pinned contained failure path closes without a synthetic
+terminal chunk. The pinned `onBodyFailure` stays a no-op because it carries no exchange identity;
+each pending handoff expires independently.
+-/
+
+namespace LlmGatewayLeanin
+
+namespace Route
+
+private structure RouteContext where
+  config : GatewayConfig
+  runner : Exchange.Runner
+
+private def errorPlanWithHeaders (error : GatewayError)
+    (upstreamHeaders? : Option (List (String × String))) : HttpServerLeanin.ResponsePlan :=
+  let response := Error.toResponse error
+  let bodyBytes := response.body.toUTF8
+  let headers :=
+    match upstreamHeaders? with
+    | some upstreamHeaders =>
+        Headers.errorResponseHeadersWithStatus response.status upstreamHeaders
+    | none => Headers.errorResponseHeaders
+  .finite {
+    version := Http.Version.http11
+    status := { code := response.status }
+    headers := headers
+    body := some (Http.BodySource.ofBytes bodyBytes)
+  }
+
+private def errorPlan (error : GatewayError) : HttpServerLeanin.ResponsePlan :=
+  errorPlanWithHeaders error none
+
+private def successPlan (result : LlmClientLeanin.FiniteResult) : HttpServerLeanin.ResponsePlan :=
+  .finite {
+    version := Http.Version.http11
+    status := { code := 200 }
+    headers := Headers.responseHeaders result.head.headers
+    body := some (Http.BodySource.ofBytes result.body)
+  }
+
+private def resultPlan
+    (result : Except GatewayError LlmClientLeanin.FiniteResult) :
+    HttpServerLeanin.ResponsePlan :=
+  match result with
+  | .error error => errorPlan error
+  | .ok finite =>
+      match Exchange.mapFiniteResult finite with
+      | .ok accepted => successPlan accepted
+      | .error error => errorPlanWithHeaders error (some finite.head.headers)
+
+private def contentTypeValues (headers : List (String × String)) : List String :=
+  headers.filterMap fun (name, value) =>
+    if name.toLower == "content-type" then some value else none
+
+/-- Whether a `200` upstream head is safe to commit as a streaming response: no `Content-Type`
+defaults to `text/event-stream`; a present value must be exactly one safe `text/event-stream`
+media type with valid parameters. -/
+private def isValidStreamHead (headers : List (String × String)) : Bool :=
+  match contentTypeValues headers with
+  | [] => true
+  | [value] => Headers.isEventStreamMediaType value
+  | _ => false
+
+private def providerErrorForStatus (status : Nat) (body : ByteArray) : GatewayError :=
+  if status == 401 || status == 403 then
+    .upstreamCredentialFailed
+  else if Exchange.isSafeProviderStatus status then
+    let code :=
+      match Llm.DeepSeek.parseFiniteSnapshot body with
+      | .ok snapshot =>
+          Llm.DeepSeek.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
+      | .error _ => none
+    .upstreamProviderError status (GatewayError.safeProviderCode code)
+  else
+    .upstreamFailed
+
+private def mapHeadStatusError (status : Nat) (body : ByteArray)
+    (observation? : Option Llm.Lifecycle.Observation) : GatewayError :=
+  match observation? with
+  | some observation =>
+      match observation.outcome with
+      | .deadline => .upstreamDeadlineExceeded
+      | .providerError (some observedStatus) _ => providerErrorForStatus observedStatus body
+      | .providerError none _ => providerErrorForStatus status body
+      | _ => .upstreamFailed
+  | none => providerErrorForStatus status body
+
+private def mapNonSse200Error (observation? : Option Llm.Lifecycle.Observation) : GatewayError :=
+  match observation? with
+  | some observation =>
+      match observation.outcome with
+      | .deadline => .upstreamDeadlineExceeded
+      | _ => .upstreamFailed
+  | none => .upstreamFailed
+
+private partial def drainStreamPinned (runner : Exchange.Runner)
+    (handle : LlmClientLeanin.ExchangeHandle) (limit : Nat) (acc : ByteArray) :
+    LeanIn.Runtime.Pinned ByteArray := do
+  match ← Exchange.Runner.next runner handle with
+  | .ok (some bytes) =>
+      let acc' := acc ++ bytes
+      if acc'.size > limit then
+        Exchange.Runner.cancel runner handle
+        pure acc'
+      else
+        drainStreamPinned runner handle limit acc'
+  | _ => pure acc
+
+private def deliveryOfTerminalOutcome : Llm.Lifecycle.AttemptOutcome → Delivery.DeliveryOutcome
+  | .limitBreach breach => .limitBreach breach
+  | .deadline => .deadline
+  | .cancelled => .closedEarly
+  | _ => .failed
+
+private def deliveryOnDownstreamStop (observation : Llm.Lifecycle.Observation) :
+    Delivery.DeliveryOutcome :=
+  match observation.outcome with
+  | .success => .closedEarly
+  | .limitBreach breach => .limitBreach breach
+  | .deadline => .deadline
+  | .cancelled => .closedEarly
+  | _ => .failed
+
+private def cleanWatcher (watcher : LeanIn.Runtime.PinnedTask Unit) : LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.Pinned.handle
+    (do
+      LeanIn.Runtime.Pinned.cancel watcher LeanIn.Runtime.Pinned.cancelledError
+      let _ ← LeanIn.Runtime.Pinned.await watcher
+      pure ())
+    (fun _ => pure ())
+
+private partial def deliverClaimed (runner : Exchange.Runner) (entry : Handoff.Entry)
+    (sink : HttpServerLeanin.ResponseSink) : LeanIn.Runtime.Pinned Unit := do
+  let finalized ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+  let ending ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+  let watcher ← LeanIn.Runtime.Pinned.spawn do
+    let _ ← sink.waitClosed
+    let isEnding ← LeanIn.Runtime.Pinned.handle
+      (LeanIn.Runtime.Pinned.liftIO ending.get) (fun _ => pure true)
+    if !isEnding then
+      Exchange.Runner.recoverClaimed runner entry deliveryOnDownstreamStop
+    pure ()
+  let finishAndThrow (observation : Llm.Lifecycle.Observation)
+      (delivery : Delivery.DeliveryOutcome) (message : String) :
+      LeanIn.Runtime.Pinned Unit := do
+    LeanIn.Runtime.Pinned.liftIO
+      (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId observation delivery)
+    LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+    throw (.userError message)
+  let rec loop : LeanIn.Runtime.Pinned Unit := do
+    match ← sink.status with
+    | .closed =>
+        Exchange.Runner.cancel runner entry.handle
+        let observation ← Exchange.Runner.result runner entry.handle
+        finishAndThrow observation (deliveryOnDownstreamStop observation)
+          "the downstream response closed before delivery completed"
+    | .ok =>
+        match ← Exchange.Runner.next runner entry.handle with
+        | .error _ =>
+            let observation ← Exchange.Runner.result runner entry.handle
+            finishAndThrow observation (deliveryOfTerminalOutcome observation.outcome)
+              "the upstream stream failed before a clean end"
+        | .ok none =>
+            let observation ← Exchange.Runner.result runner entry.handle
+            match observation.outcome with
+            | .success | .limitBreach (.responseBytes _ _) =>
+                LeanIn.Runtime.Pinned.liftIO (ending.set true)
+                match ← sink.status with
+                | .closed =>
+                    LeanIn.Runtime.Pinned.liftIO
+                      (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId
+                        observation .closedEarly)
+                    LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+                    throw (.userError
+                      "the downstream response closed before the terminal framing")
+                | .ok =>
+                    match ← sink.end with
+                    | .ok =>
+                        LeanIn.Runtime.Pinned.liftIO
+                          (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId
+                            observation .delivered)
+                        LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+                    | .closed =>
+                        LeanIn.Runtime.Pinned.liftIO
+                          (Exchange.Runner.finalizeClaimed runner entry.id entry.exchangeId
+                            observation .closedEarly)
+                        LeanIn.Runtime.Pinned.liftIO (finalized.set true)
+                        throw (.userError
+                          "the downstream response closed before the terminal framing")
+            | _ =>
+                finishAndThrow observation (deliveryOfTerminalOutcome observation.outcome)
+                  "the upstream stream ended without a clean protocol completion"
+        | .ok (some bytes) =>
+            match ← sink.write bytes with
+            | .ok => loop
+            | .closed =>
+                Exchange.Runner.cancel runner entry.handle
+                let observation ← Exchange.Runner.result runner entry.handle
+                finishAndThrow observation (deliveryOnDownstreamStop observation)
+                  "the downstream response closed before delivery completed"
+  let cleanup : LeanIn.Runtime.Pinned Unit := do
+    cleanWatcher watcher
+    let already ← LeanIn.Runtime.Pinned.handle
+      (LeanIn.Runtime.Pinned.liftIO finalized.get) (fun _ => pure false)
+    if !already then
+      Exchange.Runner.recoverClaimed runner entry deliveryOnDownstreamStop
+      LeanIn.Runtime.Pinned.handle
+        (LeanIn.Runtime.Pinned.liftIO (finalized.set true)) (fun _ => pure ())
+  LeanIn.Runtime.Pinned.finally loop cleanup
+
+private def streamProducer (runner : Exchange.Runner) (handoffId : Handoff.HandoffId)
+    (sink : HttpServerLeanin.ResponseSink) : LeanIn.Runtime.Pinned Unit := do
+  match ← LeanIn.Runtime.Pinned.liftIO (Handoff.claim runner.handoff handoffId) with
+  | .refused =>
+      throw (.userError "the streaming handoff claim was refused")
+  | .expired entry =>
+      Exchange.Runner.reapExpiredClaim runner entry .notRun
+      throw (.userError "the streaming handoff claim expired before the producer entered")
+  | .claimed entry =>
+      deliverClaimed runner entry sink
+
+private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInput) :
+    LeanIn.Runtime.Pinned HttpServerLeanin.ResponsePlan := do
+  let config := ctx.config
+  let runner := ctx.runner
+  let startNs ← LeanIn.Runtime.Pinned.liftIO config.clock.now
+  let deadlineNs := startNs + config.exchangeDeadlineMs * 1000000
+  let reserved ← LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.tryReserve runner)
+  if !reserved then
+    pure (errorPlan .upstreamFailed)
+  else do
+    match ← LeanIn.Runtime.Pinned.liftIO (Handoff.reserve runner.handoff) with
+    | none =>
+        LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+        pure (errorPlan .upstreamFailed)
+    | some handoffId =>
+        let exchangeId ← LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.nextExchangeId runner)
+        let nowNs ← LeanIn.Runtime.Pinned.liftIO config.clock.now
+        let remainingMs := if deadlineNs > nowNs then (deadlineNs - nowNs) / 1000000 else 0
+        match ← Exchange.Runner.openStreaming runner input
+            { deadlineMs := some remainingMs } with
+        | .error error =>
+            LeanIn.Runtime.Pinned.liftIO (Handoff.cancelReservation runner.handoff handoffId)
+            LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+            pure (errorPlan error)
+        | .ok handle =>
+            match ← Exchange.Runner.awaitHead runner handle with
+            | .error error =>
+                let observation? ← Exchange.Runner.observationOf runner handle
+                LeanIn.Runtime.Pinned.liftIO
+                  (Handoff.cancelReservation runner.handoff handoffId)
+                LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+                match observation? with
+                | some observation =>
+                    let delivery : Delivery.DeliveryOutcome :=
+                      if error == .deadline then .deadline else .preCommitError
+                    LeanIn.Runtime.Pinned.liftIO
+                      (Exchange.Runner.emitRecordOnly runner exchangeId observation delivery)
+                | none => pure ()
+                pure (errorPlan (Exchange.mapClientError error))
+            | .ok head =>
+                if head.status != 200 then
+                    let body ← drainStreamPinned runner handle config.maxResponseBytes ByteArray.empty
+                    let observation? ← Exchange.Runner.observationOf runner handle
+                    LeanIn.Runtime.Pinned.liftIO
+                      (Handoff.cancelReservation runner.handoff handoffId)
+                    LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+                    match observation? with
+                    | some observation =>
+                        LeanIn.Runtime.Pinned.liftIO
+                          (Exchange.Runner.emitRecordOnly runner exchangeId observation
+                            .preCommitError)
+                    | none => pure ()
+                    let mapped := mapHeadStatusError head.status body observation?
+                    pure (errorPlanWithHeaders mapped (some head.headers))
+                else if !isValidStreamHead head.headers then
+                    let _ ← drainStreamPinned runner handle config.maxResponseBytes ByteArray.empty
+                    let observation? ← Exchange.Runner.observationOf runner handle
+                    LeanIn.Runtime.Pinned.liftIO
+                      (Handoff.cancelReservation runner.handoff handoffId)
+                    LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+                    match observation? with
+                    | some observation =>
+                        LeanIn.Runtime.Pinned.liftIO
+                          (Exchange.Runner.emitRecordOnly runner exchangeId observation
+                            .preCommitError)
+                    | none => pure ()
+                    pure (errorPlanWithHeaders (mapNonSse200Error observation?)
+                      (some head.headers))
+                else do
+                    let deposited ← LeanIn.Runtime.Pinned.liftIO
+                      (Handoff.deposit runner.handoff handoffId exchangeId handle)
+                    if !deposited then
+                        let observation? ← Exchange.Runner.observationOf runner handle
+                        LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.release runner)
+                        match observation? with
+                        | some observation =>
+                            LeanIn.Runtime.Pinned.liftIO
+                              (Exchange.Runner.emitRecordOnly runner exchangeId observation
+                                .preCommitError)
+                        | none => pure ()
+                        pure (errorPlanWithHeaders .upstreamFailed (some head.headers))
+                    else do
+                        LeanIn.Runtime.Pinned.liftIO (Exchange.Runner.reapExpiredAsync runner)
+                        let headResponse : Http.Server.StreamingResponseHead := {
+                          version := Http.Version.http11
+                          status := { code := 200 }
+                          headers := Headers.streamingResponseHeaders head.headers
+                        }
+                        pure (.streaming headResponse {
+                          trailers := #[]
+                          produce := fun sink => streamProducer runner handoffId sink
+                        })
+
+private def handleRequest (ctx : RouteContext)
+    (request : HttpServerLeanin.PinnedStreamingRequest) :
+    LeanIn.Runtime.Pinned HttpServerLeanin.ResponsePlan := do
+  match Policy.checkHead ctx.config request.head with
+  | .error error => pure (errorPlan error)
+  | .ok () =>
+      match ← Body.readBounded request.body ctx.config.requestLimits.maxBodyBytes with
+      | .error bodyError => pure (errorPlan (Body.toGatewayError bodyError))
+      | .ok bodyBytes =>
+          match Policy.admitAndPlan ctx.config bodyBytes with
+          | .error error => pure (errorPlan error)
+          | .ok plan =>
+              let input : Llm.Request.RequestInput := {
+                provider := Llm.Deployment.ProviderId.deepSeek
+                operation := .chatCompletions
+                body := bodyBytes
+                nativeHeaders := []
+              }
+              match Llm.DeepSeek.mode plan with
+              | .finite =>
+                  let result ← Exchange.Runner.exchange ctx.runner input
+                  pure (resultPlan result)
+              | .stream =>
+                  handleStreaming ctx input
+
+private def handler (_ctx : RouteContext) :
+    HttpServerLeanin.PinnedResponsePlanHandler RouteContext :=
+  fun context request => handleRequest context request
+
+private structure Announce where
+  state : Std.Mutex (Option (Except IO.Error Std.Net.SocketAddress))
+  cv : Std.Condvar
+
+private def announceNew : IO Announce := do
+  let state ← Std.Mutex.new (none : Option (Except IO.Error Std.Net.SocketAddress))
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+private def announcePublish (announce : Announce) (address : Std.Net.SocketAddress) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.ok address) : Option (Except IO.Error Std.Net.SocketAddress))
+  announce.cv.notifyAll
+
+private def announceFail (announce : Announce) (error : IO.Error) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.error error) : Option (Except IO.Error Std.Net.SocketAddress))
+  announce.cv.notifyAll
+
+private def announceWait (announce : Announce) :
+    IO (Except IO.Error Std.Net.SocketAddress) :=
+  announce.state.atomicallyOnce announce.cv
+    (pred := do return (← get).isSome)
+    (k := do
+      match ← get with
+      | some outcome => return outcome
+      | none => return (Except.error (.userError "route startup wait woke without a state")))
+
+private def earlyCompletionError : IO.Error :=
+  .userError "the route terminated before publishing its bound address"
+
+private def announceWatch (announce : Announce)
+    (server : _root_.Task (Except IO.Error (Except IO.Error Unit))) : IO Unit := do
+  let _ ← IO.asTask (do
+      match ← IO.wait server with
+      | .ok (.ok ()) => announceFail announce earlyCompletionError
+      | .ok (.error routeError) => announceFail announce routeError
+      | .error error => announceFail announce error)
+    _root_.Task.Priority.dedicated
+  pure ()
+
+/-- A running loopback route: its bound address, the server executor and task, and the bounded
+exchange runner it owns. -/
+structure GatewayServer where
+  /-- The bound loopback socket address; `port` is the announced port. -/
+  address : Std.Net.SocketAddress
+  /-- The dedicated server executor; stopping it ends the route. -/
+  executor : LeanIn.Runtime.Executor 256
+  /-- The bounded exchange runner. -/
+  runner : Exchange.Runner
+  /-- The server task returning the route's terminal outcome. -/
+  serverTask : _root_.Task (Except IO.Error (Except IO.Error Unit))
+
+/-- The TCP port of a bound loopback socket address. -/
+def socketPort (address : Std.Net.SocketAddress) : Nat :=
+  match address with
+  | .v4 bound => bound.port.toNat
+  | .v6 bound => bound.port.toNat
+
+/-- Start the pinned loopback HTTP/1.1 route on `127.0.0.1:<port>` (default ephemeral port 0)
+with one server carrier. Returns once the listener has bound and announced its address. -/
+def start (config : GatewayConfig) (port : UInt16 := 0) (carriers : Nat := 1) :
+    IO GatewayServer := do
+  let runner ← Exchange.Runner.new config
+  let carrierCount := if carriers == 0 then 1 else carriers
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 carrierCount
+  let announce ← announceNew
+  let context : RouteContext := { config := config, runner := runner }
+  let requestLimits : HttpServerLeanin.RequestLimits := {
+    maxBodyBytes := some config.requestLimits.maxBodyBytes
+  }
+  let readControls : HttpServerLeanin.ReadControls := {
+    readDeadline? := some (Std.Time.Millisecond.Offset.ofNat config.readDeadlineMs)
+  }
+  let serverTask ← IO.asTask (do
+      let (_carriers, outcome) ←
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink
+          executor context carrierCount (LeanIn.Runtime.loopback port) (handler context)
+          (requestLimits := requestLimits)
+          (forceHandoff := false)
+          (announce := fun address _ => announcePublish announce address)
+          (readControls := readControls)
+          (onBodyFailure := fun _ => pure ())
+          (autoContinue := false)
+      pure outcome)
+    _root_.Task.Priority.dedicated
+  announceWatch announce serverTask
+  match ← announceWait announce with
+  | .ok address =>
+      pure {
+        address := address
+        executor := executor
+        runner := runner
+        serverTask := serverTask
+      }
+  | .error error => do
+      try executor.stop catch _ => pure ()
+      let _ ← IO.wait serverTask
+      try runner.shutdown catch _ => pure ()
+      throw error
+
+namespace GatewayServer
+
+/-- Stop accepting connections by stopping the server executor, await the route task, then drain
+the exchange runner. Returns the route's terminal outcome. -/
+def stop (server : GatewayServer) : IO (Except IO.Error Unit) := do
+  try server.executor.stop catch _ => pure ()
+  let outcome ← match ← IO.wait server.serverTask with
+    | .ok outcome => pure outcome
+    | .error error => pure (.error (.userError (toString error)))
+  try server.runner.shutdown catch _ => pure ()
+  -- The pinned group route has no stop token of its own; stopping its executor ends the
+  -- carrier wait without a program result, which is the normal external-stop outcome.
+  pure (match outcome with
+    | .error (.userError message) =>
+        if message == "runCarriersWait: no result" then .ok () else outcome
+    | other => other)
+
+end GatewayServer
+
+end Route
+
+end LlmGatewayLeanin
