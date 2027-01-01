@@ -108,7 +108,67 @@ nix develop "path:$PWD" -c lake build
   for one connection never reaps an unrelated concurrent exchange, and a late claim fails visibly
   without a terminal chunk, a second read or a double release. No shared sweep is used, and the
   pinned `onBodyFailure` callback, which carries no exchange identity, is a no-op. Route stop
-  drains the handoff owner and runner.
+  stops admission and settles every admitted finite and streaming exchange through the runner's
+  bounded shutdown path, returning an explicit incomplete-drain diagnostic when the configured
+  `shutdownDeadlineMs` budget is insufficient.
+- Exchange lanes are bounded and own fixed carrier sets. The gateway runner owns one dedicated
+  upstream carrier executor (`LeanIn.Runtime.Executor 256` with one carrier) shared by every
+  exchange on the route, distinct from the route's fixed server carrier group (`Route.start`
+  creates a metered `Executor 256` over its configured `carriers` count, default one); no
+  per-exchange OS thread is allocated, and carrier thread count and identities stay fixed across
+  concurrent and sequential exchanges. Admission is bounded by `maxInFlight` permits (default 4)
+  and `maxPendingHandoffs` pending handoff entries (default 4); a full or stopped runner refuses
+  before any credential lookup or provider dispatch. Shutdown drains under `shutdownDeadlineMs`
+  (default 5000), and the direct client's `drainDeadlineMs` (default 5000) is an upper bound: the
+  runner's `effectiveClientDrainDeadlineMs` passes
+  `min drainDeadlineMs (if shutdownDeadlineMs <= 1 then 0 else max 1 (shutdownDeadlineMs / 4))`,
+  so cancellation cleanup settles within the shutdown window.
+- The delivery pump performs at most one upstream pull per completed downstream write: it pulls
+  one chunk, awaits the downstream sink `write` to complete, and only then pulls the next. The
+  server's per-stream `ResponseSink` is a single-producer capacity-1 job queue whose `.full` and
+  `.busy` results are reported as `.closed`; the gateway producer is its only submitter and
+  awaits each sink operation before submitting the next, so no competing submitter can turn a
+  full job into closure. Downstream closure is observed from the producer's sink results and the
+  server's owner-lane peer-close cancellation. Cancellation and terminal observation recovery
+  use their own one-shot `LeanIn.Task.Slot` submission and never share or await the body-data
+  completion cell, so queued or pending body data cannot block cancellation. Cross-lane results
+  are published through first-wins one-shot `LeanIn.Task.Slot`
+  completion cells with no bounded capacity, so a result cannot be dropped or blocked when another
+  delivery is in flight. Shutdown stops admission, cancels every admitted exchange through the
+  control path, drains and settles them within `shutdownDeadlineMs`, then stops and joins the
+  runner carriers; a settlement is first-wins (one cleanup, one permit release, one terminal
+  record, one upstream cancel/close attempt), a repeat shutdown is a no-op, and an expired budget
+  returns an explicit incomplete-drain report naming the remaining count and exchange ids rather
+  than hanging. `Exchange.Runner.shutdown` returns that `Exchange.ShutdownReport` (`complete`,
+  `remaining`, `diagnostic`), and read-only runner and server observations expose the remaining
+  ids, incomplete count, last report and fixed carrier thread counts and ids.
+- Observable settlement is not physical kernel I/O interruption. Settlement fixes the first-wins
+  observation outcome, runs the single cleanup, releases the permit once, emits the single
+  terminal record and attempts to cancel or close the upstream. It does not recall a native write
+  already accepted by the loop, discard bytes already in kernel or socket buffers or already
+  delivered to the peer, or prove that a downstream client vanished before the streaming head; a
+  deadline outcome is not proof of downstream cancellation, and the pre-head downstream disconnect
+  deferral is retained.
+- For one admitted streaming exchange the accounted user-space retention is bounded by the pinned
+  constants and configured limits. The maximum upstream chunk `C` is 65536 bytes: both
+  `TransportLeanin.Client.Standalone.Config.recvChunkSize` and
+  `TransportLeanin.Client.ConnectionConfig.recvChunkSize` default to 65536, and the plain TCP
+  carrier also reads at most 65536 bytes per call. An in-flight downstream sink write carries the
+  chunk bytes plus HTTP chunk framing: for 65536 bytes the lowercase hexadecimal size line is
+  `10000` (5 bytes) followed by CRLF after the size line (2 bytes), then the 65536 data bytes,
+  then the 2-byte data CRLF, so the framed write totals
+  `65536 + 5 + 2 + 2 = 65545` bytes (65543 before the data CRLF). The hard pending-event
+  accumulator is bounded by `streamLimits.maxPendingEventBytes`
+  (default 1048576) and is checked before buffering. The sum of those three bounds for one
+  admitted streaming exchange is 65536 + 1048576 + 65545 = 1179657 bytes, while the connection may
+  separately retain a next-request head buffer of up to `Http.Wire.Limits.maxHeadBytes` (default
+  1048576) during the open response. Distinct from these, the request-body bound is
+  `requestLimits.maxBodyBytes` (default 1048576), finite response assembly and the transport body
+  bound are `maxResponseBytes` (default 1048576), and `streamLimits.maxResponseBytes` is
+  observation-only with default unbounded (`none`). This is not a byte-exact bound over the HTTP
+  client's read-ahead, the transport's internal pending queues and buffers, TLS library (OpenSSL)
+  input/output copies, the server's libuv write queues, or kernel socket buffers; those lie
+  outside the application pump and are not bounded by one pull per completed downstream write.
 - Pre-head downstream disconnect detection is an accepted deferral: there is no speculative
   `200`, no competing socket read and no server fork. The absolute exchange deadline starts
   before permit queueing and bounds connect, TLS, head wait and body; a timeout is a deadline
@@ -129,7 +189,13 @@ nix develop "path:$PWD" -c lake build
   upstream/downstream distinction, deadline races and owner expiry (`owner-expiry`)), the
   `finite` group runs the five finite-exchange record scenarios (`finite-record-success`,
   `finite-record-provider-error`, `finite-record-timeout`, `finite-record-no-dispatch`,
-  `finite-record-mixed`), and `closure` runs only the closure check.
+  `finite-record-mixed`), the `runtime` group runs the eleven lane, cancellation, stall and
+  shutdown scenarios (`lane-capacity-ownership`, `cross-lane-capacity`, `cancel-queued-data`,
+  `stall-after-chunk`, `stall-waiting-headers`, `stall-downstream-writes`, `stall-cancelled`,
+  `bounded-shutdown`, `bounded-shutdown-report`, `bounded-shutdown-incomplete`,
+  `shutdown-data-capacity`), and `closure` runs only the closure check. The pinned behavior
+  contracts live under `tests/gateway/contracts/`, including `gateway-runtime.contract.md` and
+  `gateway-shutdown.contract.md`.
 - `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/gateway`,
   `tests/handoff`). Run one area with
   `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with

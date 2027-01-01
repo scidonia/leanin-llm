@@ -10,7 +10,11 @@
 # route-headers, media-type-charset, route-expect-continue-refusal,
 # route-expect-no-header-control, auth-missing, auth-accepted, admission, body-limit-exact,
 # stream-parity, stream-tool-fragments, stream-precommit-errors, stream-sibling-isolation,
-# stream-late-claim, stream-pending-limit, stream-observation-pending-limit,
+# lane-capacity-ownership, cross-lane-capacity, cancel-queued-data,
+# stall-after-chunk, stall-waiting-headers, stall-downstream-writes, stall-cancelled,
+# stream-late-claim,
+# stream-pending-limit,
+# stream-observation-pending-limit,
 # stream-observation-eof-unverified, stream-response-bound, stream-early-close,
 # stream-delivery-distinction, stream-deadline-races, owner-expiry,
 # finite-record-success, finite-record-provider-error, finite-record-timeout,
@@ -27,9 +31,14 @@
 # upstream-status-429-retry-invalid, upstream-status-429-retry-oversized,
 # upstream-status-500-retry, upstream-malformed, upstream-deadline,
 # upstream-oversized, upstream-transport, credential-missing, credential-refused,
-# credential-throws, credential-ordering, capacity, or the groups route, auth, admission,
-# deployment, forwarding, headers, upstream-errors, credential, expect, body-deadline,
-# streaming, finite, all);
+# credential-throws, credential-ordering, capacity, lane-capacity-ownership,
+# cross-lane-capacity, cancel-queued-data,
+# stall-after-chunk, stall-waiting-headers, stall-downstream-writes, stall-cancelled,
+# bounded-shutdown,
+# bounded-shutdown-report, bounded-shutdown-incomplete, shutdown-data-capacity,
+# or the groups
+# route, auth, admission, deployment, forwarding, headers, upstream-errors, credential,
+# expect, body-deadline, streaming, runtime, finite, all);
 # `closure` selects only the closure check.
 set -euo pipefail
 export LC_ALL=C

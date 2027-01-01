@@ -4,7 +4,6 @@ import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Task.Slot
-import LeanIn.Task.Sync
 import Std.Sync.Mutex
 import LlmClientLeanin
 import Llm.DeepSeek
@@ -89,10 +88,55 @@ def mapFiniteResult (finite : LlmClientLeanin.FiniteResult) :
         .error .upstreamFailed
   | _ => .error .upstreamFailed
 
+/-- The result of one bounded runner shutdown: `complete` is true only when every admitted exchange
+settled (one permit release and one terminal record where an observation exists) before the
+configured wall-clock deadline; otherwise `remaining` names the admitted exchange ids still live. -/
+structure ShutdownReport where
+  /-- Whether every admitted exchange settled within the shutdown deadline. -/
+  complete : Bool
+  /-- The exchange ids of admitted exchanges still unsettled at the deadline. -/
+  remaining : List Nat
+deriving DecidableEq, Repr
+
+namespace ShutdownReport
+
+/-- Read-only observation: the number of admitted exchanges left unsettled. -/
+def remainingCount (report : ShutdownReport) : Nat :=
+  report.remaining.length
+
+/-- The explicit bounded incomplete-shutdown diagnostic, naming the remaining count and ids. -/
+def diagnostic (report : ShutdownReport) : String :=
+  if report.complete then "gateway shutdown complete"
+  else
+    s!"incomplete gateway shutdown: {report.remaining.length} admitted exchange(s) remain unsettled: {report.remaining}"
+
+end ShutdownReport
+
+/-- The phase of one admitted exchange used by shutdown settlement to derive its terminal delivery
+outcome when the shutdown control path wins the single settlement. -/
+private inductive AdmissionStage where
+  | finite
+  | streamingPreDeposit
+  | handoffPending
+  | handoffClaimed
+
+/-- One admitted exchange held in the runner's private settlement registry from permit reservation
+through terminal settlement. `resolving` makes settlement first-wins; the entry remains until its
+permit release and terminal record have completed. -/
+private structure Admission where
+  exchangeId : Nat
+  stage : AdmissionStage
+  handle? : Option LlmClientLeanin.ExchangeHandle := none
+  resolving : Bool := false
+  cancelDispatched : Bool := false
+
 private structure RunnerState where
   inFlight : Nat := 0
   stopped : Bool := false
   nextExchangeId : Nat := 0
+  admissions : List Admission := []
+  lastShutdown : Option ShutdownReport := none
+  shutdownFinished : Bool := false
 
 /-- A bounded exchange runner: one carrier executor, one direct client, the permit pool and the
 per-exchange handoff owner. The client is shared across jobs; each opened exchange has its own
@@ -104,6 +148,7 @@ structure Runner where
   state : Std.Mutex RunnerState
   maxInFlight : Nat
   exchangeDeadlineMs : Nat
+  shutdownDeadlineMs : Nat
   clock : LeanIn.Runtime.Clock
   handoff : Handoff.HandoffOwner
   observer : Delivery.ExchangeObserver
@@ -138,12 +183,104 @@ def tryReserve (runner : Runner) : IO Bool :=
       set { current with inFlight := current.inFlight + 1 }
       return true
 
+/-- Read-only observation: admission permits currently reserved. It changes no runner state and is
+not read by any admission or settlement decision. -/
+def inFlightCount (runner : Runner) : IO Nat :=
+  runner.state.atomically do
+    return (← get).inFlight
+
+/-- Read-only observation: admitted exchanges currently awaiting terminal settlement. Every
+admitted exchange holds one permit from reservation through settlement. -/
+def activeExchangeCount (runner : Runner) : IO Nat :=
+  inFlightCount runner
+
+/-- Read-only observation: admitted exchange ids still held by the settlement registry. -/
+def shutdownRemainingIds (runner : Runner) : IO (List Nat) :=
+  runner.state.atomically do
+    return (← get).admissions.map fun (entry : Admission) => entry.exchangeId
+
+/-- Read-only observation: number of admitted exchanges still awaiting settlement. -/
+def shutdownIncompleteCount (runner : Runner) : IO Nat :=
+  runner.state.atomically do
+    return (← get).admissions.length
+
+/-- Read-only observation: whether any admitted exchange remains unsettled. -/
+def shutdownIncomplete (runner : Runner) : IO Bool := do
+  pure ((← shutdownIncompleteCount runner) != 0)
+
+/-- Read-only observation: the last shutdown report, when shutdown has been called. -/
+def lastShutdownReport (runner : Runner) : IO (Option ShutdownReport) :=
+  runner.state.atomically do
+    return (← get).lastShutdown
+
+/-- Read-only observation: whether one admitted exchange is still held by the registry. -/
+def admissionActive (runner : Runner) (exchangeId : Nat) : IO Bool :=
+  runner.state.atomically do
+    let st ← get
+    match st.admissions.find? (fun entry => entry.exchangeId == exchangeId) with
+    | some entry => return !entry.resolving
+    | none => return false
+
+/-- Read-only observation: the fixed number of upstream carrier threads serving this runner. -/
+def carrierCount (runner : Runner) : Nat :=
+  LeanIn.Runtime.Carriers.count runner.carriers
+
+/-- Read-only observation: the thread ids recorded by the fixed upstream carrier threads. -/
+def carrierTids (runner : Runner) : IO (List UInt64) :=
+  LeanIn.Runtime.Carriers.tids runner.carriers
+
 /-- Allocate the next local gateway exchange id, unique per outbound submission. -/
 def nextExchangeId (runner : Runner) : IO Nat :=
   runner.state.atomically do
     let current ← get
     set { current with nextExchangeId := current.nextExchangeId + 1 }
     return current.nextExchangeId
+
+private def admitWithStage (runner : Runner) (stage : AdmissionStage) : IO (Option Nat) :=
+  runner.state.atomically do
+    let current ← get
+    if current.stopped || current.inFlight >= runner.maxInFlight then
+      return none
+    let exchangeId := current.nextExchangeId
+    let entry : Admission := { exchangeId := exchangeId, stage := stage }
+    set { current with
+      inFlight := current.inFlight + 1
+      nextExchangeId := exchangeId + 1
+      admissions := entry :: current.admissions }
+    return some exchangeId
+
+/-- Admit one finite exchange: reserve one permit, allocate its exchange id and register it in
+the runner's settlement registry atomically before any credential lookup or dispatch. -/
+def admitFinite (runner : Runner) : IO (Option Nat) :=
+  admitWithStage runner .finite
+
+/-- Admit one streaming exchange: reserve one permit, allocate its exchange id and register it in
+the runner's settlement registry atomically before any credential lookup or dispatch. -/
+def admitStreaming (runner : Runner) : IO (Option Nat) :=
+  admitWithStage runner .streamingPreDeposit
+
+private def updateAdmission (runner : Runner) (exchangeId : Nat)
+    (update : Admission → Admission) : IO Unit :=
+  runner.state.atomically do
+    let st ← get
+    set { st with
+      admissions := st.admissions.map fun (entry : Admission) =>
+        if entry.exchangeId == exchangeId && !entry.resolving then update entry else entry }
+
+/-- Register the client exchange handle of an admitted exchange so shutdown can cancel it through
+the control path before it deposits or settles. -/
+def registerAdmittedHandle (runner : Runner) (exchangeId : Nat)
+    (handle : LlmClientLeanin.ExchangeHandle) : IO Unit :=
+  updateAdmission runner exchangeId fun entry => { entry with handle? := some handle }
+
+/-- Mark an admitted streaming exchange as deposited into the handoff owner, awaiting producer
+claim. -/
+def markAdmittedHandoffPending (runner : Runner) (exchangeId : Nat) : IO Unit :=
+  updateAdmission runner exchangeId fun entry => { entry with stage := .handoffPending }
+
+/-- Mark an admitted streaming exchange as claimed by its producer. -/
+def markAdmittedHandoffClaimed (runner : Runner) (exchangeId : Nat) : IO Unit :=
+  updateAdmission runner exchangeId fun entry => { entry with stage := .handoffClaimed }
 
 private def emitRecord (runner : Runner) (exchangeId : Nat)
     (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit := do
@@ -162,33 +299,118 @@ def emitRecordOnly (runner : Runner) (exchangeId : Nat)
     (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit :=
   emitRecord runner exchangeId observation delivery
 
-/-- Release the permit once and emit the terminal record for an exchange that was never deposited
-or whose handoff entry was already removed by a reap. -/
+/-- Release the permit once and emit the terminal record for a legacy exchange that was never
+registered in the settlement registry (used by direct handoff-owner tests). -/
 private def finalizeRemoved (runner : Runner) (exchangeId : Nat)
     (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit := do
   release runner
   emitRecord runner exchangeId observation delivery
+
+private def deliveryForStage (stage : AdmissionStage)
+    (observation? : Option Llm.Lifecycle.Observation) : Delivery.DeliveryOutcome :=
+  match stage with
+  | .finite => .responseUnconfirmed
+  | .streamingPreDeposit =>
+      match observation? with
+      | some observation =>
+          if observation.outcome == .deadline then .deadline else .preCommitError
+      | none => .preCommitError
+  | .handoffPending => .notRun
+  | .handoffClaimed => .closedEarly
+
+/-- Terminal settlement of one admitted exchange, first-wins: claim the registry entry, release
+its single permit, emit its single terminal record when an observation exists, then remove the
+entry. A claim after another settlement claimed or removed the entry is a no-op. -/
+private def settleAdmission (runner : Runner) (exchangeId : Nat)
+    (observation? : Option Llm.Lifecycle.Observation)
+    (delivery? : Option Delivery.DeliveryOutcome) : IO Bool := do
+  let claimed? ← runner.state.atomically do
+    let st ← get
+    match st.admissions.find? (fun entry => entry.exchangeId == exchangeId) with
+    | none => return none
+    | some entry =>
+        if entry.resolving then return none
+        else
+          set { st with
+            admissions := st.admissions.map fun (candidate : Admission) =>
+              if candidate.exchangeId == exchangeId then
+                { candidate with resolving := true }
+              else candidate }
+          return some entry
+  match claimed? with
+  | none => return false
+  | some entry =>
+      let delivery :=
+        match delivery? with
+        | some outcome => outcome
+        | none => deliveryForStage entry.stage observation?
+      release runner
+      match observation? with
+      | some observation => emitRecord runner exchangeId observation delivery
+      | none => pure ()
+      runner.state.atomically do
+        let st ← get
+        set { st with
+          admissions := st.admissions.filter fun (candidate : Admission) =>
+            candidate.exchangeId != exchangeId }
+      return true
+
+/-- Settle one admitted exchange with its observation and explicit delivery outcome, first-wins. -/
+def settleAdmitted (runner : Runner) (exchangeId : Nat)
+    (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit := do
+  let _ ← settleAdmission runner exchangeId (some observation) (some delivery)
+  pure ()
+
+/-- Settle one admitted exchange with its observation and the stage-derived pre-commit delivery
+outcome, first-wins. -/
+def settleAdmittedPreCommit (runner : Runner) (exchangeId : Nat)
+    (observation : Llm.Lifecycle.Observation) : IO Unit := do
+  let _ ← settleAdmission runner exchangeId (some observation) none
+  pure ()
+
+/-- Settle one admitted exchange that produced no observation: release its single permit with no
+terminal record, first-wins. -/
+def settleAdmittedNoObservation (runner : Runner) (exchangeId : Nat) : IO Unit := do
+  let _ ← settleAdmission runner exchangeId none none
+  pure ()
+
+private def finalizeHandoffEntry (runner : Runner) (entry : Handoff.Entry)
+    (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit := do
+  if entry.runnerAdmitted then
+    settleAdmitted runner entry.exchangeId observation delivery
+  else
+    finalizeRemoved runner entry.exchangeId observation delivery
 
 /-- Remove an active claimed entry, release its permit once and emit its terminal record. A
 repeated finalize or a finalize after shutdown reap is a no-op. -/
 def finalizeClaimed (runner : Runner) (handoffId : Handoff.HandoffId) (exchangeId : Nat)
     (observation : Llm.Lifecycle.Observation) (delivery : Delivery.DeliveryOutcome) : IO Unit := do
   match ← Handoff.finish runner.handoff handoffId with
-  | some _ => finalizeRemoved runner exchangeId observation delivery
-  | none => pure ()
+  | some entry =>
+      if entry.runnerAdmitted then
+        settleAdmitted runner exchangeId observation delivery
+      else
+        finalizeRemoved runner exchangeId observation delivery
+  | none =>
+      let _ ← settleAdmission runner exchangeId (some observation) (some delivery)
+      pure ()
 
 /-- Remove an active entry and release its permit without a record when no observation could be
 obtained. -/
 def releaseClaimedOnly (runner : Runner) (handoffId : Handoff.HandoffId) : IO Unit := do
   match ← Handoff.finish runner.handoff handoffId with
-  | some _ => release runner
+  | some entry =>
+      if entry.runnerAdmitted then
+        settleAdmittedNoObservation runner entry.exchangeId
+      else
+        release runner
   | none => pure ()
 
 private def reapEntryAsync (runner : Runner) (entry : Handoff.Entry)
     (delivery : Delivery.DeliveryOutcome) : LeanIn.Task.Async Unit := do
   let _ ← LlmClientLeanin.ExchangeHandle.cancel entry.handle
   let observation ← LlmClientLeanin.ExchangeHandle.result entry.handle
-  LeanIn.Task.Async.ofIO (finalizeRemoved runner entry.exchangeId observation delivery)
+  LeanIn.Task.Async.ofIO (finalizeHandoffEntry runner entry observation delivery)
 
 private def spawnReapAsync (runner : Runner) (entry : Handoff.Entry)
     (delivery : Delivery.DeliveryOutcome) : IO Unit := do
@@ -199,25 +421,12 @@ private def spawnReapAsync (runner : Runner) (entry : Handoff.Entry)
   catch _ =>
     pure ()
 
-private def reapEntryBlocking (runner : Runner) (entry : Handoff.Entry)
-    (delivery : Delivery.DeliveryOutcome) : IO Unit := do
-  let action : LeanIn.Task.EAsync IO.Error Unit :=
-    LeanIn.Task.EAsync.ofAsync (reapEntryAsync runner entry delivery)
-  let stopCell ← LeanIn.Task.Join.new (α := Unit)
-  let stopToken ← LeanIn.Task.Cancel.new
-  let stop : LeanIn.Task.Task Unit := { cell := stopCell, token := stopToken }
-  let _ ← LeanIn.Runtime.Handle.submit (LeanIn.Runtime.handle runner.executor) stop action
-  pure ()
-
-/-- Reap every pending entry whose own handoff deadline passed, blocking until each exchange is
-cancelled, observed and recorded once. Used by the independent reaper loop and shutdown. -/
+/-- Reap every pending entry whose own handoff deadline passed asynchronously on the runner
+executor; the independent reaper loop uses it without blocking its own thread. -/
 private def reapExpiredNow (runner : Runner) : IO Unit := do
   let entries ← Handoff.reapExpired runner.handoff
   for entry in entries do
-    try
-      reapEntryBlocking runner entry .notRun
-    catch _ =>
-      pure ()
+    spawnReapAsync runner entry .notRun
 
 /-- Spawn reaps for every pending entry whose handoff deadline already passed; used as the lazy
 reap on deposit without blocking the connection lane. -/
@@ -234,24 +443,47 @@ private partial def reaperLoop (runner : Runner) : IO Unit := do
     IO.sleep 5
     reaperLoop runner
 
+/-- Submit one runner operation and publish its single outcome to a fresh one-shot completion
+cell. The cell is first-wins and has no bounded capacity: the spawned task always completes it
+with the value or the failure, so a result can never be dropped or blocked by another cross-lane
+delivery. A task failure is recorded through a guarded cleanup token as well as the synchronous
+step, so a later throw still delivers exactly once. -/
 private def runOnRunnerAsync {α : Type} (runner : Runner)
     (action : LeanIn.Task.Async α) : LeanIn.Runtime.Pinned α := do
-  let channel ← LeanIn.Runtime.Pinned.liftIO (LeanIn.Task.Sync.Channel.new α 1)
+  let cell ← LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Slot.new : IO (LeanIn.Task.Slot (Except IO.Error α)))
+  let job : LeanIn.Task.Async Unit :=
+    ⟨fun k ctx => do
+      let fresh ← LeanIn.Task.Cancel.freshCleanup fun error => do
+        let _ ← LeanIn.Task.Slot.complete cell (.error error)
+        k () ctx
+      let runCtx := { ctx with cancel := fresh }
+      try
+        action.step (fun value ctx' => do
+          let _ ← LeanIn.Task.Slot.complete cell (.ok value)
+          k () ctx') runCtx
+      catch error =>
+        let _ ← LeanIn.Task.Slot.complete cell (.error error)
+        k () ctx⟩
   let spawned ← LeanIn.Runtime.Pinned.liftIO do
     try
-      let _ ← LeanIn.Runtime.Handle.spawn (LeanIn.Runtime.handle runner.executor) .normal do
-        let value ← action
-        let _ ← LeanIn.Task.Sync.Channel.send channel value
-        pure ()
+      let _ ← LeanIn.Runtime.Handle.spawn
+        (LeanIn.Runtime.handle runner.executor) .normal job
       pure true
     catch _ => pure false
   if !spawned then
     throw (.userError "the gateway runner executor refused streaming work")
   else
-    match ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Sync.Channel.recv channel) with
-    | .value value => pure value
-    | .closed => throw (.userError "the gateway runner channel closed")
-    | .empty => throw (.userError "the gateway runner channel reported empty")
+    match ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await cell) with
+    | .ok value => pure value
+    | .error error => throw error
+
+/-- Submit one control operation (cancellation or terminal observation recovery) on its own
+submission path. It uses a fresh one-shot completion cell and never shares or awaits a body-data
+result cell, so exhausted body-data delivery capacity cannot block or drop control progress. -/
+private def runControlOnRunnerAsync {α : Type} (runner : Runner)
+    (action : LeanIn.Task.Async α) : LeanIn.Runtime.Pinned α :=
+  runOnRunnerAsync runner action
 
 /-- Short bounded settle window used when downstream delivery stops: an upstream exchange whose clean
 end is already in flight is allowed to settle first-wins before the exchange is cancelled. -/
@@ -288,13 +520,35 @@ def recoverClaimed (runner : Runner) (entry : Handoff.Entry)
     (deliveryFor : Llm.Lifecycle.Observation → Delivery.DeliveryOutcome) :
     LeanIn.Runtime.Pinned Unit :=
   LeanIn.Runtime.Pinned.handle
-    (runOnRunnerAsync runner (recoverClaimedAsync runner entry deliveryFor))
+    (runControlOnRunnerAsync runner (recoverClaimedAsync runner entry deliveryFor))
     (fun _ => pure ())
+
+/-- Wait a bounded moment for the fixed carrier set to record its thread ids so the read-only
+carrier observation is complete when a runner or route is handed to its caller. -/
+private partial def awaitCarrierTids (carriers : LeanIn.Runtime.Carriers 256)
+    (expected : Nat) (steps : Nat) : IO Unit := do
+  if (← LeanIn.Runtime.Carriers.tids carriers).length >= expected || steps == 0 then
+    pure ()
+  else do
+    IO.sleep 1
+    awaitCarrierTids carriers expected (steps - 1)
+
+/-- The effective upstream client drain deadline: bounded by the configured
+`drainDeadlineMs` and strictly below the configured shutdown wall-clock budget (at most a
+quarter of it, with a 1 ms share for budgets above 1 ms and immediate force-close for a 1 ms
+budget) so upstream cancel/cleanup settles within `shutdownDeadlineMs` for every positive
+configured value, including when several admitted exchanges cancel concurrently. -/
+private def effectiveClientDrainDeadlineMs (config : GatewayConfig) : Nat :=
+  let shutdownShare :=
+    if config.shutdownDeadlineMs <= 1 then 0
+    else max 1 (config.shutdownDeadlineMs / 4)
+  min config.drainDeadlineMs shutdownShare
 
 /-- Create a runner with its dedicated carrier executor and the independent handoff reaper. -/
 def new (config : GatewayConfig) : IO Runner := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let carriers ← LeanIn.Runtime.startCarriers executor 1
+  awaitCarrierTids carriers 1 200
   let clientConfig : LlmClientLeanin.ClientConfig := {
     deployments := config.deployments
     requestLimits := config.requestLimits
@@ -307,7 +561,7 @@ def new (config : GatewayConfig) : IO Runner := do
     caFile := config.caFile
     serverName := config.serverName
     connectTimeout := Std.Time.Millisecond.Offset.ofNat config.connectTimeoutMs
-    drainDeadlineMs := config.drainDeadlineMs
+    drainDeadlineMs := effectiveClientDrainDeadlineMs config
   }
   let client := LlmClientLeanin.Client.new executor clientConfig
   let state ← Std.Mutex.new ({} : RunnerState)
@@ -322,6 +576,7 @@ def new (config : GatewayConfig) : IO Runner := do
     state := state
     maxInFlight := config.maxInFlight
     exchangeDeadlineMs := config.exchangeDeadlineMs
+    shutdownDeadlineMs := config.shutdownDeadlineMs
     clock := config.clock
     handoff := handoff
     observer := config.onExchange
@@ -332,37 +587,151 @@ def new (config : GatewayConfig) : IO Runner := do
   reaperTaskRef.set (some task)
   pure runner
 
-/-- Stop accepting new work, stop and join the reaper, reap every still-live pending or claimed
-handoff entry once, then drain the runner's carrier executor. -/
-def shutdown (runner : Runner) : IO Unit := do
-  Handoff.stopAccepting runner.handoff
-  runner.state.atomically do
-    let current ← get
-    set { current with stopped := true }
-  runner.reaperStop.set true
-  match ← runner.reaperTask.get with
-  | some task =>
-      try
-        let _ ← IO.wait task
-        pure ()
-      catch _ => pure ()
-  | none => pure ()
-  let remaining ← Handoff.takeAll runner.handoff
-  for entry in remaining do
-    let delivery : Delivery.DeliveryOutcome :=
-      match entry.phase with
-      | .pending => .notRun
-      | .claimed => .closedEarly
+private partial def awaitRootTaskBounded {α : Type}
+    (task : _root_.Task (Except IO.Error α)) (deadlineNs : Nat) : IO Bool := do
+  if ← IO.hasFinished task then
     try
-      reapEntryBlocking runner entry delivery
-    catch _ =>
+      let _ ← IO.wait task
+      pure ()
+    catch _ => pure ()
+    return true
+  else
+    let nowNs ← IO.monoNanosNow
+    if nowNs >= deadlineNs then
+      return false
+    else do
+      IO.sleep 1
+      awaitRootTaskBounded task deadlineNs
+
+/-- Claim the one shutdown cancellation dispatch for an admitted exchange and return its handle
+when it is ready to be cancelled through the control path. -/
+private def claimCancellationDispatch (runner : Runner) (exchangeId : Nat) :
+    IO (Option LlmClientLeanin.ExchangeHandle) :=
+  runner.state.atomically do
+    let st ← get
+    match st.admissions.find? (fun entry => entry.exchangeId == exchangeId) with
+    | none => return none
+    | some entry =>
+        if entry.resolving || entry.cancelDispatched then return none
+        else
+          match entry.handle? with
+          | none => return none
+          | some handle =>
+              set { st with
+                admissions := st.admissions.map fun (candidate : Admission) =>
+                  if candidate.exchangeId == exchangeId then
+                    { candidate with cancelDispatched := true }
+                  else candidate }
+              return some handle
+
+private def resetCancellationDispatch (runner : Runner) (exchangeId : Nat) : IO Unit :=
+  runner.state.atomically do
+    let st ← get
+    set { st with
+      admissions := st.admissions.map fun (candidate : Admission) =>
+        if candidate.exchangeId == exchangeId then
+          { candidate with cancelDispatched := false }
+        else candidate }
+
+private def dispatchShutdownCancel (runner : Runner) (exchangeId : Nat)
+    (handle : LlmClientLeanin.ExchangeHandle) : IO Bool := do
+  let task : LeanIn.Task.Async Unit := do
+    let _ ← LlmClientLeanin.ExchangeHandle.cancel handle
+    let observation ← LlmClientLeanin.ExchangeHandle.result handle
+    LeanIn.Task.Async.ofIO do
+      let _ ← settleAdmission runner exchangeId (some observation) none
       pure ()
   try
-    LeanIn.Runtime.Carriers.stop runner.carriers
-  catch _ => pure ()
-  try
-    LeanIn.Runtime.Carriers.join runner.carriers
-  catch _ => pure ()
+    let _ ← LeanIn.Runtime.Handle.spawn
+      (LeanIn.Runtime.handle runner.executor) .normal task
+    pure true
+  catch _ =>
+    resetCancellationDispatch runner exchangeId
+    pure false
+
+private partial def drainShutdown (runner : Runner) (deadlineNs : Nat) : IO Unit := do
+  let entries ← runner.state.atomically do
+    return (← get).admissions
+  if entries.isEmpty then
+    pure ()
+  else do
+    for entry in entries do
+      if !entry.resolving then
+        match ← claimCancellationDispatch runner entry.exchangeId with
+        | none => pure ()
+        | some handle =>
+            let _ ← dispatchShutdownCancel runner entry.exchangeId handle
+            pure ()
+    let stillLive ← runner.state.atomically do
+      return !(← get).admissions.isEmpty
+    if !stillLive then
+      pure ()
+    else
+      let nowNs ← IO.monoNanosNow
+      if nowNs >= deadlineNs then
+        pure ()
+      else do
+        IO.sleep 1
+        drainShutdown runner deadlineNs
+
+/-- Stop admitting exchanges, cancel and settle every admitted finite and streaming exchange
+through the separate control path, await every single settlement within the configured bounded
+wall-clock deadline, then stop and join the runner carriers only after all settlements have
+released their permits and emitted their records. Returns an explicit bounded incomplete-shutdown
+report naming the remaining count and ids when the deadline expires, without duplicating a record
+or releasing a live exchange's permit. A repeated shutdown after completion is a no-op. -/
+def shutdown (runner : Runner) : IO ShutdownReport := do
+  let finished? ← runner.state.atomically do
+    let st ← get
+    if st.shutdownFinished then return some st.lastShutdown else return none
+  match finished? with
+  | some (some report) => return report
+  | _ => pure ()
+  let startNs ← IO.monoNanosNow
+  let deadlineNs := startNs + runner.shutdownDeadlineMs * 1000000
+  try Handoff.stopAccepting runner.handoff catch _ => pure ()
+  runner.state.atomically do
+    let st ← get
+    set { st with
+      stopped := true
+      admissions := st.admissions.map fun (entry : Admission) =>
+        { entry with cancelDispatched := false } }
+  try runner.reaperStop.set true catch _ => pure ()
+  let taken ← try Handoff.takeAll runner.handoff catch _ => pure []
+  for entry in taken do
+    if !entry.runnerAdmitted then
+      let delivery : Delivery.DeliveryOutcome :=
+        match entry.phase with
+        | .pending => .notRun
+        | .claimed => .closedEarly
+      try
+        let _ ← LeanIn.Runtime.Handle.spawn
+          (LeanIn.Runtime.handle runner.executor) .normal
+          (reapEntryAsync runner entry delivery)
+        pure ()
+      catch _ => pure ()
+  drainShutdown runner deadlineNs
+  let remaining ← runner.state.atomically do
+    return (← get).admissions.map fun (entry : Admission) => entry.exchangeId
+  if remaining.isEmpty then
+    match ← runner.reaperTask.get with
+    | some task =>
+        let _ ← awaitRootTaskBounded task deadlineNs
+        pure ()
+    | none => pure ()
+    try LeanIn.Runtime.Carriers.stop runner.carriers catch _ => pure ()
+    try LeanIn.Runtime.Carriers.join runner.carriers catch _ => pure ()
+    let report : ShutdownReport := { complete := true, remaining := [] }
+    runner.state.atomically do
+      let st ← get
+      set { st with lastShutdown := some report, shutdownFinished := true }
+    pure report
+  else
+    let report : ShutdownReport := { complete := false, remaining := remaining }
+    runner.state.atomically do
+      let st ← get
+      set { st with lastShutdown := some report }
+    pure report
 
 private partial def drainFinite (handle : LlmClientLeanin.ExchangeHandle) (acc : ByteArray) :
     LeanIn.Task.Async (Except LlmClientLeanin.ExchangeError ByteArray) := do
@@ -379,14 +748,13 @@ refusal, spawn failure or pre-dispatch open error makes no record, and capacity 
 failure makes no credential lookup and no provider call. -/
 def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
     LeanIn.Runtime.Pinned (Except GatewayError LlmClientLeanin.FiniteResult) := do
-  let reserved ← LeanIn.Runtime.Pinned.liftIO (tryReserve runner)
-  if !reserved then
-    pure (.error .upstreamFailed)
-  else do
-    let exchangeId ← LeanIn.Runtime.Pinned.liftIO (nextExchangeId runner)
-    let channel ← LeanIn.Runtime.Pinned.liftIO
-      (LeanIn.Task.Sync.Channel.new
-        (Except GatewayError LlmClientLeanin.FiniteResult) 1)
+  match ← LeanIn.Runtime.Pinned.liftIO (admitFinite runner) with
+  | none =>
+      pure (.error .upstreamFailed)
+  | some exchangeId =>
+    let resultCell ← LeanIn.Runtime.Pinned.liftIO
+      (LeanIn.Task.Slot.new :
+        IO (LeanIn.Task.Slot (Except GatewayError LlmClientLeanin.FiniteResult)))
     let outcomeRef ← LeanIn.Runtime.Pinned.liftIO
       (IO.mkRef (none : Option (Except GatewayError LlmClientLeanin.FiniteResult)))
     let observationRef ← LeanIn.Runtime.Pinned.liftIO
@@ -400,6 +768,7 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
           | .error error =>
               pure (.error (mapClientError error))
           | .ok handle =>
+              LeanIn.Task.Async.ofIO (registerAdmittedHandle runner exchangeId handle)
               match ← LlmClientLeanin.ExchangeHandle.head handle with
               | .error error =>
                   let observation ← LlmClientLeanin.ExchangeHandle.result handle
@@ -421,14 +790,14 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
           let outcome? ← outcomeRef.get
           let outcome := outcome?.getD (.error .upstreamFailed)
           let observation? ← observationRef.get
-          release runner
           match observation? with
           | some observation =>
-              emitRecord runner exchangeId observation .responseUnconfirmed
-          | none => pure ()
+              settleAdmitted runner exchangeId observation .responseUnconfirmed
+          | none => settleAdmittedNoObservation runner exchangeId
           pure outcome
-        let _ ← LeanIn.Task.Sync.Channel.send channel mapped
-        pure ()
+        LeanIn.Task.Async.ofIO do
+          let _ ← LeanIn.Task.Slot.complete resultCell mapped
+          pure ()
       LeanIn.Task.Async.«finally» body fin
     let spawned ← LeanIn.Runtime.Pinned.liftIO do
       try
@@ -436,15 +805,12 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
           (LeanIn.Runtime.handle runner.executor) .normal job
         pure true
       catch _ =>
-        release runner
+        settleAdmittedNoObservation runner exchangeId
         pure false
     if !spawned then
       pure (.error .upstreamFailed)
-    else do
-      match ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Sync.Channel.recv channel) with
-      | .value result => pure result
-      | .closed => pure (.error .upstreamFailed)
-      | .empty => pure (.error .upstreamFailed)
+    else
+      LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await resultCell)
 
 /-- Open one streaming exchange handle on the runner executor, mapping pre-dispatch failures to
 closed gateway errors. -/
@@ -474,16 +840,18 @@ def next (runner : Runner) (handle : LlmClientLeanin.ExchangeHandle) :
     (runOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.next handle))
     (fun _ => pure (.error .transportFailure))
 
-/-- Await the client's single terminal observation. -/
+/-- Await the client's single terminal observation on the control path. -/
 def result (runner : Runner) (handle : LlmClientLeanin.ExchangeHandle) :
     LeanIn.Runtime.Pinned Llm.Lifecycle.Observation :=
-  runOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.result handle)
+  runControlOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.result handle)
 
-/-- First-wins cancellation of the client exchange, waiting for its one cleanup release. -/
+/-- First-wins cancellation of the client exchange on its separate control submission path,
+waiting for its one cleanup release. The upstream exchange settles cancelled at most once and its
+permit is released once by the owning handoff finalize. -/
 def cancel (runner : Runner) (handle : LlmClientLeanin.ExchangeHandle) :
     LeanIn.Runtime.Pinned Unit :=
   LeanIn.Runtime.Pinned.handle
-    (runOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.cancel handle))
+    (runControlOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.cancel handle))
     (fun _ => pure ())
 
 /-- Cancel the exchange if still live and return its single terminal observation, or `none` when
@@ -502,7 +870,8 @@ def reapExpiredClaim (runner : Runner) (entry : Handoff.Entry)
     (delivery : Delivery.DeliveryOutcome) : LeanIn.Runtime.Pinned Unit := do
   cancel runner entry.handle
   let observation ← result runner entry.handle
-  LeanIn.Runtime.Pinned.liftIO (finalizeRemoved runner entry.exchangeId observation delivery)
+  LeanIn.Runtime.Pinned.liftIO
+    (finalizeHandoffEntry runner entry observation delivery)
 
 end Runner
 

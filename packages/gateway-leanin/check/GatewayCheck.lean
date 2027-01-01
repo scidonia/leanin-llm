@@ -174,6 +174,9 @@ private def removeIfExists (path : String) : IO Unit := do
   if ← System.FilePath.pathExists path then
     try IO.FS.removeFile path catch _ => pure ()
 
+private def readSyncText (ctx : CheckState) (name : String) : IO String := do
+  try IO.FS.readFile (ctx.syncDir ++ "/" ++ name) catch _ => pure ""
+
 /-! ## Raw loopback HTTP/1.1 client -/
 
 structure ParsedResponse where
@@ -1969,6 +1972,1226 @@ private def scenarioStreamSiblingIsolation (ctx : CheckState) : IO Unit := do
   | .ok () => pure ()
   | .error error => recordFailure ctx s!"stream-sibling.server_outcome: {error}"
 
+private structure LaneObservation where
+  serverCount : Nat
+  serverTids : List UInt64
+  runnerCount : Nat
+  runnerTids : List UInt64
+  inFlight : Nat
+  active : Nat
+
+private def observeLane (server : Route.GatewayServer) : IO LaneObservation := do
+  let serverTids ← Route.GatewayServer.serverCarrierTids server
+  let runnerTids ← Exchange.Runner.carrierTids server.runner
+  let inFlight ← Exchange.Runner.inFlightCount server.runner
+  let active ← Exchange.Runner.activeExchangeCount server.runner
+  pure {
+    serverCount := Route.GatewayServer.serverCarrierCount server
+    serverTids := serverTids
+    runnerCount := Exchange.Runner.carrierCount server.runner
+    runnerTids := runnerTids
+    inFlight := inFlight
+    active := active
+  }
+
+private def sameTidSet (left right : List UInt64) : Bool :=
+  left.length == right.length &&
+    left.all (fun tid => right.contains tid) &&
+    right.all (fun tid => left.contains tid)
+
+private def checkLaneOwnership (ctx : CheckState) (label : String)
+    (obs : LaneObservation) : IO Unit := do
+  expectNat ctx (label ++ ".server_carrier_count") 2 obs.serverCount
+  expectNat ctx (label ++ ".server_carrier_tid_count") 2 obs.serverTids.length
+  expect ctx (label ++ ".server_carrier_tids_nonzero")
+    (obs.serverTids.all fun tid => tid != 0)
+  expect ctx (label ++ ".server_carrier_tids_distinct")
+    (obs.serverTids.eraseDups.length == obs.serverTids.length)
+  expectNat ctx (label ++ ".runner_carrier_count") 1 obs.runnerCount
+  expectNat ctx (label ++ ".runner_carrier_tid_count") 1 obs.runnerTids.length
+  expect ctx (label ++ ".runner_carrier_tid_nonzero")
+    (obs.runnerTids.all fun tid => tid != 0)
+  expect ctx (label ++ ".runner_tids_disjoint_from_server")
+    (obs.runnerTids.all fun tid => !(obs.serverTids.contains tid))
+
+private def expectLaneCounts (ctx : CheckState) (label : String) (expected maxInFlight : Nat)
+    (obs : LaneObservation) : IO Unit := do
+  expectNat ctx (label ++ ".in_flight_count") expected obs.inFlight
+  expectNat ctx (label ++ ".active_exchange_count") expected obs.active
+  expect ctx (label ++ ".within_max_in_flight")
+    (obs.inFlight <= maxInFlight && obs.active <= maxInFlight)
+
+private def expectLaneCarrierStability (ctx : CheckState) (label : String)
+    (base later : LaneObservation) : IO Unit := do
+  expect ctx (label ++ ".server_carrier_set_identical")
+    (sameTidSet base.serverTids later.serverTids)
+  expect ctx (label ++ ".server_carrier_count_identical")
+    (base.serverCount == later.serverCount)
+  expect ctx (label ++ ".runner_carrier_count_identical")
+    (base.runnerCount == later.runnerCount)
+  expect ctx (label ++ ".runner_carrier_tids_identical")
+    (base.runnerTids == later.runnerTids)
+
+private def scenarioLaneCapacityOwnership (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["lane-a-request", "lane-b-request", "lane-b-first-chunk-sent",
+      "lane-a-release", "lane-b-release"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← makeConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 10000
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let obsBefore ← observeLane server
+  checkLaneOwnership ctx "lane-capacity.before" obsBefore
+  expectLaneCounts ctx "lane-capacity.before" 0 2 obsBefore
+  setScenario ctx "stream-lane-capacity"
+  let aTask ← IO.asTask (tcpExchangeRaw port
+      (rawRequestAtPort ctx port reasonerBody)) _root_.Task.Priority.dedicated
+  let bTask ← IO.asTask (tcpExchangeRaw port
+      (rawRequestAtPort ctx port chatBody)) _root_.Task.Priority.dedicated
+  let bothDispatched ← waitForRequestCount ctx (before.2 + 2) 2000
+  expect ctx "lane-capacity.both_upstream_requests_recorded" bothDispatched
+  let bChunkSent ← waitForPath (ctx.syncDir ++ "/lane-b-first-chunk-sent") 600
+  expect ctx "lane-capacity.b_first_chunk_sent" bChunkSent
+  let obsDuring ← observeLane server
+  checkLaneOwnership ctx "lane-capacity.during" obsDuring
+  expectLaneCounts ctx "lane-capacity.during" 2 2 obsDuring
+  expectLaneCarrierStability ctx "lane-capacity.before_during" obsBefore obsDuring
+  let thirdResponse ← match ← tcpExchangeRawBounded port
+      (rawRequestAtPort ctx port chatBody) 3000 with
+    | some (.ok bytes) => pure (parseResponse bytes)
+    | some (.error detail) =>
+        recordFailure ctx s!"lane-capacity.third_capacity_refusal.transport: {detail}"
+        pure {}
+    | none =>
+        recordFailure ctx "lane-capacity.third_capacity_refusal.settle_timeout"
+        pure {}
+  assertError ctx "lane-capacity.third_capacity_refusal" thirdResponse 502
+    "upstream_failed" "server_error" none
+  expectNat ctx "lane-capacity.third_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "lane-capacity.third_upstream_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "lane-capacity.third_no_record" 0 (← records.get).size
+  IO.FS.writeFile (ctx.syncDir ++ "/lane-b-release") "release\n"
+  let bRecorded ← waitForCondition (do pure ((← records.get).size >= 1)) 600
+  expect ctx "lane-capacity.b_recorded" bRecorded
+  let bResponse ← match ← IO.wait bTask with
+    | .ok (.ok bytes) => pure (some (parseStreamResponse bytes))
+    | .ok (.error detail) =>
+        recordFailure ctx s!"lane-capacity.b.transport: {detail}"
+        pure none
+    | .error error =>
+        recordFailure ctx s!"lane-capacity.b.task: {error}"
+        pure none
+  match bResponse with
+  | some parsed =>
+      assertStreamSuccess ctx "lane-capacity.b" parsed streamFixture
+        (expectedRequestId? := some "synthetic-request-id-lane-b")
+  | none => pure ()
+  let obsAfterB ← observeLane server
+  checkLaneOwnership ctx "lane-capacity.after_b" obsAfterB
+  expectLaneCounts ctx "lane-capacity.after_b" 1 2 obsAfterB
+  expectLaneCarrierStability ctx "lane-capacity.before_after_b" obsBefore obsAfterB
+  IO.FS.writeFile (ctx.syncDir ++ "/lane-a-release") "release\n"
+  let aRecorded ← waitForCondition (do pure ((← records.get).size >= 2)) 600
+  expect ctx "lane-capacity.a_recorded" aRecorded
+  let aResponse ← match ← IO.wait aTask with
+    | .ok (.ok bytes) => pure (some (parseStreamResponse bytes))
+    | .ok (.error detail) =>
+        recordFailure ctx s!"lane-capacity.a.transport: {detail}"
+        pure none
+    | .error error =>
+        recordFailure ctx s!"lane-capacity.a.task: {error}"
+        pure none
+  match aResponse with
+  | some parsed =>
+      assertStreamSuccess ctx "lane-capacity.a" parsed streamFixture
+        (expectedRequestId? := some "synthetic-request-id-lane-a")
+  | none => pure ()
+  let obsAfterBoth ← observeLane server
+  checkLaneOwnership ctx "lane-capacity.after_both" obsAfterBoth
+  expectLaneCounts ctx "lane-capacity.after_both" 0 2 obsAfterBoth
+  expectLaneCarrierStability ctx "lane-capacity.before_after_both" obsBefore obsAfterBoth
+  let settledRecords ← records.get
+  expectNat ctx "lane-capacity.records_after_both" 2 settledRecords.size
+  let bRecord? := settledRecords.find? fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  let aRecord? := settledRecords.find? fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  match aRecord?, bRecord? with
+  | some aRecord, some bRecord =>
+      expect ctx "lane-capacity.a_record_success"
+        (aRecord.observation.outcome == .success && aRecord.upstreamCompleted &&
+          aRecord.delivery == .delivered)
+      expect ctx "lane-capacity.b_record_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered)
+      expect ctx "lane-capacity.ab_usage_retained"
+        (aRecord.observation.usage.availability == .complete &&
+          aRecord.observation.usage.input == .known 11 &&
+          aRecord.observation.usage.output == .known 7 &&
+          aRecord.observation.usage.totalReported == .known 18 &&
+          bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "lane-capacity.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "lane-capacity.ab_records_missing"
+  setScenario ctx "stream-success"
+  let cResponse ← sendStreamRawAtPort ctx port
+    (rawRequestAtPort ctx port chatBody)
+  assertStreamSuccess ctx "lane-capacity.c" cResponse streamFixture
+    (expectedRequestId? := some "synthetic-request-id-stream")
+  let cRecorded ← waitForCondition (do pure ((← records.get).size >= 3)) 200
+  expect ctx "lane-capacity.c_recorded" cRecorded
+  let obsAfterC ← observeLane server
+  checkLaneOwnership ctx "lane-capacity.after_c" obsAfterC
+  expectLaneCounts ctx "lane-capacity.after_c" 0 2 obsAfterC
+  expectLaneCarrierStability ctx "lane-capacity.before_after_c" obsBefore obsAfterC
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "lane-capacity.final_record_count" 3 finalRecords.size
+  let finalIds := finalRecords.toList.map fun record => record.exchangeId
+  expect ctx "lane-capacity.final_distinct_exchange_ids"
+    (finalIds.eraseDups.length == finalIds.length)
+  let chatRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  let reasonerRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  expectNat ctx "lane-capacity.chat_record_count" 2 chatRecords.size
+  expectNat ctx "lane-capacity.reasoner_record_count" 1 reasonerRecords.size
+  expect ctx "lane-capacity.all_records_delivered_success"
+    (finalRecords.all fun record =>
+      record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered &&
+        record.observation.usage.availability == .complete &&
+        record.observation.usage.input == .known 11 &&
+        record.observation.usage.output == .known 7 &&
+        record.observation.usage.totalReported == .known 18)
+  expectNat ctx "lane-capacity.credential_lookups" (before.1 + 3)
+    (← ctx.lookups.get)
+  expectNat ctx "lane-capacity.upstream_requests" (before.2 + 3)
+    (← stubRequestCount ctx)
+  let firstBody ← requestBody ctx (before.2 + 1)
+  let secondBody ← requestBody ctx (before.2 + 2)
+  let matchedAB :=
+    (firstBody == some reasonerBody && secondBody == some chatBody) ||
+      (firstBody == some chatBody && secondBody == some reasonerBody)
+  expect ctx "lane-capacity.upstream_request_pair_shape" matchedAB
+  if matchedAB then
+    let (aNumber, bNumber) :=
+      if firstBody == some reasonerBody then (before.2 + 1, before.2 + 2)
+      else (before.2 + 2, before.2 + 1)
+    checkUpstreamRequest ctx "lane-capacity.a_request" aNumber reasonerBody
+      "text/event-stream"
+    checkUpstreamRequest ctx "lane-capacity.b_request" bNumber chatBody
+      "text/event-stream"
+  checkUpstreamRequest ctx "lane-capacity.c_request" (before.2 + 3) chatBody
+    "text/event-stream"
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"lane-capacity.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"lane-capacity.server_outcome: {error}"
+
+private def capacityDetectorLabel (hasTerminalRecord upstreamPeerClosed : Bool) : String :=
+  if !hasTerminalRecord && !upstreamPeerClosed then "backpressured"
+  else if hasTerminalRecord && upstreamPeerClosed then "closed"
+  else "inconsistent"
+
+private def readPeerCapture (path : String) : IO (Option ByteArray) := do
+  try
+    if ← System.FilePath.pathExists path then
+      pure (some (← IO.FS.readBinFile path))
+    else
+      pure none
+  catch _ => pure none
+
+private def stallScenarioConfig (ctx : CheckState)
+    (records : IO.Ref (Array Delivery.GatewayExchangeRecord)) : IO GatewayConfig :=
+  makeConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    maxResponseBytes := 65536 * 1024
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    streamLimits := { maxPendingEventBytes := 1024 * 1024, maxResponseBytes := none }
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+
+private def checkStallControlExchange (ctx : CheckState) (port : Nat) (label : String)
+    (records : IO.Ref (Array Delivery.GatewayExchangeRecord))
+    (chatBody streamFixture : ByteArray) (expectedRecords : Nat) : IO Unit := do
+  setScenario ctx "stream-success"
+  let controlBefore ← snapshot ctx
+  let controlResponse ← sendStreamRawAtPort ctx port
+    (rawRequestAtPort ctx port chatBody)
+  assertStreamSuccess ctx (label ++ ".control") controlResponse streamFixture
+    (expectedRequestId? := some "synthetic-request-id-stream")
+  let controlRecorded ← waitForCondition
+    (do pure ((← records.get).size >= expectedRecords)) 400
+  expect ctx (label ++ ".control_recorded") controlRecorded
+  let recordsAfterControl ← records.get
+  expectNat ctx (label ++ ".records_after_control") expectedRecords
+    recordsAfterControl.size
+  match recordsAfterControl.toList.reverse with
+  | controlRecord :: _ =>
+      expect ctx (label ++ ".control_record_delivered")
+        (controlRecord.observation.outcome == .success &&
+          controlRecord.upstreamCompleted && controlRecord.delivery == .delivered)
+  | [] => recordFailure ctx (label ++ ".control_record_missing")
+  expectNat ctx (label ++ ".control_lookup_count") (controlBefore.1 + 1)
+    (← ctx.lookups.get)
+  expectNat ctx (label ++ ".control_upstream_request_count")
+    (controlBefore.2 + 1) (← stubRequestCount ctx)
+  checkUpstreamRequest ctx (label ++ ".control_request")
+    (controlBefore.2 + 1) chatBody "text/event-stream"
+
+private def scenarioCrossLaneCapacity (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["cl-peer-a-paused", "cl-peer-a-capture", "cl-peer-a-closed",
+      "cl-b-start", "cl-peer-b-first-chunk", "cl-a-close", "cl-b-release",
+      "cl-peer-b-capture", "cl-upstream-backpressured", "cl-a-request",
+      "cl-b-request", "cl-a-first-chunk-sent", "cl-b-first-chunk-sent"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← makeConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    maxResponseBytes := 65536 * 1024
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    streamLimits := { maxPendingEventBytes := 1024 * 1024, maxResponseBytes := none }
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let before ← snapshot ctx
+  setScenario ctx "stream-cross-lane-capacity"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "cross-lane-capacity", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aPaused ← waitForPath (ctx.syncDir ++ "/cl-peer-a-paused") 1200
+  expect ctx "cross-lane-capacity.a_head_paused" aPaused
+  let aChunkSent ← waitForPath (ctx.syncDir ++ "/cl-a-first-chunk-sent") 400
+  expect ctx "cross-lane-capacity.a_first_chunk_sent" aChunkSent
+  let backpressureReady ← waitForPath (ctx.syncDir ++ "/cl-upstream-backpressured") 3200
+  expect ctx "cross-lane-capacity.upstream_backpressure_observed" backpressureReady
+  let backpressureText ← readSyncText ctx "cl-upstream-backpressured"
+  expect ctx "cross-lane-capacity.upstream_backpressure_reached"
+    (containsSubstr backpressureText "reached=true")
+  emit "cross_lane_capacity_backpressure_signal"
+    (trimText (String.intercalate ";" (backpressureText.splitOn "\n")))
+  let activeFull ← Exchange.Runner.activeExchangeCount server.runner
+  let inFlightFull ← Exchange.Runner.inFlightCount server.runner
+  let recordsFull ← records.get
+  let peerClosedFull ← stubField ctx (before.2 + 1) "peer_closed"
+  let stubEndedFull ← stubField ctx (before.2 + 1) "stub_ended"
+  let fullLabel := capacityDetectorLabel (!recordsFull.isEmpty) (peerClosedFull == "true")
+  expect ctx "cross-lane-capacity.full_state_active_count" (activeFull == 1)
+  expect ctx "cross-lane-capacity.full_state_inflight_count" (inFlightFull == 1)
+  expectNat ctx "cross-lane-capacity.full_state_record_count" 0 recordsFull.size
+  expectEq ctx "cross-lane-capacity.full_state_upstream_peer_closed" "false"
+    peerClosedFull
+  expectEq ctx "cross-lane-capacity.full_state_upstream_stub_ended" "false"
+    stubEndedFull
+  emit "cross_lane_capacity_full_detector" fullLabel
+  expect ctx "cross-lane-capacity.full_detector_classifies_backpressured"
+    (fullLabel == "backpressured")
+  IO.FS.writeFile (ctx.syncDir ++ "/cl-b-start") "start\n"
+  let bFirstChunk ← waitForPath (ctx.syncDir ++ "/cl-peer-b-first-chunk") 1200
+  expect ctx "cross-lane-capacity.b_first_chunk_observed" bFirstChunk
+  let activeWithB ← Exchange.Runner.activeExchangeCount server.runner
+  expectNat ctx "cross-lane-capacity.active_count_with_sibling_b" 2 activeWithB
+  IO.FS.writeFile (ctx.syncDir ++ "/cl-a-close") "close\n"
+  let aClosed ← waitForPath (ctx.syncDir ++ "/cl-peer-a-closed") 800
+  expect ctx "cross-lane-capacity.a_peer_closed" aClosed
+  let aRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner")) 800
+  expect ctx "cross-lane-capacity.a_settled_within_bound" aRecorded
+  let upstreamClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 800
+  expect ctx "cross-lane-capacity.a_upstream_peer_closed" upstreamClosed
+  let recordsAfterA ← records.get
+  expectNat ctx "cross-lane-capacity.record_count_after_a" 1 recordsAfterA.size
+  let activeAfterA ← Exchange.Runner.activeExchangeCount server.runner
+  let closedLabel := capacityDetectorLabel (!recordsAfterA.isEmpty) upstreamClosed
+  emit "cross_lane_capacity_closed_detector" closedLabel
+  expect ctx "cross-lane-capacity.closed_detector_classifies_closed"
+    (closedLabel == "closed")
+  expect ctx "cross-lane-capacity.detector_distinguishes_full_from_closed"
+    (fullLabel != closedLabel)
+  match recordsAfterA.toList with
+  | [aRecord] =>
+      expect ctx "cross-lane-capacity.a_observation_cancelled"
+        (aRecord.observation.outcome == .cancelled)
+      expect ctx "cross-lane-capacity.a_delivery_closed_early"
+        (aRecord.delivery == .closedEarly)
+      expect ctx "cross-lane-capacity.a_upstream_not_completed"
+        (!aRecord.upstreamCompleted)
+      expect ctx "cross-lane-capacity.a_model_reasoner"
+        (aRecord.observation.requestedModel == "deepseek-reasoner")
+      emit "cross_lane_capacity_a_record"
+        (deliveryOutcomeText aRecord.delivery ++ ":" ++
+          observationOutcomeText aRecord.observation.outcome)
+  | _ => recordFailure ctx "cross-lane-capacity.a_record_shape"
+  expectNat ctx "cross-lane-capacity.active_count_after_a_with_b" 1 activeAfterA
+  IO.FS.writeFile (ctx.syncDir ++ "/cl-b-release") "release\n"
+  let bRecorded ← waitForCondition (do pure ((← records.get).size >= 2)) 800
+  expect ctx "cross-lane-capacity.b_recorded" bRecorded
+  let peerExit ← child.wait
+  expect ctx "cross-lane-capacity.peer_exit_zero" (peerExit == 0)
+  match ← readPeerCapture (ctx.syncDir ++ "/cl-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "cross_lane_capacity_b_status" (toString parsed.status)
+      emit "cross_lane_capacity_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "cross-lane-capacity.b" parsed streamFixture
+        (expectedRequestId? := some "synthetic-request-id-cl-b")
+  | none => recordFailure ctx "cross-lane-capacity.b_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/cl-peer-a-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "cross_lane_capacity_a_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "cross-lane-capacity.a_wire_head_present" parsed.headPresent
+      expectNat ctx "cross-lane-capacity.a_wire_status" 200 parsed.status
+      expect ctx "cross-lane-capacity.a_wire_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "cross-lane-capacity.a_wire_incomplete" (!parsed.complete)
+  | none => recordFailure ctx "cross-lane-capacity.a_capture_missing"
+  let finalRecords ← records.get
+  expectNat ctx "cross-lane-capacity.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "cross-lane-capacity.a_record_count" 1 aRecords.size
+  expectNat ctx "cross-lane-capacity.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "cross-lane-capacity.a_final_cancelled_closed_early"
+        (aRecord.observation.outcome == .cancelled &&
+          aRecord.delivery == .closedEarly && !aRecord.upstreamCompleted)
+      expect ctx "cross-lane-capacity.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered)
+      expect ctx "cross-lane-capacity.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "cross-lane-capacity.ab_record_shape"
+  expectEq ctx "cross-lane-capacity.a_upstream_stub_ended" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "cross-lane-capacity.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "cross-lane-capacity.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  checkUpstreamRequest ctx "cross-lane-capacity.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "cross-lane-capacity.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  expectNat ctx "cross-lane-capacity.final_in_flight"
+    0 (← Exchange.Runner.inFlightCount server.runner)
+  setScenario ctx "stream-success"
+  let controlBefore ← snapshot ctx
+  let controlResponse ← sendStreamRawAtPort ctx port
+    (rawRequestAtPort ctx port chatBody)
+  assertStreamSuccess ctx "cross-lane-capacity.control" controlResponse streamFixture
+    (expectedRequestId? := some "synthetic-request-id-stream")
+  let controlRecorded ← waitForCondition (do pure ((← records.get).size >= 3)) 400
+  expect ctx "cross-lane-capacity.control_recorded" controlRecorded
+  let recordsAfterControl ← records.get
+  expectNat ctx "cross-lane-capacity.records_after_control" 3 recordsAfterControl.size
+  match recordsAfterControl.toList.reverse with
+  | controlRecord :: _ =>
+      expect ctx "cross-lane-capacity.control_record_delivered"
+        (controlRecord.observation.outcome == .success &&
+          controlRecord.upstreamCompleted && controlRecord.delivery == .delivered)
+  | [] => recordFailure ctx "cross-lane-capacity.control_record_missing"
+  expectNat ctx "cross-lane-capacity.control_lookup_count" (controlBefore.1 + 1)
+    (← ctx.lookups.get)
+  expectNat ctx "cross-lane-capacity.control_upstream_request_count"
+    (controlBefore.2 + 1) (← stubRequestCount ctx)
+  checkUpstreamRequest ctx "cross-lane-capacity.control_request"
+    (controlBefore.2 + 1) chatBody "text/event-stream"
+  expectNat ctx "cross-lane-capacity.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"cross-lane-capacity.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"cross-lane-capacity.server_outcome: {error}"
+
+private def scenarioCancelQueuedData (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["cq-peer-a-capture", "cq-peer-a-first-chunk", "cq-peer-a-closed",
+      "cq-b-start", "cq-peer-b-first-chunk", "cq-a-close", "cq-b-release",
+      "cq-peer-b-capture", "cq-a-body-queued", "cq-a-request", "cq-b-request",
+      "cq-a-first-chunk-sent", "cq-b-first-chunk-sent"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← makeConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    maxResponseBytes := 65536 * 1024
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    streamLimits := { maxPendingEventBytes := 1024 * 1024, maxResponseBytes := none }
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let before ← snapshot ctx
+  setScenario ctx "stream-cancel-queued"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "cancel-queued-data", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aFirstChunk ← waitForPath (ctx.syncDir ++ "/cq-peer-a-first-chunk") 1200
+  expect ctx "cancel-queued-data.a_first_chunk_observed" aFirstChunk
+  let queuedReady ← waitForPath (ctx.syncDir ++ "/cq-a-body-queued") 3200
+  expect ctx "cancel-queued-data.queued_body_data_observed" queuedReady
+  let queuedText ← readSyncText ctx "cq-a-body-queued"
+  expect ctx "cancel-queued-data.queued_body_data_byte_queued"
+    (containsSubstr queuedText "reached=true")
+  emit "cancel_queued_data_body_signal"
+    (trimText (String.intercalate ";" (queuedText.splitOn "\n")))
+  let activeFull ← Exchange.Runner.activeExchangeCount server.runner
+  let recordsFull ← records.get
+  let peerClosedFull ← stubField ctx (before.2 + 1) "peer_closed"
+  expect ctx "cancel-queued-data.full_state_active_count" (activeFull == 1)
+  expectNat ctx "cancel-queued-data.full_state_record_count" 0 recordsFull.size
+  expectEq ctx "cancel-queued-data.full_state_upstream_peer_closed" "false"
+    peerClosedFull
+  IO.FS.writeFile (ctx.syncDir ++ "/cq-b-start") "start\n"
+  let bFirstChunk ← waitForPath (ctx.syncDir ++ "/cq-peer-b-first-chunk") 1200
+  expect ctx "cancel-queued-data.b_first_chunk_observed" bFirstChunk
+  let activeWithB ← Exchange.Runner.activeExchangeCount server.runner
+  expectNat ctx "cancel-queued-data.active_count_with_sibling_b" 2 activeWithB
+  IO.FS.writeFile (ctx.syncDir ++ "/cq-a-close") "close\n"
+  let aClosed ← waitForPath (ctx.syncDir ++ "/cq-peer-a-closed") 800
+  expect ctx "cancel-queued-data.a_peer_closed" aClosed
+  let upstreamClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 800
+  expect ctx "cancel-queued-data.a_upstream_closed_within_bound" upstreamClosed
+  let aRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner")) 800
+  expect ctx "cancel-queued-data.a_settled_within_bound" aRecorded
+  let recordsAfterA ← records.get
+  expectNat ctx "cancel-queued-data.record_count_after_a" 1 recordsAfterA.size
+  match recordsAfterA.toList with
+  | [aRecord] =>
+      expect ctx "cancel-queued-data.a_observation_cancelled"
+        (aRecord.observation.outcome == .cancelled)
+      expect ctx "cancel-queued-data.a_delivery_closed_early"
+        (aRecord.delivery == .closedEarly)
+      expect ctx "cancel-queued-data.a_upstream_not_completed"
+        (!aRecord.upstreamCompleted)
+      emit "cancel_queued_data_a_record"
+        (deliveryOutcomeText aRecord.delivery ++ ":" ++
+          observationOutcomeText aRecord.observation.outcome)
+  | _ => recordFailure ctx "cancel-queued-data.a_record_shape"
+  expectNat ctx "cancel-queued-data.active_count_after_a_with_b" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  match ← readPeerCapture (ctx.syncDir ++ "/cq-peer-a-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "cancel_queued_data_a_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "cancel-queued-data.a_wire_head_present" parsed.headPresent
+      expectNat ctx "cancel-queued-data.a_wire_status" 200 parsed.status
+      expect ctx "cancel-queued-data.a_wire_decoded_prefix_nonempty"
+        (!parsed.decoded.isEmpty)
+      expect ctx "cancel-queued-data.a_wire_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "cancel-queued-data.a_wire_incomplete" (!parsed.complete)
+  | none => recordFailure ctx "cancel-queued-data.a_capture_missing"
+  expectEq ctx "cancel-queued-data.a_upstream_stub_ended" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  IO.FS.writeFile (ctx.syncDir ++ "/cq-b-release") "release\n"
+  let bRecorded ← waitForCondition (do pure ((← records.get).size >= 2)) 800
+  expect ctx "cancel-queued-data.b_recorded" bRecorded
+  let peerExit ← child.wait
+  expect ctx "cancel-queued-data.peer_exit_zero" (peerExit == 0)
+  match ← readPeerCapture (ctx.syncDir ++ "/cq-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "cancel_queued_data_b_status" (toString parsed.status)
+      emit "cancel_queued_data_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "cancel-queued-data.b" parsed streamFixture
+        (expectedRequestId? := some "synthetic-request-id-cq-b")
+  | none => recordFailure ctx "cancel-queued-data.b_capture_missing"
+  let finalRecords ← records.get
+  expectNat ctx "cancel-queued-data.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "cancel-queued-data.a_record_count" 1 aRecords.size
+  expectNat ctx "cancel-queued-data.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "cancel-queued-data.a_final_cancelled_closed_early"
+        (aRecord.observation.outcome == .cancelled &&
+          aRecord.delivery == .closedEarly && !aRecord.upstreamCompleted)
+      expect ctx "cancel-queued-data.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered)
+      expect ctx "cancel-queued-data.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "cancel-queued-data.ab_record_shape"
+  expectEq ctx "cancel-queued-data.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "cancel-queued-data.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  checkUpstreamRequest ctx "cancel-queued-data.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "cancel-queued-data.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  expectNat ctx "cancel-queued-data.final_in_flight"
+    0 (← Exchange.Runner.inFlightCount server.runner)
+  setScenario ctx "stream-success"
+  let controlBefore ← snapshot ctx
+  let controlResponse ← sendStreamRawAtPort ctx port
+    (rawRequestAtPort ctx port chatBody)
+  assertStreamSuccess ctx "cancel-queued-data.control" controlResponse streamFixture
+    (expectedRequestId? := some "synthetic-request-id-stream")
+  let controlRecorded ← waitForCondition (do pure ((← records.get).size >= 3)) 400
+  expect ctx "cancel-queued-data.control_recorded" controlRecorded
+  let recordsAfterControl ← records.get
+  expectNat ctx "cancel-queued-data.records_after_control" 3
+    recordsAfterControl.size
+  match recordsAfterControl.toList.reverse with
+  | controlRecord :: _ =>
+      expect ctx "cancel-queued-data.control_record_delivered"
+        (controlRecord.observation.outcome == .success &&
+          controlRecord.upstreamCompleted && controlRecord.delivery == .delivered)
+  | [] => recordFailure ctx "cancel-queued-data.control_record_missing"
+  expectNat ctx "cancel-queued-data.control_lookup_count" (controlBefore.1 + 1)
+    (← ctx.lookups.get)
+  expectNat ctx "cancel-queued-data.control_upstream_request_count"
+    (controlBefore.2 + 1) (← stubRequestCount ctx)
+  checkUpstreamRequest ctx "cancel-queued-data.control_request"
+    (controlBefore.2 + 1) chatBody "text/event-stream"
+  expectNat ctx "cancel-queued-data.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"cancel-queued-data.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"cancel-queued-data.server_outcome: {error}"
+
+private def scenarioStallAfterChunk (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["sac-a-request", "sac-a-first-chunk-sent", "sac-a-release",
+      "sac-b-request", "sac-b-start", "sac-peer-a-prefix", "sac-peer-a-first-chunk",
+      "sac-peer-a-capture", "sac-peer-a-complete", "sac-peer-b-capture",
+      "sac-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let aRequestId := "synthetic-request-id-sac-a"
+  let bRequestId := "synthetic-request-id-sac-b"
+  setScenario ctx "stream-stall-after-chunk"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-after-chunk", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aObserved ← waitForPath (ctx.syncDir ++ "/sac-peer-a-first-chunk") 1200
+  expect ctx "stall-after-chunk.a_first_chunk_observed" aObserved
+  let aStubChunk ← waitForPath (ctx.syncDir ++ "/sac-a-first-chunk-sent") 400
+  expect ctx "stall-after-chunk.a_stub_first_chunk_sent" aStubChunk
+  expectNat ctx "stall-after-chunk.records_while_a_held" 0 (← records.get).size
+  expectNat ctx "stall-after-chunk.active_while_a_held" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  expectNat ctx "stall-after-chunk.in_flight_while_a_held" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  IO.FS.writeFile (ctx.syncDir ++ "/sac-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/sac-peer-b-complete") 2000
+  expect ctx "stall-after-chunk.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-after-chunk.b_recorded_before_a_release" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/sac-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_after_chunk_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-after-chunk.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-after-chunk.b_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/sac-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_after_chunk_a_prefix_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "stall-after-chunk.a_prefix_head_present" parsed.headPresent
+      expectNat ctx "stall-after-chunk.a_prefix_status" 200 parsed.status
+      expect ctx "stall-after-chunk.a_prefix_decoded_nonempty" (!parsed.decoded.isEmpty)
+      expect ctx "stall-after-chunk.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-after-chunk.a_prefix_incomplete" (!parsed.complete)
+      expect ctx "stall-after-chunk.a_prefix_is_fixture_prefix"
+        (isBytePrefix parsed.decoded streamFixture)
+  | none => recordFailure ctx "stall-after-chunk.a_prefix_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-after-chunk.records_before_a_release" 1 recordsHeld.size
+  expect ctx "stall-after-chunk.a_record_absent_before_release"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-after-chunk.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-after-chunk.request_count_before_release" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-after-chunk.lookup_count_before_release" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-after-chunk.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-after-chunk.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  expectEq ctx "stall-after-chunk.a_upstream_peer_closed_while_held" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-after-chunk.a_upstream_stub_ended_while_held" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  IO.FS.writeFile (ctx.syncDir ++ "/sac-a-release") "release\n"
+  let aCompleted ← waitForPath (ctx.syncDir ++ "/sac-peer-a-complete") 2000
+  expect ctx "stall-after-chunk.a_wire_complete_after_release" aCompleted
+  let peerExit ← child.wait
+  expect ctx "stall-after-chunk.peer_exit_zero" (peerExit == 0)
+  match ← readPeerCapture (ctx.syncDir ++ "/sac-peer-a-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_after_chunk_a_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-after-chunk.a" parsed streamFixture
+        (expectedRequestId? := some aRequestId)
+  | none => recordFailure ctx "stall-after-chunk.a_capture_missing"
+  let aRecorded ← waitForCondition (do pure ((← records.get).size >= 2)) 600
+  expect ctx "stall-after-chunk.a_recorded_after_release" aRecorded
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-after-chunk.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-after-chunk.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-after-chunk.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-after-chunk.a_final_delivered_success"
+        (aRecord.observation.outcome == .success && aRecord.upstreamCompleted &&
+          aRecord.delivery == .delivered && aRecord.observation.usage.availability == .complete &&
+          aRecord.observation.usage.input == .known 11 &&
+          aRecord.observation.usage.output == .known 7 &&
+          aRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-after-chunk.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered && bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-after-chunk.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-after-chunk.ab_record_shape"
+  expectEq ctx "stall-after-chunk.a_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-after-chunk.a_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-after-chunk.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-after-chunk.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-after-chunk.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-after-chunk.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-after-chunk.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-after-chunk.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-after-chunk" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-after-chunk.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-after-chunk.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-after-chunk.server_outcome: {error}"
+
+private def scenarioStallWaitingHeaders (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["swh-a-request", "swh-a-release", "swh-b-request", "swh-b-start",
+      "swh-peer-a-prefix", "swh-peer-a-held", "swh-peer-a-capture",
+      "swh-peer-a-complete", "swh-peer-b-capture", "swh-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let aRequestId := "synthetic-request-id-swh-a"
+  let bRequestId := "synthetic-request-id-swh-b"
+  setScenario ctx "stream-stall-waiting-headers"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-waiting-headers", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aHeld ← waitForPath (ctx.syncDir ++ "/swh-peer-a-held") 1200
+  expect ctx "stall-waiting-headers.a_upstream_request_held" aHeld
+  expectNat ctx "stall-waiting-headers.records_while_a_held" 0 (← records.get).size
+  expectNat ctx "stall-waiting-headers.active_while_a_held" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  IO.FS.writeFile (ctx.syncDir ++ "/swh-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/swh-peer-b-complete") 2000
+  expect ctx "stall-waiting-headers.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-waiting-headers.b_recorded_before_a_head_release" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/swh-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_waiting_headers_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-waiting-headers.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-waiting-headers.b_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/swh-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_waiting_headers_a_prefix_size" (toString bytes.size)
+      expectNat ctx "stall-waiting-headers.a_prefix_size" 0 bytes.size
+      expect ctx "stall-waiting-headers.a_prefix_no_head" (!parsed.headPresent)
+      expect ctx "stall-waiting-headers.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-waiting-headers.a_prefix_incomplete" (!parsed.complete)
+  | none => recordFailure ctx "stall-waiting-headers.a_prefix_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-waiting-headers.records_before_a_release" 1 recordsHeld.size
+  expect ctx "stall-waiting-headers.a_record_absent_before_head_release"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-waiting-headers.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-waiting-headers.request_count_before_release" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-waiting-headers.lookup_count_before_release" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-waiting-headers.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-waiting-headers.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  expectEq ctx "stall-waiting-headers.a_upstream_peer_closed_while_held" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-waiting-headers.a_upstream_stub_ended_while_held" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  IO.FS.writeFile (ctx.syncDir ++ "/swh-a-release") "release\n"
+  let aCompleted ← waitForPath (ctx.syncDir ++ "/swh-peer-a-complete") 2000
+  expect ctx "stall-waiting-headers.a_wire_complete_after_release" aCompleted
+  let peerExit ← child.wait
+  expect ctx "stall-waiting-headers.peer_exit_zero" (peerExit == 0)
+  match ← readPeerCapture (ctx.syncDir ++ "/swh-peer-a-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_waiting_headers_a_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-waiting-headers.a" parsed streamFixture
+        (expectedRequestId? := some aRequestId)
+  | none => recordFailure ctx "stall-waiting-headers.a_capture_missing"
+  let aRecorded ← waitForCondition (do pure ((← records.get).size >= 2)) 600
+  expect ctx "stall-waiting-headers.a_recorded_after_release" aRecorded
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-waiting-headers.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-waiting-headers.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-waiting-headers.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-waiting-headers.a_final_delivered_success"
+        (aRecord.observation.outcome == .success && aRecord.upstreamCompleted &&
+          aRecord.delivery == .delivered &&
+          aRecord.observation.usage.availability == .complete &&
+          aRecord.observation.usage.input == .known 11 &&
+          aRecord.observation.usage.output == .known 7 &&
+          aRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-waiting-headers.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered &&
+          bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-waiting-headers.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-waiting-headers.ab_record_shape"
+  expectEq ctx "stall-waiting-headers.a_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-waiting-headers.a_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-waiting-headers.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-waiting-headers.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-waiting-headers.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-waiting-headers.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-waiting-headers.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-waiting-headers.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-waiting-headers" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-waiting-headers.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-waiting-headers.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-waiting-headers.server_outcome: {error}"
+
+private def scenarioStallDownstreamWrites (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["sdw-a-request", "sdw-a-first-chunk-sent", "sdw-a-upstream-backpressured",
+      "sdw-b-request", "sdw-b-start", "sdw-a-close", "sdw-peer-a-prefix",
+      "sdw-peer-a-paused", "sdw-peer-a-closed", "sdw-peer-b-capture",
+      "sdw-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let bRequestId := "synthetic-request-id-sdw-b"
+  setScenario ctx "stream-stall-downstream-writes"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-downstream-writes", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aPaused ← waitForPath (ctx.syncDir ++ "/sdw-peer-a-paused") 1200
+  expect ctx "stall-downstream-writes.a_head_paused" aPaused
+  let aChunkSent ← waitForPath (ctx.syncDir ++ "/sdw-a-first-chunk-sent") 800
+  expect ctx "stall-downstream-writes.a_first_chunk_sent" aChunkSent
+  let backpressureReady ← waitForPath
+    (ctx.syncDir ++ "/sdw-a-upstream-backpressured") 3200
+  expect ctx "stall-downstream-writes.upstream_backpressure_observed" backpressureReady
+  let backpressureText ← readSyncText ctx "sdw-a-upstream-backpressured"
+  expect ctx "stall-downstream-writes.upstream_backpressure_reached"
+    (containsSubstr backpressureText "reached=true")
+  emit "stall_downstream_writes_backpressure_signal"
+    (trimText (String.intercalate ";" (backpressureText.splitOn "\n")))
+  expectNat ctx "stall-downstream-writes.records_while_a_paused" 0
+    (← records.get).size
+  expectNat ctx "stall-downstream-writes.active_while_a_paused" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  expectNat ctx "stall-downstream-writes.in_flight_while_a_paused" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectEq ctx "stall-downstream-writes.a_upstream_peer_closed_while_paused" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  IO.FS.writeFile (ctx.syncDir ++ "/sdw-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/sdw-peer-b-complete") 2000
+  expect ctx "stall-downstream-writes.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-downstream-writes.b_recorded_before_a_close" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/sdw-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_downstream_writes_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-downstream-writes.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-downstream-writes.b_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/sdw-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_downstream_writes_a_prefix_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "stall-downstream-writes.a_prefix_head_present" parsed.headPresent
+      expectNat ctx "stall-downstream-writes.a_prefix_status" 200 parsed.status
+      expect ctx "stall-downstream-writes.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-downstream-writes.a_prefix_incomplete" (!parsed.complete)
+  | none => recordFailure ctx "stall-downstream-writes.a_prefix_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-downstream-writes.records_before_a_close" 1 recordsHeld.size
+  expect ctx "stall-downstream-writes.a_record_absent_before_close"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-downstream-writes.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-downstream-writes.request_count_before_close" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-downstream-writes.lookup_count_before_close" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-downstream-writes.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-downstream-writes.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  IO.FS.writeFile (ctx.syncDir ++ "/sdw-a-close") "close\n"
+  let aClosed ← waitForPath (ctx.syncDir ++ "/sdw-peer-a-closed") 800
+  expect ctx "stall-downstream-writes.a_peer_closed" aClosed
+  let upstreamClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 800
+  expect ctx "stall-downstream-writes.a_upstream_peer_closed" upstreamClosed
+  let aRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner")) 800
+  expect ctx "stall-downstream-writes.a_settled" aRecorded
+  let peerExit ← child.wait
+  expect ctx "stall-downstream-writes.peer_exit_zero" (peerExit == 0)
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-downstream-writes.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-downstream-writes.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-downstream-writes.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-downstream-writes.a_final_cancelled_closed_early"
+        (aRecord.observation.outcome == .cancelled &&
+          aRecord.delivery == .closedEarly && !aRecord.upstreamCompleted)
+      expect ctx "stall-downstream-writes.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered &&
+          bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-downstream-writes.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-downstream-writes.ab_record_shape"
+  expectEq ctx "stall-downstream-writes.a_upstream_stub_ended" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-downstream-writes.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-downstream-writes.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-downstream-writes.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-downstream-writes.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-downstream-writes.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-downstream-writes.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-downstream-writes" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-downstream-writes.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-downstream-writes.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-downstream-writes.server_outcome: {error}"
+
+private def scenarioStallCancelled (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["sca-a-request", "sca-a-first-chunk-sent", "sca-b-request",
+      "sca-b-start", "sca-a-close", "sca-peer-a-prefix",
+      "sca-peer-a-first-chunk", "sca-peer-a-closed", "sca-peer-b-capture",
+      "sca-peer-b-complete"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← stallScenarioConfig ctx records
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let before ← snapshot ctx
+  let bRequestId := "synthetic-request-id-sca-b"
+  setScenario ctx "stream-stall-cancelled"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "stall-cancelled", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aFirstChunk ← waitForPath (ctx.syncDir ++ "/sca-peer-a-first-chunk") 1200
+  expect ctx "stall-cancelled.a_first_chunk_observed" aFirstChunk
+  let aStubChunk ← waitForPath (ctx.syncDir ++ "/sca-a-first-chunk-sent") 400
+  expect ctx "stall-cancelled.a_stub_first_chunk_sent" aStubChunk
+  expectNat ctx "stall-cancelled.records_while_a_held" 0 (← records.get).size
+  expectNat ctx "stall-cancelled.active_while_a_held" 1
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  expectNat ctx "stall-cancelled.in_flight_while_a_held" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectEq ctx "stall-cancelled.a_upstream_peer_closed_while_held" "false"
+    (← stubField ctx (before.2 + 1) "peer_closed")
+  expectEq ctx "stall-cancelled.a_upstream_stub_ended_while_held" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  match ← readPeerCapture (ctx.syncDir ++ "/sca-peer-a-prefix") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_cancelled_a_prefix_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "stall-cancelled.a_prefix_head_present" parsed.headPresent
+      expectNat ctx "stall-cancelled.a_prefix_status" 200 parsed.status
+      expect ctx "stall-cancelled.a_prefix_decoded_nonempty" (!parsed.decoded.isEmpty)
+      expect ctx "stall-cancelled.a_prefix_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "stall-cancelled.a_prefix_incomplete" (!parsed.complete)
+      expect ctx "stall-cancelled.a_prefix_is_fixture_prefix"
+        (isBytePrefix parsed.decoded streamFixture)
+  | none => recordFailure ctx "stall-cancelled.a_prefix_missing"
+  IO.FS.writeFile (ctx.syncDir ++ "/sca-b-start") "start\n"
+  let bComplete ← waitForPath (ctx.syncDir ++ "/sca-peer-b-complete") 2000
+  expect ctx "stall-cancelled.b_wire_complete" bComplete
+  let bRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat")) 600
+  expect ctx "stall-cancelled.b_recorded_before_a_cancel" bRecorded
+  match ← readPeerCapture (ctx.syncDir ++ "/sca-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "stall_cancelled_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "stall-cancelled.b" parsed streamFixture
+        (expectedRequestId? := some bRequestId)
+  | none => recordFailure ctx "stall-cancelled.b_capture_missing"
+  let recordsHeld ← records.get
+  expectNat ctx "stall-cancelled.records_before_a_cancel" 1 recordsHeld.size
+  expect ctx "stall-cancelled.a_record_absent_before_cancel"
+    (!(recordsHeld.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner"))
+  expect ctx "stall-cancelled.record_detector_control_sees_b"
+    (recordsHeld.any fun record =>
+      record.observation.requestedModel == "deepseek-chat" &&
+        record.observation.outcome == .success && record.upstreamCompleted &&
+        record.delivery == .delivered)
+  expectNat ctx "stall-cancelled.request_count_before_cancel" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-cancelled.lookup_count_before_cancel" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "stall-cancelled.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "stall-cancelled.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  IO.FS.writeFile (ctx.syncDir ++ "/sca-a-close") "close\n"
+  let aClosed ← waitForPath (ctx.syncDir ++ "/sca-peer-a-closed") 800
+  expect ctx "stall-cancelled.a_peer_closed" aClosed
+  let upstreamClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 800
+  expect ctx "stall-cancelled.a_upstream_peer_closed" upstreamClosed
+  let aRecorded ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-reasoner")) 800
+  expect ctx "stall-cancelled.a_settled_after_cancel" aRecorded
+  let peerExit ← child.wait
+  expect ctx "stall-cancelled.peer_exit_zero" (peerExit == 0)
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "stall-cancelled.final_record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "stall-cancelled.a_record_count" 1 aRecords.size
+  expectNat ctx "stall-cancelled.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "stall-cancelled.a_final_cancelled_closed_early"
+        (aRecord.observation.outcome == .cancelled &&
+          aRecord.delivery == .closedEarly && !aRecord.upstreamCompleted)
+      expect ctx "stall-cancelled.b_final_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered &&
+          bRecord.observation.usage.availability == .complete &&
+          bRecord.observation.usage.input == .known 11 &&
+          bRecord.observation.usage.output == .known 7 &&
+          bRecord.observation.usage.totalReported == .known 18)
+      expect ctx "stall-cancelled.ab_distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "stall-cancelled.ab_record_shape"
+  expectEq ctx "stall-cancelled.a_upstream_stub_ended" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "stall-cancelled.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "stall-cancelled.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "stall-cancelled.final_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "stall-cancelled.final_lookup_count" (before.1 + 2)
+    (← ctx.lookups.get)
+  expectNat ctx "stall-cancelled.final_in_flight" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "stall-cancelled.final_active" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  checkStallControlExchange ctx port "stall-cancelled" records chatBody
+    streamFixture 3
+  expectNat ctx "stall-cancelled.final_active_after_control" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"stall-cancelled.server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"stall-cancelled.server_outcome: {error}"
+
 private def scenarioStreamLateClaim (ctx : CheckState) : IO Unit := do
   ctx.storeMode.set "ok"
   let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
@@ -3405,6 +4628,625 @@ private def scenarioFiniteRecordMixed (ctx : CheckState) : IO Unit := do
         (ids.all fun id => (ids.filter (fun other => other == id)).length == 1)
   | _ => recordFailure ctx "finite-record-mixed.record_shape"
 
+private def scenarioBoundedShutdown (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in [
+      "shutdown-role", "shutdown-finite-request", "shutdown-await-request",
+      "shutdown-pending-request", "shutdown-pending-sent", "shutdown-pending-reset",
+      "shutdown-pending-reset-done", "shutdown-pending-head-release",
+      "shutdown-pending-head-sent", "shutdown-claimed-request",
+      "shutdown-claimed-first-chunk-sent", "shutdown-phase4-first-chunk",
+      "shutdown-release-finite", "shutdown-release-await"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← makeConfigWith ctx {
+    maxInFlight := 4
+    exchangeDeadlineMs := 30000
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let finiteBody ← bodyFixture ctx "success_chat.json"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let before ← snapshot ctx
+  setScenario ctx "stream-shutdown-phases"
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-role") "finite\n"
+  let finiteTask ← IO.asTask
+    (tcpExchangeRaw port (rawRequestAtPort ctx port finiteBody))
+    _root_.Task.Priority.dedicated
+  let finiteArrived ← waitForRequestCount ctx (before.2 + 1) 2000
+  expect ctx "bounded-shutdown.finite_dispatched" finiteArrived
+  let finiteReady ← waitForPath (ctx.syncDir ++ "/shutdown-finite-request") 600
+  expect ctx "bounded-shutdown.finite_ready" finiteReady
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-role") "await-head\n"
+  let awaitTask ← IO.asTask
+    (tcpExchangeRaw port (rawRequestAtPort ctx port reasonerBody))
+    _root_.Task.Priority.dedicated
+  let awaitArrived ← waitForRequestCount ctx (before.2 + 2) 2000
+  expect ctx "bounded-shutdown.await_head_dispatched" awaitArrived
+  let awaitReady ← waitForPath (ctx.syncDir ++ "/shutdown-await-request") 600
+  expect ctx "bounded-shutdown.await_head_ready" awaitReady
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-role") "pending\n"
+  let pendingChild ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "shutdown-pending", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let pendingSent ← waitForPath (ctx.syncDir ++ "/shutdown-pending-sent") 600
+  expect ctx "bounded-shutdown.pending_sent" pendingSent
+  let pendingArrived ← waitForRequestCount ctx (before.2 + 3) 2000
+  expect ctx "bounded-shutdown.pending_dispatched" pendingArrived
+  let pendingReady ← waitForPath (ctx.syncDir ++ "/shutdown-pending-request") 600
+  expect ctx "bounded-shutdown.pending_ready" pendingReady
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-pending-reset") "reset\n"
+  let pendingReset ← waitForPath (ctx.syncDir ++ "/shutdown-pending-reset-done") 600
+  expect ctx "bounded-shutdown.pending_reset_done" pendingReset
+  let pendingExit ← pendingChild.wait
+  expect ctx "bounded-shutdown.pending_peer_exit" (pendingExit == 0)
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-pending-head-release") "release\n"
+  let pendingHeadSent ← waitForPath (ctx.syncDir ++ "/shutdown-pending-head-sent") 600
+  expect ctx "bounded-shutdown.pending_head_sent" pendingHeadSent
+  IO.sleep 150
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-role") "claimed\n"
+  let claimedTask ← IO.asTask
+    (tcpIncrementalRaw port (rawRequestAtPort ctx port chatBody)
+      (fun decoded => decodedContainsAscii "Synthetic " decoded)
+      (IO.FS.writeFile (ctx.syncDir ++ "/shutdown-phase4-first-chunk") "observed\n")
+      false)
+    _root_.Task.Priority.dedicated
+  let claimedArrived ← waitForRequestCount ctx (before.2 + 4) 2000
+  expect ctx "bounded-shutdown.claimed_dispatched" claimedArrived
+  let claimedReady ← waitForPath (ctx.syncDir ++ "/shutdown-claimed-first-chunk-sent") 600
+  expect ctx "bounded-shutdown.claimed_ready" claimedReady
+  let claimedChunk ← waitForPath (ctx.syncDir ++ "/shutdown-phase4-first-chunk") 600
+  expect ctx "bounded-shutdown.claimed_first_chunk_observed" claimedChunk
+  expectNat ctx "bounded-shutdown.admitted_before_stop" 4
+    (← Exchange.Runner.inFlightCount server.runner)
+  let stopTask ← IO.asTask (server.stop) _root_.Task.Priority.dedicated
+  let stopOutcome ← waitTaskBounded stopTask 8000
+  match stopOutcome with
+  | none => recordFailure ctx "bounded-shutdown.stop_watchdog_expired"
+  | some (.error taskError) =>
+      recordFailure ctx s!"bounded-shutdown.stop_task_error: {taskError}"
+  | some (.ok (.error stopError)) =>
+      recordFailure ctx s!"bounded-shutdown.stop_error: {stopError}"
+  | some (.ok (.ok ())) => pure ()
+  expect ctx "bounded-shutdown.stop_returned"
+    (match stopOutcome with
+     | some (.ok (.ok ())) => true
+     | _ => false)
+  expectNat ctx "bounded-shutdown.in_flight_after_stop" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  let recordsSettled ← waitForCondition (do pure ((← records.get).size >= 4)) 400
+  expect ctx "bounded-shutdown.records_settled" recordsSettled
+  IO.sleep 150
+  let finalRecords ← records.get
+  expectNat ctx "bounded-shutdown.record_count" 4 finalRecords.size
+  let finiteRecords := finalRecords.filter fun record =>
+    record.delivery == .responseUnconfirmed
+  let preCommitRecords := finalRecords.filter fun record =>
+    record.delivery == .preCommitError
+  let pendingRecords := finalRecords.filter fun record =>
+    record.delivery == .notRun
+  let claimedRecords := finalRecords.filter fun record =>
+    record.delivery == .closedEarly
+  match finiteRecords.toList, preCommitRecords.toList,
+      pendingRecords.toList, claimedRecords.toList with
+  | [finiteRec], [preCommitRec], [pendingRec], [claimedRec] =>
+      expect ctx "bounded-shutdown.finite_record_cancelled"
+        (finiteRec.observation.outcome == .cancelled && !finiteRec.upstreamCompleted &&
+          finiteRec.observation.requestedModel == "deepseek-chat")
+      expect ctx "bounded-shutdown.pre_deposit_record_cancelled"
+        (preCommitRec.observation.outcome == .cancelled &&
+          !preCommitRec.upstreamCompleted &&
+          preCommitRec.observation.requestedModel == "deepseek-reasoner")
+      expect ctx "bounded-shutdown.pending_record_cancelled"
+        (pendingRec.observation.outcome == .cancelled && !pendingRec.upstreamCompleted &&
+          pendingRec.observation.requestedModel == "deepseek-chat")
+      expect ctx "bounded-shutdown.claimed_record_cancelled"
+        (claimedRec.observation.outcome == .cancelled && !claimedRec.upstreamCompleted &&
+          claimedRec.observation.requestedModel == "deepseek-chat")
+      let ids := [finiteRec.exchangeId, preCommitRec.exchangeId,
+        pendingRec.exchangeId, claimedRec.exchangeId]
+      expect ctx "bounded-shutdown.distinct_exchange_ids"
+        (ids.eraseDups.length == ids.length)
+  | _, _, _, _ => recordFailure ctx "bounded-shutdown.record_shape"
+  let anyUpstreamClosed (number : Nat) : IO Bool := do
+    let peerClosed ← stubField ctx number "peer_closed"
+    let stubEnded ← stubField ctx number "stub_ended"
+    pure (peerClosed == "true" || stubEnded == "true")
+  let allUpstreamClosed ← waitForCondition (do
+    let first ← anyUpstreamClosed (before.2 + 1)
+    let second ← anyUpstreamClosed (before.2 + 2)
+    let third ← anyUpstreamClosed (before.2 + 3)
+    let fourth ← anyUpstreamClosed (before.2 + 4)
+    pure (first && second && third && fourth)) 400
+  expect ctx "bounded-shutdown.upstream_all_closed" allUpstreamClosed
+  for offset in [1, 2, 3, 4] do
+    expect ctx ("bounded-shutdown.upstream_closed_" ++ toString offset)
+      (← anyUpstreamClosed (before.2 + offset))
+  expectNat ctx "bounded-shutdown.upstream_request_count" (before.2 + 4)
+    (← stubRequestCount ctx)
+  checkUpstreamRequest ctx "bounded-shutdown.finite_request" (before.2 + 1) finiteBody
+  checkUpstreamRequest ctx "bounded-shutdown.await_head_request" (before.2 + 2)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "bounded-shutdown.pending_request" (before.2 + 3)
+    chatBody "text/event-stream"
+  checkUpstreamRequest ctx "bounded-shutdown.claimed_request" (before.2 + 4)
+    chatBody "text/event-stream"
+  let secondShutdownOk ← try
+      let _ ← Exchange.Runner.shutdown server.runner
+      pure true
+    catch error =>
+      recordFailure ctx s!"bounded-shutdown.second_shutdown_error: {error}"
+      pure false
+  expect ctx "bounded-shutdown.second_shutdown_ok" secondShutdownOk
+  IO.sleep 150
+  expectNat ctx "bounded-shutdown.records_after_second_shutdown" 4
+    (← records.get).size
+  expectNat ctx "bounded-shutdown.in_flight_after_second_shutdown" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "bounded-shutdown.upstream_requests_after_second_shutdown"
+    (before.2 + 4) (← stubRequestCount ctx)
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-release-finite") "release\n"
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-release-await") "release\n"
+  let _ ← waitTaskBounded finiteTask 2000
+  let _ ← waitTaskBounded awaitTask 2000
+  let _ ← waitTaskBounded claimedTask 2000
+
+private def makeShutdownConfigWith (ctx : CheckState) (args : ConfigArgs)
+    (shutdownDeadlineMs : Nat) : IO GatewayConfig := do
+  let clock := args.clock.getD ctx.clock
+  let onExchange :=
+    args.onExchange.getD (fun record => ctx.records.modify fun records => records.push record)
+  match StaticBearer.ofString bearerSecret with
+  | .error error => throw (IO.userError s!"static bearer refused: {reprStr error}")
+  | .ok bearer =>
+      match buildDeployments ctx.stubPort with
+      | .error error => throw (IO.userError s!"deployment build failed: {reprStr error}")
+      | .ok deployments =>
+          match GatewayConfig.create deployments bearer
+              (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks clock
+              (requestLimits := { maxBodyBytes := maxBodyBytes })
+              (maxResponseBytes := args.maxResponseBytes)
+              (maxInFlight := args.maxInFlight)
+              (exchangeDeadlineMs := args.exchangeDeadlineMs)
+              (readDeadlineMs := args.readDeadlineMs)
+              (caFile := some ctx.caFile)
+              (handoffDeadlineMs := args.handoffDeadlineMs)
+              (maxPendingHandoffs := args.maxPendingHandoffs)
+              (streamLimits := args.streamLimits)
+              (onExchange := onExchange)
+              (shutdownDeadlineMs := shutdownDeadlineMs) with
+          | .ok config => pure config
+          | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
+
+private def scenarioBoundedShutdownReport (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let beforeConfig ← snapshot ctx
+  let defaultInputs ← match StaticBearer.ofString bearerSecret, buildDeployments ctx.stubPort with
+    | .ok bearer, .ok deployments => pure (some (bearer, deployments))
+    | _, _ => pure none
+  match defaultInputs with
+  | none => recordFailure ctx "bounded-shutdown-report.config_inputs"
+  | some (bearer, deployments) =>
+      let defaultResult := GatewayConfig.create deployments bearer
+        (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+      match defaultResult with
+      | .ok config =>
+          expectNat ctx "bounded-shutdown-report.config_default_shutdown_deadline" 5000
+            config.shutdownDeadlineMs
+          expectNat ctx "bounded-shutdown-report.config_default_max_in_flight" 4
+            config.maxInFlight
+          expectNat ctx "bounded-shutdown-report.config_default_exchange_deadline" 30000
+            config.exchangeDeadlineMs
+          expectNat ctx "bounded-shutdown-report.config_default_read_deadline" 30000
+            config.readDeadlineMs
+          expectNat ctx "bounded-shutdown-report.config_default_handoff_deadline" 5000
+            config.handoffDeadlineMs
+          expectNat ctx "bounded-shutdown-report.config_default_max_pending_handoffs" 4
+            config.maxPendingHandoffs
+          expectNat ctx "bounded-shutdown-report.config_default_max_response_bytes" 1048576
+            config.maxResponseBytes
+      | .error error =>
+          recordFailure ctx s!"bounded-shutdown-report.config_default_refused: {reprStr error}"
+      let zeroResult := GatewayConfig.create deployments bearer
+        (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+        (shutdownDeadlineMs := 0)
+      match zeroResult with
+      | .error (.invalidRequest (some "shutdownDeadlineMs")) => pure ()
+      | .error other =>
+          recordFailure ctx
+            s!"bounded-shutdown-report.config_zero_refusal: unexpected {reprStr other}"
+      | .ok _ => recordFailure ctx "bounded-shutdown-report.config_zero_accepted"
+  expectNat ctx "bounded-shutdown-report.config_no_provider_work_lookups" beforeConfig.1
+    (← ctx.lookups.get)
+  expectNat ctx "bounded-shutdown-report.config_no_provider_work_upstream" beforeConfig.2
+    (← stubRequestCount ctx)
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["shutdown-role", "shutdown-claimed-request",
+      "shutdown-claimed-first-chunk-sent", "shutdown-phase4-first-chunk"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← makeShutdownConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    onExchange := some (fun record => records.modify fun current => current.push record) } 300
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let before ← snapshot ctx
+  setScenario ctx "stream-shutdown-phases"
+  IO.FS.writeFile (ctx.syncDir ++ "/shutdown-role") "claimed\n"
+  let claimedTask ← IO.asTask
+    (tcpIncrementalRaw port (rawRequestAtPort ctx port chatBody)
+      (fun decoded => decodedContainsAscii "Synthetic " decoded)
+      (IO.FS.writeFile (ctx.syncDir ++ "/shutdown-phase4-first-chunk") "observed\n")
+      false)
+    _root_.Task.Priority.dedicated
+  let claimedArrived ← waitForRequestCount ctx (before.2 + 1) 2000
+  expect ctx "bounded-shutdown-report.claimed_dispatched" claimedArrived
+  let claimedReady ← waitForPath (ctx.syncDir ++ "/shutdown-claimed-first-chunk-sent") 600
+  expect ctx "bounded-shutdown-report.claimed_ready" claimedReady
+  let claimedChunk ← waitForPath (ctx.syncDir ++ "/shutdown-phase4-first-chunk") 600
+  expect ctx "bounded-shutdown-report.claimed_first_chunk_observed" claimedChunk
+  expectNat ctx "bounded-shutdown-report.admitted_before_stop" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  let stopTask ← IO.asTask (server.stop) _root_.Task.Priority.dedicated
+  let stopOutcome ← waitTaskBounded stopTask 3000
+  match stopOutcome with
+  | none => recordFailure ctx "bounded-shutdown-report.stop_watchdog_expired"
+  | some (.error taskError) =>
+      recordFailure ctx s!"bounded-shutdown-report.stop_task_error: {taskError}"
+  | some (.ok (.error stopError)) =>
+      recordFailure ctx s!"bounded-shutdown-report.stop_error: {stopError}"
+  | some (.ok (.ok ())) => pure ()
+  expect ctx "bounded-shutdown-report.stop_ok"
+    (match stopOutcome with
+     | some (.ok (.ok ())) => true
+     | _ => false)
+  match ← Route.GatewayServer.lastShutdownReport server with
+  | none => recordFailure ctx "bounded-shutdown-report.last_report_missing"
+  | some report =>
+      expect ctx "bounded-shutdown-report.last_report_complete" report.complete
+      expect ctx "bounded-shutdown-report.last_report_remaining_empty"
+        (report.remaining == [])
+      expectNat ctx "bounded-shutdown-report.last_report_remaining_count" 0
+        report.remainingCount
+      expectEq ctx "bounded-shutdown-report.last_report_diagnostic"
+        "gateway shutdown complete" (Exchange.ShutdownReport.diagnostic report)
+      let secondReport? ← try
+          pure (some (← Exchange.Runner.shutdown server.runner))
+        catch error =>
+          recordFailure ctx s!"bounded-shutdown-report.second_shutdown_error: {error}"
+          pure none
+      match secondReport? with
+      | some second =>
+          expect ctx "bounded-shutdown-report.second_report_same"
+            (second.complete == report.complete && second.remaining == report.remaining)
+      | none => recordFailure ctx "bounded-shutdown-report.second_report_missing"
+      match ← Route.GatewayServer.lastShutdownReport server with
+      | some stored =>
+          expect ctx "bounded-shutdown-report.second_last_report_same"
+            (stored.complete == report.complete && stored.remaining == report.remaining)
+      | none => recordFailure ctx "bounded-shutdown-report.second_last_report_missing"
+  expect ctx "bounded-shutdown-report.shutdown_incomplete_false"
+    (!(← Exchange.Runner.shutdownIncomplete server.runner))
+  expectNat ctx "bounded-shutdown-report.shutdown_incomplete_count" 0
+    (← Exchange.Runner.shutdownIncompleteCount server.runner)
+  expect ctx "bounded-shutdown-report.runner_remaining_ids_empty"
+    ((← Exchange.Runner.shutdownRemainingIds server.runner) == [])
+  expect ctx "bounded-shutdown-report.server_shutdown_incomplete_false"
+    (!(← Route.GatewayServer.shutdownIncomplete server))
+  expectNat ctx "bounded-shutdown-report.server_shutdown_incomplete_count" 0
+    (← Route.GatewayServer.shutdownIncompleteCount server)
+  expect ctx "bounded-shutdown-report.server_remaining_ids_empty"
+    ((← Route.GatewayServer.shutdownRemainingIds server) == [])
+  let settled ← waitForCondition (do pure ((← records.get).size >= 1)) 400
+  expect ctx "bounded-shutdown-report.records_settled" settled
+  IO.sleep 120
+  let finalRecords ← records.get
+  expectNat ctx "bounded-shutdown-report.record_count" 1 finalRecords.size
+  match finalRecords.toList with
+  | [record] =>
+      expect ctx "bounded-shutdown-report.record_cancelled_closed_early"
+        (record.observation.outcome == .cancelled && !record.upstreamCompleted &&
+          record.delivery == .closedEarly)
+  | _ => recordFailure ctx "bounded-shutdown-report.record_shape"
+  expectNat ctx "bounded-shutdown-report.in_flight_after_stop" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "bounded-shutdown-report.records_after_second_shutdown" 1
+    (← records.get).size
+  expectNat ctx "bounded-shutdown-report.in_flight_after_second_shutdown" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  let _ ← waitTaskBounded claimedTask 2000
+
+private def scenarioBoundedShutdownIncomplete (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let runnerRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let runnerConfig ← makeShutdownConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    onExchange := some (fun record =>
+      runnerRecords.modify fun current => current.push record) } 50
+  let runner ← Exchange.Runner.new runnerConfig
+  match ← Exchange.Runner.admitFinite runner with
+  | none => recordFailure ctx "bounded-shutdown-incomplete.runner.admit_failed"
+  | some id =>
+      expect ctx "bounded-shutdown-incomplete.runner.admission_active_before"
+        (← Exchange.Runner.admissionActive runner id)
+      let shutdownTask ← IO.asTask (Exchange.Runner.shutdown runner)
+        _root_.Task.Priority.dedicated
+      let report? ← waitTaskBounded shutdownTask 2000
+      match report? with
+      | none => recordFailure ctx "bounded-shutdown-incomplete.runner.shutdown_watchdog"
+      | some (.error taskError) =>
+          recordFailure ctx s!"bounded-shutdown-incomplete.runner.task_error: {taskError}"
+      | some (.ok report) =>
+          expect ctx "bounded-shutdown-incomplete.runner.report_incomplete"
+            (!report.complete)
+          expect ctx "bounded-shutdown-incomplete.runner.remaining_is_admitted"
+            (report.remaining == [id])
+          expectNat ctx "bounded-shutdown-incomplete.runner.remaining_count" 1
+            report.remainingCount
+          let diagnostic := Exchange.ShutdownReport.diagnostic report
+          expect ctx "bounded-shutdown-incomplete.runner.diagnostic_names_incomplete"
+            (containsSubstr diagnostic "incomplete gateway shutdown")
+          expect ctx "bounded-shutdown-incomplete.runner.diagnostic_names_count"
+            (containsSubstr diagnostic "1")
+          expect ctx "bounded-shutdown-incomplete.runner.diagnostic_names_id"
+            (containsSubstr diagnostic (toString id))
+          expect ctx "bounded-shutdown-incomplete.runner.diagnostic_bounded"
+            (!diagnostic.isEmpty && diagnostic.length < 512)
+          expect ctx "bounded-shutdown-incomplete.runner.last_report_matches"
+            (match ← Exchange.Runner.lastShutdownReport runner with
+             | some stored =>
+                 stored.complete == report.complete &&
+                   stored.remaining == report.remaining
+             | none => false)
+          expect ctx "bounded-shutdown-incomplete.runner.shutdown_incomplete"
+            (← Exchange.Runner.shutdownIncomplete runner)
+          expectNat ctx "bounded-shutdown-incomplete.runner.incomplete_count" 1
+            (← Exchange.Runner.shutdownIncompleteCount runner)
+          expect ctx "bounded-shutdown-incomplete.runner.remaining_ids"
+            ((← Exchange.Runner.shutdownRemainingIds runner) == [id])
+          expect ctx "bounded-shutdown-incomplete.runner.admission_active"
+            (← Exchange.Runner.admissionActive runner id)
+          expectNat ctx "bounded-shutdown-incomplete.runner.in_flight" 1
+            (← Exchange.Runner.inFlightCount runner)
+          expectNat ctx "bounded-shutdown-incomplete.runner.record_count" 0
+            (← runnerRecords.get).size
+      try
+        Exchange.Runner.settleAdmittedNoObservation runner id
+        let _ ← Exchange.Runner.shutdown runner
+        pure ()
+      catch _ => pure ()
+  let routeRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let routeConfig ← makeShutdownConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    onExchange := some (fun record =>
+      routeRecords.modify fun current => current.push record) } 50
+  let server ← Route.start routeConfig 0 2
+  match ← Exchange.Runner.admitStreaming server.runner with
+  | none => recordFailure ctx "bounded-shutdown-incomplete.route.admit_failed"
+  | some id =>
+      expect ctx "bounded-shutdown-incomplete.route.admission_active_before"
+        (← Exchange.Runner.admissionActive server.runner id)
+      let stopTask ← IO.asTask (server.stop) _root_.Task.Priority.dedicated
+      let stopOutcome ← waitTaskBounded stopTask 3000
+      match stopOutcome with
+      | none => recordFailure ctx "bounded-shutdown-incomplete.route.stop_watchdog"
+      | some (.error taskError) =>
+          recordFailure ctx s!"bounded-shutdown-incomplete.route.task_error: {taskError}"
+      | some (.ok (.ok ())) =>
+          recordFailure ctx "bounded-shutdown-incomplete.route.stop_returned_ok"
+      | some (.ok (.error (.userError message))) =>
+          expect ctx "bounded-shutdown-incomplete.route.message_names_incomplete"
+            (containsSubstr message "incomplete gateway shutdown")
+          expect ctx "bounded-shutdown-incomplete.route.message_names_count"
+            (containsSubstr message "1")
+          expect ctx "bounded-shutdown-incomplete.route.message_names_id"
+            (containsSubstr message (toString id))
+      | some (.ok (.error stopError)) =>
+          recordFailure ctx
+            s!"bounded-shutdown-incomplete.route.unexpected_error: {stopError}"
+      match ← Route.GatewayServer.lastShutdownReport server with
+      | some report =>
+          expect ctx "bounded-shutdown-incomplete.route.report_incomplete"
+            (!report.complete)
+          expect ctx "bounded-shutdown-incomplete.route.remaining_is_admitted"
+            (report.remaining == [id])
+          expectNat ctx "bounded-shutdown-incomplete.route.remaining_count" 1
+            report.remainingCount
+      | none => recordFailure ctx "bounded-shutdown-incomplete.route.last_report_missing"
+      expect ctx "bounded-shutdown-incomplete.route.shutdown_incomplete"
+        (← Route.GatewayServer.shutdownIncomplete server)
+      expectNat ctx "bounded-shutdown-incomplete.route.incomplete_count" 1
+        (← Route.GatewayServer.shutdownIncompleteCount server)
+      expect ctx "bounded-shutdown-incomplete.route.remaining_ids"
+        ((← Route.GatewayServer.shutdownRemainingIds server) == [id])
+      expect ctx "bounded-shutdown-incomplete.route.admission_active"
+        (← Exchange.Runner.admissionActive server.runner id)
+      expectNat ctx "bounded-shutdown-incomplete.route.in_flight" 1
+        (← Exchange.Runner.inFlightCount server.runner)
+      expectNat ctx "bounded-shutdown-incomplete.route.record_count" 0
+        (← routeRecords.get).size
+      try
+        Exchange.Runner.settleAdmittedNoObservation server.runner id
+        let _ ← Exchange.Runner.shutdown server.runner
+        pure ()
+      catch _ => pure ()
+
+private def scenarioShutdownDataCapacity (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  for name in ["cl-peer-a-paused", "cl-peer-a-capture", "cl-peer-a-closed",
+      "cl-b-start", "cl-peer-b-first-chunk", "cl-a-close", "cl-b-release",
+      "cl-peer-b-capture", "cl-upstream-backpressured", "cl-a-request",
+      "cl-b-request", "cl-a-first-chunk-sent", "cl-b-first-chunk-sent",
+      "sd-peer-b-done", "sd-peer-release-a", "sd-peer-a-closed"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← makeShutdownConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    maxResponseBytes := 65536 * 1024
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    streamLimits := { maxPendingEventBytes := 1024 * 1024, maxResponseBytes := none }
+    onExchange := some (fun record => records.modify fun current => current.push record) } 500
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let chatBody ← bodyFixture ctx "stream_true.json"
+  let reasonerBody ← bodyFixture ctx "stream_true_reasoner.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  let before ← snapshot ctx
+  setScenario ctx "stream-cross-lane-capacity"
+  let child ← IO.Process.spawn
+    { cmd := "bun"
+      args := #[peerPath, "shutdown-data-capacity", toString port, ctx.fixturesDir, ctx.syncDir]
+      stdout := .inherit
+      stderr := .inherit }
+  let aPaused ← waitForPath (ctx.syncDir ++ "/cl-peer-a-paused") 1200
+  expect ctx "shutdown-data-capacity.a_head_paused" aPaused
+  let aChunkSent ← waitForPath (ctx.syncDir ++ "/cl-a-first-chunk-sent") 400
+  expect ctx "shutdown-data-capacity.a_first_chunk_sent" aChunkSent
+  let backpressureReady ← waitForPath (ctx.syncDir ++ "/cl-upstream-backpressured") 3200
+  expect ctx "shutdown-data-capacity.upstream_backpressure_observed" backpressureReady
+  let backpressureText ← readSyncText ctx "cl-upstream-backpressured"
+  expect ctx "shutdown-data-capacity.upstream_backpressure_reached"
+    (containsSubstr backpressureText "reached=true")
+  emit "shutdown_data_capacity_backpressure_signal"
+    (trimText (String.intercalate ";" (backpressureText.splitOn "\n")))
+  IO.FS.writeFile (ctx.syncDir ++ "/cl-b-start") "start\n"
+  let bFirstChunk ← waitForPath (ctx.syncDir ++ "/cl-peer-b-first-chunk") 1200
+  expect ctx "shutdown-data-capacity.b_first_chunk_observed" bFirstChunk
+  expectNat ctx "shutdown-data-capacity.active_count_with_b" 2
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  IO.FS.writeFile (ctx.syncDir ++ "/cl-b-release") "release\n"
+  let bDelivered ← waitForCondition (do
+      let current ← records.get
+      pure (current.any fun record =>
+        record.observation.requestedModel == "deepseek-chat" &&
+          record.delivery == .delivered)) 800
+  expect ctx "shutdown-data-capacity.b_delivered_before_stop" bDelivered
+  let bPeerDone ← waitForPath (ctx.syncDir ++ "/sd-peer-b-done") 600
+  expect ctx "shutdown-data-capacity.b_peer_done" bPeerDone
+  expectNat ctx "shutdown-data-capacity.in_flight_before_stop" 1
+    (← Exchange.Runner.inFlightCount server.runner)
+  let stopTask ← IO.asTask (server.stop) _root_.Task.Priority.dedicated
+  let stopOutcome ← waitTaskBounded stopTask 3000
+  match stopOutcome with
+  | none => recordFailure ctx "shutdown-data-capacity.stop_watchdog_expired"
+  | some (.error taskError) =>
+      recordFailure ctx s!"shutdown-data-capacity.stop_task_error: {taskError}"
+  | some (.ok (.error stopError)) =>
+      recordFailure ctx s!"shutdown-data-capacity.stop_error: {stopError}"
+  | some (.ok (.ok ())) => pure ()
+  expect ctx "shutdown-data-capacity.stop_ok"
+    (match stopOutcome with
+     | some (.ok (.ok ())) => true
+     | _ => false)
+  match ← Route.GatewayServer.lastShutdownReport server with
+  | none => recordFailure ctx "shutdown-data-capacity.last_report_missing"
+  | some report =>
+      expect ctx "shutdown-data-capacity.report_complete" report.complete
+      expect ctx "shutdown-data-capacity.report_remaining_empty"
+        (report.remaining == [])
+      expectNat ctx "shutdown-data-capacity.report_remaining_count" 0
+        report.remainingCount
+      expectEq ctx "shutdown-data-capacity.report_diagnostic"
+        "gateway shutdown complete" (Exchange.ShutdownReport.diagnostic report)
+  expect ctx "shutdown-data-capacity.shutdown_incomplete_false"
+    (!(← Route.GatewayServer.shutdownIncomplete server))
+  expectNat ctx "shutdown-data-capacity.shutdown_incomplete_count" 0
+    (← Route.GatewayServer.shutdownIncompleteCount server)
+  expect ctx "shutdown-data-capacity.remaining_ids_empty"
+    ((← Route.GatewayServer.shutdownRemainingIds server) == [])
+  expectNat ctx "shutdown-data-capacity.in_flight_after_stop" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  let recordsSettled ← waitForCondition (do pure ((← records.get).size >= 2)) 400
+  expect ctx "shutdown-data-capacity.records_settled" recordsSettled
+  IO.sleep 150
+  let finalRecords ← records.get
+  expectNat ctx "shutdown-data-capacity.record_count" 2 finalRecords.size
+  let aRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-reasoner"
+  let bRecords := finalRecords.filter fun record =>
+    record.observation.requestedModel == "deepseek-chat"
+  expectNat ctx "shutdown-data-capacity.a_record_count" 1 aRecords.size
+  expectNat ctx "shutdown-data-capacity.b_record_count" 1 bRecords.size
+  match aRecords.toList, bRecords.toList with
+  | [aRecord], [bRecord] =>
+      expect ctx "shutdown-data-capacity.a_cancelled_closed_early"
+        (aRecord.observation.outcome == .cancelled &&
+          aRecord.delivery == .closedEarly && !aRecord.upstreamCompleted)
+      expect ctx "shutdown-data-capacity.b_delivered_success"
+        (bRecord.observation.outcome == .success && bRecord.upstreamCompleted &&
+          bRecord.delivery == .delivered)
+      expect ctx "shutdown-data-capacity.distinct_exchange_ids"
+        (aRecord.exchangeId != bRecord.exchangeId)
+  | _, _ => recordFailure ctx "shutdown-data-capacity.record_shape"
+  IO.FS.writeFile (ctx.syncDir ++ "/sd-peer-release-a") "release\n"
+  let aPeerClosed ← waitForPath (ctx.syncDir ++ "/sd-peer-a-closed") 800
+  expect ctx "shutdown-data-capacity.a_peer_closed" aPeerClosed
+  let peerExit ← child.wait
+  expect ctx "shutdown-data-capacity.peer_exit_zero" (peerExit == 0)
+  match ← readPeerCapture (ctx.syncDir ++ "/cl-peer-a-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "shutdown_data_capacity_a_terminal_chunk" (toString parsed.terminalChunk)
+      expect ctx "shutdown-data-capacity.a_wire_head_present" parsed.headPresent
+      expectNat ctx "shutdown-data-capacity.a_wire_status" 200 parsed.status
+      expect ctx "shutdown-data-capacity.a_wire_decoded_prefix_nonempty"
+        (!parsed.decoded.isEmpty)
+      expect ctx "shutdown-data-capacity.a_wire_no_terminal_chunk" (!parsed.terminalChunk)
+      expect ctx "shutdown-data-capacity.a_wire_incomplete" (!parsed.complete)
+  | none => recordFailure ctx "shutdown-data-capacity.a_capture_missing"
+  match ← readPeerCapture (ctx.syncDir ++ "/cl-peer-b-capture") with
+  | some bytes =>
+      let parsed := parseStreamResponse bytes
+      emit "shutdown_data_capacity_b_status" (toString parsed.status)
+      emit "shutdown_data_capacity_b_terminal_chunk" (toString parsed.terminalChunk)
+      assertStreamSuccess ctx "shutdown-data-capacity.b" parsed streamFixture
+        (expectedRequestId? := some "synthetic-request-id-cl-b")
+  | none => recordFailure ctx "shutdown-data-capacity.b_capture_missing"
+  let aUpstreamClosed ← waitForStubField ctx (before.2 + 1) "peer_closed" "true" 800
+  expect ctx "shutdown-data-capacity.a_upstream_peer_closed" aUpstreamClosed
+  expectEq ctx "shutdown-data-capacity.a_upstream_stub_ended" "false"
+    (← stubField ctx (before.2 + 1) "stub_ended")
+  expectEq ctx "shutdown-data-capacity.b_upstream_peer_closed" "false"
+    (← stubField ctx (before.2 + 2) "peer_closed")
+  expectEq ctx "shutdown-data-capacity.b_upstream_stub_ended" "true"
+    (← stubField ctx (before.2 + 2) "stub_ended")
+  expectNat ctx "shutdown-data-capacity.upstream_request_count" (before.2 + 2)
+    (← stubRequestCount ctx)
+  expectNat ctx "shutdown-data-capacity.credential_lookups" (before.1 + 2)
+    (← ctx.lookups.get)
+  checkUpstreamRequest ctx "shutdown-data-capacity.a_request" (before.2 + 1)
+    reasonerBody "text/event-stream"
+  checkUpstreamRequest ctx "shutdown-data-capacity.b_request" (before.2 + 2)
+    chatBody "text/event-stream"
+  let secondReport? ← try
+      pure (some (← Exchange.Runner.shutdown server.runner))
+    catch error =>
+      recordFailure ctx s!"shutdown-data-capacity.second_shutdown_error: {error}"
+      pure none
+  match secondReport? with
+  | some second =>
+      expect ctx "shutdown-data-capacity.second_report_complete"
+        (second.complete && second.remaining == [])
+  | none => recordFailure ctx "shutdown-data-capacity.second_report_missing"
+  IO.sleep 150
+  expectNat ctx "shutdown-data-capacity.records_after_second_shutdown" 2
+    (← records.get).size
+  expectNat ctx "shutdown-data-capacity.in_flight_after_second_shutdown" 0
+    (← Exchange.Runner.inFlightCount server.runner)
 private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   emit "scenario" name
   match name with
@@ -3507,6 +5349,17 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "stream-tool-fragments" => scenarioStreamToolFragments ctx
   | "stream-precommit-errors" => scenarioStreamPrecommitErrors ctx
   | "stream-sibling-isolation" => scenarioStreamSiblingIsolation ctx
+  | "lane-capacity-ownership" => scenarioLaneCapacityOwnership ctx
+  | "cross-lane-capacity" => scenarioCrossLaneCapacity ctx
+  | "cancel-queued-data" => scenarioCancelQueuedData ctx
+  | "stall-after-chunk" => scenarioStallAfterChunk ctx
+  | "stall-waiting-headers" => scenarioStallWaitingHeaders ctx
+  | "stall-downstream-writes" => scenarioStallDownstreamWrites ctx
+  | "stall-cancelled" => scenarioStallCancelled ctx
+  | "bounded-shutdown" => scenarioBoundedShutdown ctx
+  | "bounded-shutdown-report" => scenarioBoundedShutdownReport ctx
+  | "bounded-shutdown-incomplete" => scenarioBoundedShutdownIncomplete ctx
+  | "shutdown-data-capacity" => scenarioShutdownDataCapacity ctx
   | "stream-late-claim" => scenarioStreamLateClaim ctx
   | "stream-pending-limit" => scenarioStreamPendingLimit ctx
   | "stream-observation-pending-limit" => scenarioStreamObservationPendingLimit ctx
@@ -3550,12 +5403,15 @@ private def individualScenarios : List String := [
   "credential-ordering",
   "capacity",
   "stream-parity", "stream-tool-fragments", "stream-precommit-errors",
-  "stream-sibling-isolation", "stream-late-claim",
+  "stream-sibling-isolation", "lane-capacity-ownership", "cross-lane-capacity",
+  "cancel-queued-data", "stall-after-chunk", "stall-waiting-headers",
+  "stall-downstream-writes", "stall-cancelled", "stream-late-claim",
   "stream-pending-limit", "stream-observation-pending-limit",
   "stream-observation-eof-unverified", "stream-response-bound", "stream-early-close",
   "stream-delivery-distinction", "stream-deadline-races", "owner-expiry",
   "finite-record-success", "finite-record-provider-error", "finite-record-timeout",
-  "finite-record-no-dispatch", "finite-record-mixed"
+  "finite-record-no-dispatch", "finite-record-mixed", "bounded-shutdown",
+  "bounded-shutdown-report", "bounded-shutdown-incomplete", "shutdown-data-capacity"
 ]
 
 private def addUnique (items : List String) (item : String) : List String :=
@@ -3593,6 +5449,10 @@ private def expandScenario (name : String) : List String :=
       "stream-observation-pending-limit", "stream-observation-eof-unverified",
       "stream-response-bound", "stream-early-close", "stream-delivery-distinction",
       "stream-deadline-races", "owner-expiry"]
+  | "runtime" => ["lane-capacity-ownership", "cross-lane-capacity", "cancel-queued-data",
+      "stall-after-chunk", "stall-waiting-headers", "stall-downstream-writes",
+      "stall-cancelled", "bounded-shutdown", "bounded-shutdown-report",
+      "bounded-shutdown-incomplete", "shutdown-data-capacity"]
   | "finite" => ["finite-record-success", "finite-record-provider-error",
       "finite-record-timeout", "finite-record-no-dispatch", "finite-record-mixed"]
   | "all" => individualScenarios

@@ -40,6 +40,8 @@ structure Entry where
   phase : Phase
   /-- The absolute expiry on the configured clock, in nanoseconds. -/
   expiryNs : Nat
+  /-- Whether the entry belongs to an exchange admitted in the runner's settlement registry. -/
+  runnerAdmitted : Bool := false
 
 /-- The outcome of an atomic claim attempt. -/
 inductive ClaimResult where
@@ -98,7 +100,7 @@ def cancelReservation (owner : HandoffOwner) (id : HandoffId) : IO Unit :=
 /-- Deposit the opened exchange under `id`, recording its absolute expiry from the configured
 clock. Returns `false` when the reservation is unknown or the owner stopped accepting work. -/
 def deposit (owner : HandoffOwner) (id : HandoffId) (exchangeId : Nat)
-    (handle : LlmClientLeanin.ExchangeHandle) : IO Bool := do
+    (handle : LlmClientLeanin.ExchangeHandle) (runnerAdmitted : Bool := false) : IO Bool := do
   let now ← owner.clock.now
   let expiryNs := now + owner.handoffDeadlineMs * 1000000
   owner.state.atomically do
@@ -117,6 +119,7 @@ def deposit (owner : HandoffOwner) (id : HandoffId) (exchangeId : Nat)
           handle := handle
           phase := .pending
           expiryNs := expiryNs
+          runnerAdmitted := runnerAdmitted
         }
         set { st with
           reservations := reservations
