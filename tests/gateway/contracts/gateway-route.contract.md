@@ -203,15 +203,19 @@ bytes, and the credential-store lookup counter.
 **Given.** `maxBodyBytes := 512`; the request fixtures `invalid_json.json`, `non_object_root.json`,
 `duplicate_nested_key.json`, `escaped_duplicate_key.json`, `routing_override.json` (carrying
 `base_url` and `provider` marker fields), `privileged_mode.json`, `stream_true.json`,
-`unknown_extensions.json` and `trailing_whitespace.json`; and the success response fixture
-`responses/success.json`. The exact-limit body is a JSON request padded with ASCII spaces to
-exactly `512` bytes; the over-limit body is the same construction at `513` bytes.
+`unknown_extensions.json` and `trailing_whitespace.json`; the success response fixture
+`responses/success.json`; and the streaming response fixture `responses/stream_success.sse`,
+which the stub's `stream-success` scenario returns as chunked SSE with
+`X-Request-Id: synthetic-request-id-stream` and the forbidden headers. The exact-limit body is
+a JSON request padded with ASCII spaces to exactly `512` bytes; the over-limit body is the same
+construction at `513` bytes.
 
 **When.** `gateway-check` sends: the `512`-byte fixed-length body; the `513`-byte fixed-length
 body; a chunked `513`-byte body; a valid chunked body with a non-empty trailer
 `X-Synthetic-Trailer: inert`; an empty body; the malformed, non-object, duplicate-key, escaped
-duplicate-key, routing-override, privileged-mode and `stream: true` fixtures; and the unknown
-inert extension and trailing-whitespace fixtures.
+duplicate-key, routing-override and privileged-mode fixtures; the unknown inert extension and
+trailing-whitespace fixtures; and the `stream: true` fixture under the stub's `stream-success`
+scenario as the streaming acceptance row.
 
 **Then.** Each refusal returns the named envelope with credential lookup count and stub request
 count unchanged, and the acceptances forward the exact ingress bytes:
@@ -232,8 +236,18 @@ count unchanged, and the acceptances forward the exact ingress bytes:
    -> `empty_body`, `param == null`; `duplicate_nested_key.json` and
    `escaped_duplicate_key.json` -> `duplicate_json_key`, `param == null`; `routing_override.json`
    -> `routing_override_forbidden`, `param == "base_url"`; `privileged_mode.json` ->
-   `unsupported_mode`, `param == "web_search"`; `stream_true.json` -> `unsupported_mode`,
-   `param == "stream"`.
+   `unsupported_mode`, `param == "web_search"`.
+1. The `stream: true` fixture is accepted as a streaming response: status `200`, exactly one
+   `Content-Type: text/event-stream`, server-owned `Transfer-Encoding: chunked` with a valid
+   terminal chunk and no `Content-Length`, only the streaming allowlist header names
+   `{content-type, transfer-encoding, connection, x-request-id}` with exactly one
+   `X-Request-Id: synthetic-request-id-stream` and none of `set-cookie`, `location`,
+   `www-authenticate`, `x-powered-by`, `x-upstream-route`, `content-encoding` or `retry-after`,
+   decoded response body bytes equal `responses/stream_success.sse` byte-for-byte, credential
+   lookup count `+1` and stub request count `+1`, and the captured upstream request is a single
+   `POST` to `/chat/completions` with `Accept: text/event-stream`, header names exactly `Host`,
+   `Authorization`, `Content-Type`, `Content-Length`, `Accept`, and body bytes equal
+   `requests/stream_true.json` byte-for-byte.
 1. `unknown_extensions.json` and `trailing_whitespace.json` are accepted: status `200`, response
    body bytes equal `responses/success.json`, credential lookup count `+1`, stub request count
    `+1`, and the captured upstream body bytes equal the corresponding ingress fixture bytes
@@ -690,7 +704,7 @@ upstream-status-422 upstream-status-429 upstream-status-422-type-only
 upstream-status-400-unsafe-code upstream-status-401 upstream-status-403 upstream-status-500
 upstream-status-500-long-code upstream-status-503`
 
-### GC8 — The gateway closure and manifest use the pinned server and direct-client packages with no OTel, core and client stay unchanged, and the route is finite-only
+### GC8 — The gateway closure and manifest use the pinned server and direct-client packages with no OTel, core and client stay unchanged, and the route serves finite and streaming responses
 
 **Actor.** The `gateway-import-closure-check` executable run by `tests/gateway/run.sh`, the
 existing `client-check` closure run by `tests/client/run.sh`, and the raw loopback HTTP/1.1
@@ -714,10 +728,11 @@ check compares the existing core/client/build/test paths with the revision above
 **Then.** The checks establish these relations:
 
 1. Module discovery finds the package root `LlmGatewayLeanin`, library modules including
-   `LlmGatewayLeanin.Route` and `LlmGatewayLeanin.Error`, and check modules including
-   `ImportClosureCheck`; the compiler resolution of every discovered module contains
-   `LlmGatewayLeanin`, `HttpServerLeanin`, `LlmClientLeanin`, `Llm`, `Http.Value` and
-   `LeanIn.Runtime.Basic`.
+   `LlmGatewayLeanin.Route`, `LlmGatewayLeanin.Error`, `LlmGatewayLeanin.Handoff` and
+   `LlmGatewayLeanin.Delivery`, and check modules including `ImportClosureCheck`; the compiler
+   resolution of every discovered module contains `LlmGatewayLeanin`,
+   `LlmGatewayLeanin.Delivery`, `LlmGatewayLeanin.Handoff`, `LlmGatewayLeanin.Route`,
+   `HttpServerLeanin`, `LlmClientLeanin`, `Llm`, `Http.Value` and `LeanIn.Runtime.Basic`.
 1. The transitive closure contains no module whose name starts with `LlmOtel` or `Otel`, or
    equals `LeanIn.Otel` or starts with `LeanIn.Otel.`, under a forbidden-module detector that
    returns `true` on `LlmOtel`, `Otel.Tracer` and `LeanIn.Otel.Metric` and `false` on
@@ -741,23 +756,29 @@ check compares the existing core/client/build/test paths with the revision above
    `a6dc8bdac1db6d08d584c14c3f585016d59cf0cf` for `Llm`, `lakefile.lean`,
    `lake-manifest.json`, `flake.nix`, `packages/client-leanin`, `tests/core`, `tests/client`,
    `tests/handoff` and `tests/gate` is empty.
-1. The route admits no streaming request: the `stream: true` fixture returns status `400`,
-   `error.code == "unsupported_mode"`, `error.type == "invalid_request_error"`,
-   `error.param == "stream"`, with credential lookup count and stub request count unchanged;
-   the accepted response carries exactly one `Content-Length` equal to its decimal body byte
-   count and no `Transfer-Encoding` header.
+1. The route accepts the `stream: true` fixture as a streaming response: status `200`, exactly
+   one `Content-Type: text/event-stream`, server-owned `Transfer-Encoding: chunked` with a valid
+   terminal chunk and no `Content-Length`, only the streaming allowlist headers
+   `{content-type, transfer-encoding, connection, x-request-id}` with
+   `X-Request-Id: synthetic-request-id-stream`, decoded response body bytes equal
+   `responses/stream_success.sse` byte-for-byte, credential lookup count and stub request count
+   each increased by exactly `1`, and the captured upstream request is a single `POST` to
+   `/chat/completions` with `Accept: text/event-stream` and body bytes equal
+   `requests/stream_true.json` byte-for-byte; the accepted finite control request returns status
+   `200` with body bytes equal `responses/success.json`, exactly one `Content-Length` equal to
+   its decimal body byte count and no `Transfer-Encoding` header.
 
 **Why.** The gateway builds on the pinned server and direct-client packages without adding
 telemetry to itself or any dependency to the root core and client, existing areas stay
-unchanged, and the route serves only finite responses.
+unchanged, and the route serves both finite and chunked streaming responses.
 
-**Scenarios and group.** `closure` (gateway import closure/manifest check); the finite-only rows
-are pinned by `admission` (stream refusal) and `forwarding` (finite framing), and the existing
+**Scenarios and group.** `closure` (gateway import closure/manifest check); the route rows are
+pinned by `admission` (streaming acceptance) and `forwarding` (finite framing), and the existing
 client closure by `tests/client/run.sh closure`.
 
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh closure` together with
 `flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash tests/client/run.sh closure`
 and `git diff --stat
 a6dc8bdac1db6d08d584c14c3f585016d59cf0cf -- Llm lakefile.lean lake-manifest.json flake.nix
-packages/client-leanin tests/core tests/client tests/handoff tests/gate`; the finite-only rows
+packages/client-leanin tests/core tests/client tests/handoff tests/gate`; the route rows
 re-run with `nix develop "path:$PWD" -c bash tests/gateway/run.sh admission forwarding`.

@@ -1,0 +1,7 @@
+: synthetic stream comment
+data: {"id":"chatcmpl-syn-stream-1","object":"chat.completion.chunk","created":1700000102,"model":"deepseek-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"Synthetic "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-stream-1","object":"chat.completion.chunk","created":1700000102,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"stream answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_cache_hit_tokens":3,"completion_tokens_details":{"reasoning_tokens":2}}}
+
+data: [DONE]
+

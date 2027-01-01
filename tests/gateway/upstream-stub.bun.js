@@ -32,6 +32,12 @@ const longCodeErrorResponse = fs.readFileSync(
   path.join(fixturesDir, "responses", "provider_error_long_code.json"),
 );
 const malformedResponse = fs.readFileSync(path.join(fixturesDir, "responses", "malformed.json"));
+const streamSuccessSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "stream_success.sse"),
+);
+const streamToolFragmentsSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "stream_tool_fragments.sse"),
+);
 
 const state = {
   scenario: "success",
@@ -128,6 +134,58 @@ function sendResponse(socket, status, extraHeaders, contentType, body) {
     socket.write(body);
   }
   socket.end();
+}
+
+function sendStreamHead(socket, extraHeaders = [], contentType = "text/event-stream") {
+  if (socket.destroyed || !socket.writable) return false;
+  let head = "HTTP/1.1 200 OK\r\n";
+  head += `Content-Type: ${contentType}\r\n`;
+  head += "Transfer-Encoding: chunked\r\n";
+  for (const [name, value] of extraHeaders) {
+    head += `${name}: ${value}\r\n`;
+  }
+  head += "Connection: close\r\n\r\n";
+  socket.write(head);
+  return true;
+}
+
+function writeStreamChunk(socket, bytes) {
+  if (socket.destroyed || !socket.writable) return false;
+  if (!bytes || bytes.length === 0) return true;
+  socket.write(`${bytes.length.toString(16)}\r\n`);
+  socket.write(bytes);
+  socket.write("\r\n");
+  return true;
+}
+
+function endStreamChunks(socket) {
+  if (socket.destroyed || !socket.writable) return;
+  socket.write("0\r\n\r\n");
+  socket.end();
+}
+
+function* chunkSlices(bytes, sizes) {
+  let offset = 0;
+  let index = 0;
+  while (offset < bytes.length) {
+    const size = sizes[index % sizes.length];
+    const end = Math.min(bytes.length, offset + size);
+    yield bytes.subarray(offset, end);
+    offset = end;
+    index += 1;
+  }
+}
+
+function sendStreamFixture(socket, fixture, extraHeaders, sizes, completion) {
+  if (!sendStreamHead(socket, extraHeaders)) {
+    if (completion) completion();
+    return;
+  }
+  for (const slice of chunkSlices(fixture, sizes)) {
+    writeStreamChunk(socket, slice);
+  }
+  endStreamChunks(socket);
+  if (completion) completion();
 }
 
 function forbiddenHeaders() {
@@ -322,6 +380,97 @@ function handleRequest(socket, request) {
         socket.destroy();
       }
     }, 5000);
+    return;
+  }
+  if (scenario === "stream-success") {
+    sendStreamFixture(
+      socket,
+      streamSuccessSse,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-request-id-stream"],
+        ["Retry-After", "120"],
+      ],
+      [streamSuccessSse.length],
+    );
+    return;
+  }
+  if (scenario === "stream-tool-fragments") {
+    sendStreamFixture(
+      socket,
+      streamToolFragmentsSse,
+      [...forbiddenHeaders()],
+      [1, 3, 5, 11, 17, 31, 47, 13, 29, 7, 97],
+    );
+    return;
+  }
+  if (scenario === "stream-non-sse-error") {
+    sendResponse(socket, 200, [], "application/json", providerErrorResponse);
+    return;
+  }
+  if (scenario === "stream-malformed-head") {
+    if (!socket.destroyed && socket.writable) {
+      socket.write("not-an-http-response\r\n\r\n");
+    }
+    socket.end();
+    return;
+  }
+  if (scenario === "stream-slow-head") {
+    setTimeout(() => {
+      try {
+        sendStreamFixture(socket, streamSuccessSse, [], [streamSuccessSse.length]);
+      } catch (_) {
+        socket.destroy();
+      }
+    }, 5000);
+    return;
+  }
+  if (scenario === "stream-late-claim") {
+    sendStreamHead(socket, [], "text/event-stream");
+    return;
+  }
+  if (scenario === "stream-sibling") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "sibling-a-request"), "a\n");
+      (async () => {
+        try {
+          const released = await waitForFile("sibling-a-head-release", 4000);
+          if (!released) {
+            socket.destroy();
+            return;
+          }
+          sendStreamHead(socket, [], "text/event-stream");
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    (async () => {
+      try {
+        if (!sendStreamHead(
+          socket,
+          [
+            ...forbiddenHeaders(),
+            ["X-Request-Id", "synthetic-request-id-sibling"],
+          ],
+          "text/event-stream",
+        )) return;
+        const split = Math.max(1, Math.floor(streamSuccessSse.length / 2));
+        writeStreamChunk(socket, streamSuccessSse.subarray(0, split));
+        fs.writeFileSync(path.join(syncDir, "sibling-b-first-chunk-sent"), "b\n");
+        const released = await waitForFile("sibling-b-release", 8000);
+        if (!released) {
+          socket.destroy();
+          return;
+        }
+        writeStreamChunk(socket, streamSuccessSse.subarray(split));
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
     return;
   }
   if (scenario === "slow-success") {

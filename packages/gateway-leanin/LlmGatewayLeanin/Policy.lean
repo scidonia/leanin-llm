@@ -51,8 +51,8 @@ def checkHead (config : GatewayConfig) (head : Http.H1.RequestHead) :
 
 /-- Admit the buffered native body through the pure core and plan one explicit deployment. The
 core checks strict bounded JSON, duplicate keys, routing overrides, privileged modes and the
-deployment selector; the gateway refuses streaming mode on this finite route and requires the
-planned requested and upstream models to be equal. -/
+deployment selector; the gateway requires the planned requested and upstream models to be equal
+and admits both finite and streaming plans. -/
 def admitAndPlan (config : GatewayConfig) (body : ByteArray) :
     Except GatewayError Llm.DeepSeek.ExchangePlan := do
   if body.size == 0 then
@@ -73,9 +73,7 @@ def admitAndPlan (config : GatewayConfig) (body : ByteArray) :
     | .error error => throw (.core error)
   if Llm.DeepSeek.requestedModel plan != Llm.DeepSeek.upstreamModel plan then
     throw (.core { code := .modelRewriteUnsupported })
-  match Llm.DeepSeek.mode plan with
-  | .finite => pure plan
-  | .stream => throw (.core { code := .unsupportedMode, param := some "stream" })
+  pure plan
 
 end Policy
 

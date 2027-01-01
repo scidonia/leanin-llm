@@ -146,12 +146,13 @@ unsafe def run : IO Unit := do
     ok := false
 
   let required : List Name := [
-    `LlmGatewayLeanin, `HttpServerLeanin, `LlmClientLeanin, `Llm,
+    `LlmGatewayLeanin, `LlmGatewayLeanin.Delivery, `LlmGatewayLeanin.Handoff,
+    `LlmGatewayLeanin.Route, `HttpServerLeanin, `LlmClientLeanin, `Llm,
     `Http.Value, `LeanIn.Runtime.Basic
   ]
   let absent := required.filter fun module => !closure.contains module
   if absent.isEmpty then
-    pass "the transitive closure contains LlmGatewayLeanin, HttpServerLeanin, LlmClientLeanin, Llm, Http.Value and LeanIn.Runtime.Basic"
+    pass "the transitive closure contains LlmGatewayLeanin, Delivery, Handoff, Route, HttpServerLeanin, LlmClientLeanin, Llm, Http.Value and LeanIn.Runtime.Basic"
   else do
     fail "the transitive closure contains the gateway, HTTP server, direct client and core modules"
       s!"missing {reprStr (absent.map toString)}"

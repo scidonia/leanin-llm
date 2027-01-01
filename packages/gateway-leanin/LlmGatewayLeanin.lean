@@ -1,5 +1,7 @@
 import LlmGatewayLeanin.Config
 import LlmGatewayLeanin.Error
+import LlmGatewayLeanin.Delivery
+import LlmGatewayLeanin.Handoff
 import LlmGatewayLeanin.Headers
 import LlmGatewayLeanin.Body
 import LlmGatewayLeanin.Policy
@@ -15,5 +17,5 @@ LeanIn `v0.37.0` and `http-server-leanin` `v0.37.0` server packages and the dire
 
 The public vocabulary is re-exported here: `chatCompletionsPath`, `StaticBearer`,
 `GatewayConfig`, `GatewayError`, `Error.toResponse`, `Headers`, `Body`, `Policy`,
-`Exchange.Runner`, `Route.start` and `Route.GatewayServer`.
+`Delivery`, `Handoff`, `Exchange.Runner`, `Route.start` and `Route.GatewayServer`.
 -/
