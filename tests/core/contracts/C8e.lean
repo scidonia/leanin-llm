@@ -37,6 +37,8 @@ def expectSnapshotFields (label : String) (observation : Observation)
     s!"{label}: trailingUsage {observation.trailingUsage} differs from snapshot"
   ensure (observation.responseBytes == snapshot.observedBytes)
     s!"{label}: responseBytes {observation.responseBytes} differs from snapshot observedBytes"
+  ensure (observation.observationTruncated == snapshot.observationTruncated)
+    s!"{label}: observationTruncated {observation.observationTruncated} differs from snapshot {snapshot.observationTruncated}"
 
 def main : IO Unit := do
   let body := "{\"model\":\"deepseek-chat\",\"messages\":[{}],\"stream\":true}"
@@ -78,6 +80,8 @@ def main : IO Unit := do
   ensure cleanSnapshot.trailingUsage "fixture trailingUsage is false"
   ensure (cleanSnapshot.observedBytes == cleanStream.toUTF8.size)
     "fixture observedBytes differs from stream byte size"
+  ensure (!cleanSnapshot.observationTruncated)
+    "fixture observationTruncated is true"
 
   let usd ←
     match Currency.ofString "USD" with
@@ -176,5 +180,28 @@ def main : IO Unit := do
     s!"refused: outcome {repr refusedObservation.outcome} differs from the refused value"
   ensure (refusedObservation.cost == none)
     s!"refused: cost {repr refusedObservation.cost} is not none"
+
+  let truncatedLimits : StreamLimits :=
+    { StreamLimits.default with maxResponseBytes := some 3 }
+  let truncatedSnapshot := observeStream truncatedLimits "data: ok\n\n"
+  ensure (truncatedSnapshot.breach == none)
+    s!"truncated: snapshot breach {repr truncatedSnapshot.breach} is not none"
+  ensure truncatedSnapshot.observationTruncated
+    "truncated: snapshot observationTruncated is false"
+  ensure (truncatedSnapshot.observedBytes == 3)
+    s!"truncated: snapshot observedBytes {truncatedSnapshot.observedBytes} is not 3"
+  let truncatedOutcome := Llm.DeepSeek.classifyCleanEnd truncatedSnapshot
+  ensure (truncatedOutcome == .truncated)
+    s!"truncated: outcome {repr truncatedOutcome} is not truncated"
+  let truncatedObservation := Observation.ofAttempt requestSummary (some depId) .relay
+    truncatedOutcome truncatedSnapshot none
+  expectSummaryFields "truncated" truncatedObservation requestSummary
+  expectSnapshotFields "truncated" truncatedObservation truncatedSnapshot
+  ensure truncatedObservation.observationTruncated
+    "truncated: observation observationTruncated is false"
+  ensure (truncatedObservation.outcome == .truncated)
+    s!"truncated: observation outcome {repr truncatedObservation.outcome} is not truncated"
+  ensure (truncatedObservation.responseBytes == 3)
+    s!"truncated: observation responseBytes {truncatedObservation.responseBytes} is not 3"
 
   IO.println "C8e: PASS"

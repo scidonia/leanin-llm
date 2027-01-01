@@ -359,7 +359,7 @@ def main : IO Unit := do
       (LimitBreach.pendingEventBytes (pendingLimit + 1) pendingLimit))
     s!"usage-zero: classification {repr (classifyCleanEnd zeroSnap)}"
 
-  -- 7. Observation-only response bound records limit+1 and retains the valid prefix.
+  -- 7. Observation-only response bound truncates observation while framing continues.
   let validEventText := "data: {}\n\n"
   let validEvent := synthetic validEventText
   let responseLimit := validEvent.size
@@ -369,40 +369,91 @@ def main : IO Unit := do
     { StreamLimits.default with
         maxResponseBytes := some responseLimit
         maxPendingEventBytes := 1024 }
-  let responseBreach : Option LimitBreach :=
-    some (LimitBreach.responseBytes (responseLimit + 1) responseLimit)
-  let responseChunkText := validEventText ++ "after-bound-ignored"
+  let responseChunkText := validEventText ++ "after-bound-ignored\n\n"
   let responseChunk := synthetic responseChunkText
   let pResponse := observeChunkProgress responseLimits observeStart responseChunk
-  ensure (pResponse.acceptedBytes == responseLimit)
-    s!"response-cap: acceptedBytes {pResponse.acceptedBytes}, expected {responseLimit}"
-  expectLimitBreach "response-cap" pResponse.breach responseBreach
+  ensure (pResponse.breach == none)
+    s!"response-cap: breach {repr pResponse.breach}, expected none"
+  ensure (pResponse.acceptedBytes == responseChunk.size)
+    s!"response-cap: acceptedBytes {pResponse.acceptedBytes}, expected {responseChunk.size}"
   let responseSnap := observeEnd pResponse.state
-  expectLimitBreach "response-cap" responseSnap.breach responseBreach
+  ensure (responseSnap.breach == none)
+    s!"response-cap: snapshot breach {repr responseSnap.breach}, expected none"
+  ensure responseSnap.observationTruncated
+    "response-cap: observationTruncated is false"
   ensure (responseSnap.observedBytes == responseLimit)
     s!"response-cap: observedBytes {responseSnap.observedBytes}, expected {responseLimit}"
   ensure (responseSnap.eventCount == 1 && responseSnap.jsonEventCount == 1)
     s!"response-cap: event counts {responseSnap.eventCount}/{responseSnap.jsonEventCount}, expected 1/1"
   ensure (responseSnap.done == false)
     "response-cap: snapshot done is true"
-  ensure (classifyCleanEnd responseSnap ==
-      .limitBreach (LimitBreach.responseBytes (responseLimit + 1) responseLimit))
-    s!"response-cap: classification {repr (classifyCleanEnd responseSnap)}"
-  let pResponseMore :=
+  ensure (classifyCleanEnd responseSnap == .truncated)
+    s!"response-cap: classification {repr (classifyCleanEnd responseSnap)}, expected truncated"
+  let pResponseDone :=
     observeChunkProgress responseLimits pResponse.state (synthetic doneEventText)
-  ensure (pResponseMore.acceptedBytes == 0)
-    s!"response-cap: post-breach acceptedBytes {pResponseMore.acceptedBytes}, expected 0"
-  expectLimitBreach "response-cap" pResponseMore.breach responseBreach
-  ensure (observeEnd pResponseMore.state == responseSnap)
-    "response-cap: post-breach snapshot changed"
-  let (sseAfter, _) :=
-    Llm.DeepSeek.Sse.foldChunk responseLimits Llm.DeepSeek.Sse.empty ()
-      responseChunk (fun acc (_ : Llm.DeepSeek.Sse.SseEvent) => acc)
+  ensure (pResponseDone.breach == none)
+    s!"response-cap: done-after-cap breach {repr pResponseDone.breach}, expected none"
+  ensure (pResponseDone.acceptedBytes == doneEventText.toUTF8.size)
+    s!"response-cap: done-after-cap acceptedBytes {pResponseDone.acceptedBytes}, expected {doneEventText.toUTF8.size}"
+  let responseDoneSnap := observeEnd pResponseDone.state
+  ensure (responseDoneSnap.done == true && responseDoneSnap.breach == none)
+    s!"response-cap: done-after-cap snapshot {responseDoneSnap.done}/{repr responseDoneSnap.breach}"
+  ensure responseDoneSnap.observationTruncated
+    "response-cap: done-after-cap observationTruncated is false"
+  ensure (responseDoneSnap.eventCount == 1)
+    s!"response-cap: done-after-cap eventCount {responseDoneSnap.eventCount}, expected 1"
+  ensure (responseDoneSnap.observedBytes == responseLimit)
+    s!"response-cap: done-after-cap observedBytes {responseDoneSnap.observedBytes}, expected {responseLimit}"
+  ensure (classifyCleanEnd responseDoneSnap == .success)
+    s!"response-cap: done-after-cap classification {repr (classifyCleanEnd responseDoneSnap)}, expected success"
+  let (sseAfter, sseEvents) :=
+    Llm.DeepSeek.Sse.foldChunk responseLimits Llm.DeepSeek.Sse.empty []
+      responseChunk (fun acc (event : Llm.DeepSeek.Sse.SseEvent) => event.data :: acc)
   let sseSnap := Llm.DeepSeek.Sse.snapshot sseAfter
+  ensure (sseEvents == ["{}"])
+    s!"response-cap: scanner events {repr sseEvents}, expected one event"
+  ensure (sseSnap.eventCount == 1)
+    s!"response-cap: scanner eventCount {sseSnap.eventCount}, expected 1"
   ensure (sseSnap.observedBytes == responseLimit)
     s!"response-cap: scanner observedBytes {sseSnap.observedBytes}, expected {responseLimit}"
-  ensure (sseSnap.breach == some (LimitBreach.responseBytes (responseLimit + 1) responseLimit))
-    s!"response-cap: scanner breach {repr sseSnap.breach}, expected responseBytes limit+1"
+  ensure (sseSnap.framedBytes == responseChunk.size)
+    s!"response-cap: scanner framedBytes {sseSnap.framedBytes}, expected {responseChunk.size}"
+  ensure (sseSnap.breach == none)
+    s!"response-cap: scanner breach {repr sseSnap.breach}, expected none"
+  ensure sseSnap.observationTruncated
+    "response-cap: scanner observationTruncated is false"
+  let combinedText := "data: 1234567"
+  let combinedChunk := synthetic combinedText
+  ensure (combinedChunk.size == 13)
+    s!"observation-then-pending: fixture size {combinedChunk.size}, expected 13"
+  let combinedLimits : StreamLimits :=
+    { StreamLimits.default with maxResponseBytes := some 8, maxPendingEventBytes := 12 }
+  let pCombined := observeChunkProgress combinedLimits observeStart combinedChunk
+  expectLimitBreach "observation-then-pending" pCombined.breach
+    (some (LimitBreach.pendingEventBytes 13 12))
+  ensure (pCombined.acceptedBytes == 12)
+    s!"observation-then-pending: acceptedBytes {pCombined.acceptedBytes}, expected 12"
+  let combinedSnap := observeEnd pCombined.state
+  ensure (combinedSnap.observedBytes == 8)
+    s!"observation-then-pending: observedBytes {combinedSnap.observedBytes}, expected 8"
+  ensure combinedSnap.observationTruncated
+    "observation-then-pending: observationTruncated is false"
+  ensure (combinedSnap.breach == some (.pendingEventBytes 13 12))
+    s!"observation-then-pending: breach {repr combinedSnap.breach}"
+  ensure (classifyCleanEnd combinedSnap == .limitBreach (.pendingEventBytes 13 12))
+    s!"observation-then-pending: classification {repr (classifyCleanEnd combinedSnap)}"
+  let (sseCombined, _) :=
+    Llm.DeepSeek.Sse.foldChunk combinedLimits Llm.DeepSeek.Sse.empty ()
+      combinedChunk (fun acc (_ : Llm.DeepSeek.Sse.SseEvent) => acc)
+  let combinedSseSnap := Llm.DeepSeek.Sse.snapshot sseCombined
+  ensure (combinedSseSnap.observedBytes == 8)
+    s!"observation-then-pending: scanner observedBytes {combinedSseSnap.observedBytes}, expected 8"
+  ensure (combinedSseSnap.framedBytes == 12)
+    s!"observation-then-pending: scanner framedBytes {combinedSseSnap.framedBytes}, expected 12"
+  ensure (combinedSseSnap.breach == some (.pendingEventBytes 13 12))
+    s!"observation-then-pending: scanner breach {repr combinedSseSnap.breach}"
+  ensure combinedSseSnap.observationTruncated
+    "observation-then-pending: scanner observationTruncated is false"
 
   -- 8. Streaming and finite classification remain separate.
   let sseDoneBytes := synthetic doneEventText

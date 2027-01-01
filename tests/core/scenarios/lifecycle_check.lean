@@ -209,13 +209,25 @@ def main : IO Unit := do
     ("data: {\"error\":{\"code\":\"overloaded\",\"message\":\"" ++ errorBodyMarker ++
       "\"}}\n\ndata: [DONE]\n\n")
   checkClassified "provider error" errorSnapshot (.providerError none (some "overloaded"))
-  let breachLimits : StreamLimits := {
+  let observationLimits : StreamLimits := {
     maxResponseBytes := some 3
     maxPendingEventBytes := 100
   }
-  let breachSnapshot := observeStream breachLimits "data: ok\n\n"
-  ensure (breachSnapshot.breach == some (.responseBytes 4 3)) "breach fixture breach"
-  checkClassified "breach" breachSnapshot (.limitBreach (.responseBytes 4 3))
+  let observationSnapshot := observeStream observationLimits "data: ok\n\n"
+  ensure (observationSnapshot.breach == none) "observation fixture breach is not none"
+  ensure observationSnapshot.observationTruncated "observation fixture truncation is false"
+  ensure (observationSnapshot.observedBytes == 3) "observation fixture observed bytes"
+  checkClassified "observation bound" observationSnapshot .truncated
+  let pendingBreachLimits : StreamLimits := {
+    maxPendingEventBytes := 4
+  }
+  let pendingBreachSnapshot := observeStream pendingBreachLimits "data: ok\n\n"
+  ensure (pendingBreachSnapshot.breach == some (.pendingEventBytes 5 4))
+    "pending breach fixture breach"
+  ensure (!pendingBreachSnapshot.observationTruncated)
+    "pending breach fixture truncation is true"
+  checkClassified "pending breach" pendingBreachSnapshot
+    (.limitBreach (.pendingEventBytes 5 4))
 
   -- Observation.ofAttempt carries every retained fact and no payload/credential.
   let usd ←
@@ -269,6 +281,9 @@ def main : IO Unit := do
     "observation response bytes"
   ensure (observation.responseBytes == cleanStream.toUTF8.size)
     "observation response bytes match stream size"
+  ensure (observation.observationTruncated == cleanSnapshot.observationTruncated)
+    "observation truncation flag differs from snapshot"
+  ensure (!observation.observationTruncated) "clean observation truncation is true"
   let renderedObservation := s!"{repr observation}"
   ensure (!hasSubstring renderedObservation payloadMarker)
     "observation repr does not carry request payload marker"
@@ -294,6 +309,15 @@ def main : IO Unit := do
     "minimal observation repr does not carry provider body"
   ensure (!hasSubstring renderedMinimal payloadMarker)
     "minimal observation repr does not carry request payload"
+
+  let truncatedObservation := Observation.ofAttempt requestSummary (some depId) .relay
+    (Llm.DeepSeek.classifyCleanEnd observationSnapshot) observationSnapshot none
+  ensure truncatedObservation.observationTruncated
+    "truncated observation truncation flag is false"
+  ensure (truncatedObservation.outcome == .truncated)
+    s!"truncated observation outcome {repr truncatedObservation.outcome}"
+  ensure (truncatedObservation.responseBytes == observationSnapshot.observedBytes)
+    "truncated observation response bytes differ from snapshot observed bytes"
 
   -- A refused outcome keeps its safe error and maps into an observation.
   let refusal : AttemptOutcome :=

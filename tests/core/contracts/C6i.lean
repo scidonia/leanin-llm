@@ -84,22 +84,35 @@ def main : IO Unit := do
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n"
   let afterUsage := "data: {\"error\":{\"code\":\"x\"}}\n\n"
   let usageBytes := usageEvent.toUTF8.size
-  let breachRespLimits : StreamLimits :=
+  let observationLimits : StreamLimits :=
     { maxResponseBytes := some (usageBytes + 1), maxPendingEventBytes := 1000 }
-  let breachRespSnap := observeStreamWith breachRespLimits (usageEvent ++ afterUsage)
-  ensure (breachRespSnap.usage.availability == .partial)
-    s!"breach response availability: {repr breachRespSnap.usage.availability}"
-  ensure (breachRespSnap.usage.input == .known 7)
-    s!"breach response input: {repr breachRespSnap.usage.input}"
-  ensure (breachRespSnap.usage.output == .known 3)
-    s!"breach response output: {repr breachRespSnap.usage.output}"
-  ensure (breachRespSnap.observedBytes == usageBytes + 1)
-    s!"breach response observedBytes: {breachRespSnap.observedBytes}"
-  ensure (breachRespSnap.breach == some (.responseBytes (usageBytes + 2) (usageBytes + 1)))
-    s!"breach response breach: {repr breachRespSnap.breach}"
-  ensure (Llm.DeepSeek.classifyCleanEnd breachRespSnap ==
-      .limitBreach (.responseBytes (usageBytes + 2) (usageBytes + 1)))
-    s!"breach response classify: {repr (Llm.DeepSeek.classifyCleanEnd breachRespSnap)}"
+  let observationSnap := observeStreamWith observationLimits (usageEvent ++ afterUsage)
+  ensure (observationSnap.usage.availability == .partial)
+    s!"observation truncation availability: {repr observationSnap.usage.availability}"
+  ensure (observationSnap.usage.input == .known 7)
+    s!"observation truncation input: {repr observationSnap.usage.input}"
+  ensure (observationSnap.usage.output == .known 3)
+    s!"observation truncation output: {repr observationSnap.usage.output}"
+  ensure (observationSnap.observedBytes == usageBytes + 1)
+    s!"observation truncation observedBytes: {observationSnap.observedBytes}"
+  ensure (observationSnap.breach == none)
+    s!"observation truncation breach: {repr observationSnap.breach}"
+  ensure observationSnap.observationTruncated
+    "observation truncation flag is false"
+  ensure (observationSnap.usageEventCount == 1)
+    s!"observation truncation usageEventCount: {observationSnap.usageEventCount}"
+  ensure (observationSnap.eventCount == 1)
+    s!"observation truncation eventCount: {observationSnap.eventCount}"
+  ensure (observationSnap.jsonEventCount == 1)
+    s!"observation truncation jsonEventCount: {observationSnap.jsonEventCount}"
+  ensure (observationSnap.invalidEventCount == 0)
+    s!"observation truncation invalidEventCount: {observationSnap.invalidEventCount}"
+  ensure (!observationSnap.sawErrorEvent)
+    "observation truncation parsed event after truncation"
+  ensure (!observationSnap.done)
+    "observation truncation done is true without [DONE]"
+  ensure (Llm.DeepSeek.classifyCleanEnd observationSnap == .truncated)
+    s!"observation truncation classify: {repr (Llm.DeepSeek.classifyCleanEnd observationSnap)}"
 
   let cleanUsage :=
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n"
