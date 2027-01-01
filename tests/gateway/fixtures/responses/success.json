@@ -1,0 +1,1 @@
+{"id":"chatcmpl-syn-gateway-1","object":"chat.completion","created":1700000101,"model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"Synthetic gateway answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":6,"total_tokens":19}}
