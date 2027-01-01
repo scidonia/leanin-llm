@@ -30,8 +30,9 @@
   package (`LlmGatewayLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`
   `http-server-leanin` with no OpenTelemetry requirement. It serves finite and streaming
   (`"stream": true`, native SSE over server-owned chunked framing) DeepSeek Chat Completions
-  requests with per-exchange handoff ownership and a payload-free observer for streaming exchange
-  records; the
+  requests with per-exchange handoff ownership and a payload-free observer for streaming
+  exchanges and dispatched finite exchange attempts (finite delivery `responseUnconfirmed`);
+  the
   root core and `packages/client-leanin` keep no HTTP-server or gateway dependency.
 - `tests/`: executed behavior checks, kept outside the default library target. `tests/gateway`
   holds the gateway checks, their synthetic fixtures, the scripted Bun HTTPS upstream stub
@@ -40,14 +41,16 @@
   certificates in a temporary directory outside the repository, starts the stub on loopback, runs
   `gateway-check` and `gateway-import-closure-check`, and accepts optional scenario or group names
   (`streaming` selects the twelve streaming scenarios, including
-  `stream-observation-pending-limit` and `stream-observation-eof-unverified`; `closure` runs
-  only the closure check).
-- Gateway streaming scenarios are deterministic loopback checks: stub scenario selection, body
-  gates, held sockets and mid-body resets are driven by files in a temporary sync directory, no
-  real provider, network or model is contacted, and configured exchange and handoff deadlines are
-  short test values with bounded observation waits rather than wall-clock correctness thresholds.
-  Absence assertions for terminal chunks, forbidden headers and provider markers carry affirmative
-  detector controls in the same run.
+  `stream-observation-pending-limit` and `stream-observation-eof-unverified`; `finite` selects
+  the five finite-exchange record scenarios `finite-record-success`,
+  `finite-record-provider-error`, `finite-record-timeout`, `finite-record-no-dispatch` and
+  `finite-record-mixed`; `closure` runs only the closure check).
+- Gateway streaming and finite-record scenarios are deterministic loopback checks: stub scenario
+  selection, body gates, held sockets and mid-body resets are driven by files in a temporary
+  sync directory, no real provider, network or model is contacted, and configured exchange and
+  handoff deadlines are short test values with bounded observation and record waits rather than
+  wall-clock correctness thresholds. Absence assertions for terminal chunks, forbidden headers,
+  provider markers and finite records carry affirmative detector controls in the same run.
 
 ## Fixtures
 

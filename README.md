@@ -67,7 +67,7 @@ nix develop "path:$PWD" -c lake build
   sanitised provider-shaped finite error envelope with no streaming commitment and no provider
   body, URL, account detail or credential. No provider call occurs on any refusal, and provider
   credentials are resolved and sent only on the upstream leg.
-- Gateway streaming configuration and records live in `GatewayConfig` and `Delivery`.
+- Gateway configuration and exchange records live in `GatewayConfig` and `Delivery`.
   `streamLimits.maxPendingEventBytes` is a hard stream-exchange limit checked before buffering:
   the exchange settles promptly on the offending byte, delivers only the accepted framed prefix,
   retains earlier usage facts and releases upstream once; this limit stays active after optional
@@ -88,9 +88,18 @@ nix develop "path:$PWD" -c lake build
   exchange id, the single `Llm.Lifecycle.Observation` from the direct client,
   `upstreamCompleted` (true only when the client settled success on verified provider completion)
   and a separate downstream delivery outcome (`preCommitError`, `notRun`, `delivered`,
-  `closedEarly`, `limitBreach`, `failed`, `deadline`). Upstream completion and downstream delivery
-  are distinguished, usage facts from that single observation are retained on early-close, limit
-  and deadline paths, and no second provider observation or attempt is made.
+  `closedEarly`, `limitBreach`, `failed`, `deadline`). Each dispatched finite attempt — success,
+  provider/upstream error or timeout — likewise invokes `onExchange` exactly once with a
+  payload-free terminal record carrying a local exchange id, the single
+  `Llm.Lifecycle.Observation` from the direct client, `upstreamCompleted` (true only on a finite
+  success classification) and delivery `responseUnconfirmed`, because the finite exchange
+  returns its result or sanitised error to the route for downstream writing and the server cannot
+  confirm that the downstream client received it. Capacity refusal, spawn failure and admission,
+  credential or other pre-dispatch refusal emit no record and make no provider call. Every
+  dispatched exchange releases its permit once and emits one terminal record; streaming delivery
+  values and behavior are unchanged. Upstream completion and downstream delivery are
+  distinguished, usage facts from that single observation are retained on early-close, limit and
+  deadline paths, and no second provider observation or attempt is made.
 - Handler-to-producer handoff is owned per exchange by `Handoff.HandoffOwner`. Before dispatch a
   handler reserves a bounded pending slot (`maxPendingHandoffs`, validated nonzero) and deposits
   the opened exchange under an independent expiry measured from deposit (`handoffDeadlineMs`,
@@ -117,7 +126,10 @@ nix develop "path:$PWD" -c lake build
   tool fragments, sanitised pre-commit errors, sibling isolation, late claim, pending-event
   limit, observation pending limit (`stream-observation-pending-limit`), observation clean-EOF
   unverified completion (`stream-observation-eof-unverified`), response bound, early close,
-  upstream/downstream distinction and deadline races), and `closure` runs only the closure check.
+  upstream/downstream distinction and deadline races), the `finite` group runs the five
+  finite-exchange record scenarios (`finite-record-success`, `finite-record-provider-error`,
+  `finite-record-timeout`, `finite-record-no-dispatch`, `finite-record-mixed`), and `closure`
+  runs only the closure check.
 - `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/gateway`,
   `tests/handoff`). Run one area with
   `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with
