@@ -24,13 +24,19 @@ gateway is built.
   arbitrary chunk splits including UTF-8 and CR/LF/CRLF boundaries, and returns the facts it
   learned even when the stream failed or was truncated. Missing usage stays missing; a reported
   zero is a known zero; nested cache/reasoning counts are never added into input/output totals.
+  Pure finite-response classification lives in the core and classifies provider errors before
+  permissive success shapes, retaining native bytes and keeping error messages out of terminal
+  telemetry. In the client, the pending-event cap is a hard stream-exchange limit that settles
+  promptly and preserves the valid prefix; the transport body cap is distinct, and
+  `StreamLimits.maxResponseBytes` remains observation-only over continued delivery.
 - One admitted attempt has one first-wins terminal outcome and one cleanup. A client supplies one
   fresh stop/deadline control per exchange; cancellation during opening or a pending head must
   settle the exchange once.
 - Gateway pre-response head disconnect observation is not available from the pinned HTTP server
   handler surface; the gateway path defers that acceptance row and bounds the head wait with an
-  explicit timeout. A small experiment validates the handler-to-producer ownership handoff and the
-  committed-stream failure framing rule before gateway work expands.
+  explicit timeout. A small experiment validates the single-request handler-to-producer ownership
+  handoff and the committed-stream failure framing rule before gateway work expands; concurrent
+  handoff stays deferred because the pinned route callback has no exchange identity.
 - The first path pins LeanIn v0.37.0, sc-http-lean v0.37.0, transitive sc-tls v0.9.0, and optional
   leanin-otel-api v0.4.0. Compatibility is confirmed by independent package builds and matching
   materialized manifests.
@@ -39,7 +45,7 @@ gateway is built.
 
 | Id | Owner | Surface | Meaning |
 | --- | --- | --- | --- |
-| CORE1 | M0 | `Llm.lean`, `Llm/` | Pure exchange model: request inspection and summary, deployment registry, opaque validated request/plan/prepared upstream, first-wins lifecycle, bounded DeepSeek observer, usage and pricing. |
+| CORE1 | M0 | `Llm.lean`, `Llm/` | Pure exchange model: request inspection and summary, deployment registry, opaque validated request/plan/prepared upstream, first-wins lifecycle, bounded DeepSeek observer, finite-response classification, usage and pricing. |
 
 ## Items
 
