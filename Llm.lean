@@ -6,6 +6,7 @@ import Llm.Pricing
 import Llm.Deployment
 import Llm.Request
 import Llm.Lifecycle
+import Llm.Instrumentation
 import Llm.DeepSeek
 import Llm.DeepSeek.Plan
 
