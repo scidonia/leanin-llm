@@ -12,7 +12,7 @@
 # stream-parity, stream-tool-fragments, stream-precommit-errors, stream-sibling-isolation,
 # stream-late-claim, stream-pending-limit, stream-observation-pending-limit,
 # stream-observation-eof-unverified, stream-response-bound, stream-early-close,
-# stream-delivery-distinction, stream-deadline-races,
+# stream-delivery-distinction, stream-deadline-races, owner-expiry,
 # body-limit-too-large, body-limit-streamed, body-trailers, body-read-deadline-stalled,
 # body-read-deadline-control, unknown-extension,
 # trailing-whitespace, deployment, deployment-duplicate-key, forwarding,

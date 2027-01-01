@@ -113,11 +113,12 @@ nix develop "path:$PWD" -c lake build
   (`tests/gateway/upstream-stub.bun.js`) on loopback, drives raw loopback HTTP/1.1 requests
   (including two concurrent streaming connections through `tests/gateway/stream-peer.bun.js`),
   and runs the compiler-resolved import-closure check. Optional scenario or group names focus
-  the run: the `streaming` group runs the twelve streaming scenarios (finite/streaming parity,
+  the run: the `streaming` group runs the thirteen streaming scenarios (finite/streaming parity,
   tool fragments, sanitised pre-commit errors, sibling isolation, late claim, pending-event
   limit, observation pending limit (`stream-observation-pending-limit`), observation clean-EOF
   unverified completion (`stream-observation-eof-unverified`), response bound, early close,
-  upstream/downstream distinction and deadline races), and `closure` runs only the closure check.
+  upstream/downstream distinction, deadline races and owner expiry (`owner-expiry`)), and
+  `closure` runs only the closure check.
 - `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/gateway`,
   `tests/handoff`). Run one area with
   `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with

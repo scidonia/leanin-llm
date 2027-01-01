@@ -2918,6 +2918,232 @@ private def scenarioStreamDeadlineRaces (ctx : CheckState) : IO Unit := do
       (dRecords.size + 1) (← ctx.records.get).size
     followSuccess "stream-deadline-races.early-close.sibling"
 
+private def taskIO {α : Type} (action : IO α) : LeanIn.Task.Async α :=
+  LeanIn.Task.Async.ofIO action
+
+private def scenarioOwnerExpiry (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let t0 : Nat := 1000000000
+  let t50 := t0 + 50 * 1000000
+  let t100 := t0 + 100 * 1000000
+  let t150 := t0 + 150 * 1000000
+  let nowRef ← IO.mkRef t0
+  let detClock : LeanIn.Runtime.Clock := { ctx.clock with now := nowRef.get }
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let config ← makeConfigWith ctx {
+    exchangeDeadlineMs := 600000
+    maxInFlight := 2
+    maxPendingHandoffs := 2
+    handoffDeadlineMs := 100
+    clock := some detClock
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+  let runner ← Exchange.Runner.new config
+  let owner ← Handoff.new detClock 100 2
+  let testRunner : Exchange.Runner := { runner with handoff := owner }
+  let deployments ← match buildDeployments ctx.stubPort with
+    | .error error =>
+        throw (IO.userError s!"owner-expiry deployment build failed: {reprStr error}")
+    | .ok deployments => pure deployments
+  let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
+    | .error error =>
+        throw (IO.userError s!"owner-expiry registry refused: {reprStr error}")
+    | .ok registry => pure registry
+  let clientConfig : LlmClientLeanin.ClientConfig := {
+    deployments := registry
+    requestLimits := { maxBodyBytes := maxBodyBytes }
+    streamLimits := {}
+    finiteMaxResponseBytes := maxResponseBytes
+    maxResponseBytes := maxResponseBytes
+    credentialStore := makeCredentialStore ctx.lookups ctx.storeMode
+    hooks := ctx.hooks
+    clock := ctx.clock
+    caFile := some ctx.caFile
+    serverName := none
+    connectTimeout := Std.Time.Millisecond.Offset.ofNat 10000
+    drainDeadlineMs := 5000 }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let client := LlmClientLeanin.Client.new executor clientConfig
+  let body ← bodyFixture ctx "stream_true.json"
+  let input : Llm.Request.RequestInput := {
+    provider := Llm.Deployment.ProviderId.deepSeek
+    operation := .chatCompletions
+    body := body
+    nativeHeaders := [] }
+  setScenario ctx "stream-hold"
+  let before ← snapshot ctx
+  let driver : LeanIn.Task.Async Unit := do
+    let openHandle (label : String) :
+        LeanIn.Task.Async (Option LlmClientLeanin.ExchangeHandle) := do
+      match ← LlmClientLeanin.Client.openExchange client input with
+      | .error _ =>
+          taskIO (recordFailure ctx (label ++ ".open_error"))
+          pure none
+      | .ok handle =>
+          match ← LlmClientLeanin.ExchangeHandle.head handle with
+          | .error _ =>
+              taskIO (recordFailure ctx (label ++ ".head_error"))
+              pure none
+          | .ok head =>
+              taskIO (expectNat ctx (label ++ ".head_status") 200 head.status)
+              pure (some handle)
+    let handleA? ← openHandle "owner-expiry.handle_a"
+    let handleB? ← openHandle "owner-expiry.handle_b"
+    match handleA?, handleB? with
+    | some handleA, some handleB =>
+        let exchangeIdA ← taskIO (Exchange.Runner.nextExchangeId runner)
+        let exchangeIdB ← taskIO (Exchange.Runner.nextExchangeId runner)
+        let ids? ← taskIO do
+          let reservedA ← Exchange.Runner.tryReserve runner
+          let reservedB ← Exchange.Runner.tryReserve runner
+          let reservedThird ← Exchange.Runner.tryReserve runner
+          expect ctx "owner-expiry.reserve_a" reservedA
+          expect ctx "owner-expiry.reserve_b" reservedB
+          expect ctx "owner-expiry.reserve_full" (!reservedThird)
+          let clockReadingA ← detClock.now
+          expectNat ctx "owner-expiry.clock_t0" t0 clockReadingA
+          match ← Handoff.reserve owner with
+          | none =>
+              recordFailure ctx "owner-expiry.reserve_ticket_a"
+              pure none
+          | some idA =>
+              let depositedA ← Handoff.deposit owner idA exchangeIdA handleA
+              expect ctx "owner-expiry.deposit_a" depositedA
+              nowRef.set t50
+              let clockReadingB ← detClock.now
+              expectNat ctx "owner-expiry.clock_t50" t50 clockReadingB
+              match ← Handoff.reserve owner with
+              | none =>
+                  recordFailure ctx "owner-expiry.reserve_ticket_b"
+                  pure none
+              | some idB =>
+                  let depositedB ← Handoff.deposit owner idB exchangeIdB handleB
+                  expect ctx "owner-expiry.deposit_b" depositedB
+                  expect ctx "owner-expiry.distinct_tickets" (idA != idB)
+                  expect ctx "owner-expiry.distinct_exchange_ids"
+                    (exchangeIdA != exchangeIdB)
+                  pure (some (idA, idB))
+        match ids? with
+        | none => pure ()
+        | some (idA, idB) =>
+            let reaped ← taskIO do
+              nowRef.set t100
+              Handoff.reapExpired owner
+            let _ ← taskIO do
+              let clockReadingA ← detClock.now
+              expectNat ctx "owner-expiry.clock_t100" t100 clockReadingA
+              expectNat ctx "owner-expiry.reap_a_count" 1 reaped.length
+              match reaped with
+              | [entryA] =>
+                  expectNat ctx "owner-expiry.reap_a_id" idA entryA.id
+                  expectNat ctx "owner-expiry.reap_a_exchange_id" exchangeIdA
+                    entryA.exchangeId
+                  expect ctx "owner-expiry.reap_a_phase_pending"
+                    (entryA.phase == .pending)
+                  expectNat ctx "owner-expiry.reap_a_expiry" t100 entryA.expiryNs
+              | _ => recordFailure ctx "owner-expiry.reap_a_shape"
+              match ← Handoff.claim owner idA with
+              | .refused => pure ()
+              | _ => recordFailure ctx "owner-expiry.claim_a_refused"
+              let reapedAgain ← Handoff.reapExpired owner
+              expectNat ctx "owner-expiry.reap_b_live" 0 reapedAgain.length
+              match ← Handoff.claim owner idB with
+              | .claimed entryB =>
+                  expectNat ctx "owner-expiry.claim_b_id" idB entryB.id
+                  expectNat ctx "owner-expiry.claim_b_exchange_id" exchangeIdB
+                    entryB.exchangeId
+                  expect ctx "owner-expiry.claim_b_phase_claimed"
+                    (entryB.phase == .claimed)
+                  expectNat ctx "owner-expiry.claim_b_expiry" t150 entryB.expiryNs
+              | _ => recordFailure ctx "owner-expiry.claim_b_claimed"
+              nowRef.set t150
+              let reapedAtB ← Handoff.reapExpired owner
+              expectNat ctx "owner-expiry.claimed_b_not_reaped" 0 reapedAtB.length
+              match ← Handoff.claim owner idB with
+              | .refused => pure ()
+              | _ => recordFailure ctx "owner-expiry.second_claim_b_refused"
+            let _ ← LlmClientLeanin.ExchangeHandle.cancel handleA
+            let observationA ← LlmClientLeanin.ExchangeHandle.result handleA
+            let _ ← taskIO do
+              expect ctx "owner-expiry.a_observation_cancelled"
+                (observationA.outcome == .cancelled)
+              Exchange.Runner.release testRunner
+              Exchange.Runner.emitRecordOnly testRunner exchangeIdA observationA .notRun
+              let afterA ← records.get
+              expectNat ctx "owner-expiry.a_record_delta" 1 afterA.size
+              let aRecords := afterA.filter fun record =>
+                record.exchangeId == exchangeIdA
+              expectNat ctx "owner-expiry.a_record_count" 1 aRecords.size
+              match aRecords.toList with
+              | [record] =>
+                  expect ctx "owner-expiry.a_record_outcome_cancelled"
+                    (record.observation.outcome == .cancelled)
+                  expect ctx "owner-expiry.a_record_not_completed"
+                    (!record.upstreamCompleted)
+                  expect ctx "owner-expiry.a_record_delivery_notRun"
+                    (record.delivery == .notRun)
+              | _ => recordFailure ctx "owner-expiry.a_record_shape"
+              let refillA1 ← Exchange.Runner.tryReserve runner
+              let refillA2 ← Exchange.Runner.tryReserve runner
+              expect ctx "owner-expiry.a_one_release" refillA1
+              expect ctx "owner-expiry.a_refill_full" (!refillA2)
+              Exchange.Runner.finalizeClaimed testRunner idA exchangeIdA observationA
+                .notRun
+              let afterFinalizeA ← records.get
+              expectNat ctx "owner-expiry.a_finalize_noop_records" 1 afterFinalizeA.size
+              let finalizeReserve ← Exchange.Runner.tryReserve runner
+              expect ctx "owner-expiry.a_finalize_noop_release" (!finalizeReserve)
+            let _ ← LlmClientLeanin.ExchangeHandle.cancel handleB
+            let observationB ← LlmClientLeanin.ExchangeHandle.result handleB
+            let _ ← taskIO do
+              expect ctx "owner-expiry.b_observation_cancelled"
+                (observationB.outcome == .cancelled)
+              let beforeB ← records.get
+              expectNat ctx "owner-expiry.b_records_before_finalize" 1 beforeB.size
+              Exchange.Runner.finalizeClaimed testRunner idB exchangeIdB observationB
+                .closedEarly
+              let afterB ← records.get
+              expectNat ctx "owner-expiry.b_record_delta" 1
+                (afterB.size - beforeB.size)
+              let bRecords := afterB.filter fun record =>
+                record.exchangeId == exchangeIdB
+              expectNat ctx "owner-expiry.b_record_count" 1 bRecords.size
+              match bRecords.toList with
+              | [record] =>
+                  expect ctx "owner-expiry.b_record_outcome_cancelled"
+                    (record.observation.outcome == .cancelled)
+                  expect ctx "owner-expiry.b_record_not_completed"
+                    (!record.upstreamCompleted)
+                  expect ctx "owner-expiry.b_record_delivery_closedEarly"
+                    (record.delivery == .closedEarly)
+              | _ => recordFailure ctx "owner-expiry.b_record_shape"
+              let ids := afterB.toList.map fun record => record.exchangeId
+              expectNat ctx "owner-expiry.two_distinct_exchange_ids" 2
+                ids.eraseDups.length
+              let refillB1 ← Exchange.Runner.tryReserve runner
+              let refillB2 ← Exchange.Runner.tryReserve runner
+              expect ctx "owner-expiry.b_one_release" refillB1
+              expect ctx "owner-expiry.b_refill_full" (!refillB2)
+              Exchange.Runner.finalizeClaimed testRunner idA exchangeIdA observationA
+                .notRun
+              Exchange.Runner.finalizeClaimed testRunner idB exchangeIdB observationB
+                .closedEarly
+              let afterRepeat ← records.get
+              expectNat ctx "owner-expiry.repeat_finalize_records" 2
+                afterRepeat.size
+              let repeatReserve ← Exchange.Runner.tryReserve runner
+              expect ctx "owner-expiry.repeat_finalize_no_release" (!repeatReserve)
+            let _ ← taskIO (Exchange.Runner.shutdown runner)
+            let _ ← taskIO do
+              let afterShutdown ← records.get
+              expectNat ctx "owner-expiry.shutdown_records" 2 afterShutdown.size
+    | _, _ => pure ()
+  let _ ← LeanIn.Runtime.runCarriers executor 1 driver
+  let finalRecords ← records.get
+  expectNat ctx "owner-expiry.final_records" 2 finalRecords.size
+  expectNat ctx "owner-expiry.credential_lookups" (before.1 + 2) (← ctx.lookups.get)
+  expectNat ctx "owner-expiry.upstream_requests" (before.2 + 2)
+    (← stubRequestCount ctx)
+
 private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   emit "scenario" name
   match name with
@@ -3028,6 +3254,7 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "stream-early-close" => scenarioStreamEarlyClose ctx
   | "stream-delivery-distinction" => scenarioStreamDeliveryDistinction ctx
   | "stream-deadline-races" => scenarioStreamDeadlineRaces ctx
+  | "owner-expiry" => scenarioOwnerExpiry ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
 private def individualScenarios : List String := [
@@ -3060,7 +3287,7 @@ private def individualScenarios : List String := [
   "stream-sibling-isolation", "stream-late-claim",
   "stream-pending-limit", "stream-observation-pending-limit",
   "stream-observation-eof-unverified", "stream-response-bound", "stream-early-close",
-  "stream-delivery-distinction", "stream-deadline-races"
+  "stream-delivery-distinction", "stream-deadline-races", "owner-expiry"
 ]
 
 private def addUnique (items : List String) (item : String) : List String :=
@@ -3097,7 +3324,7 @@ private def expandScenario (name : String) : List String :=
       "stream-sibling-isolation", "stream-late-claim", "stream-pending-limit",
       "stream-observation-pending-limit", "stream-observation-eof-unverified",
       "stream-response-bound", "stream-early-close", "stream-delivery-distinction",
-      "stream-deadline-races"]
+      "stream-deadline-races", "owner-expiry"]
   | "all" => individualScenarios
   | other => [other]
 

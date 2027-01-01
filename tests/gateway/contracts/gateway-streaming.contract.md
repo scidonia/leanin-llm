@@ -1033,3 +1033,116 @@ observation-truncation field or accessor. No other name exposes observation trun
 the gateway record, and no cut is staged; the contract runs green on the final bytes, where
 `Llm.Lifecycle.Observation` gains `observationTruncated` (copied by `Observation.ofAttempt`)
 and the gateway records carry it through `observation`.
+
+### GS14 — Two pending handoffs with staggered expiries expire independently on the configured clock, each releasing its permit once and emitting one independent terminal record
+
+**Actor.** `gateway-check`, the repository's executed gateway behavior check, using the public
+`LlmGatewayLeanin.Handoff` owner API (`Handoff.new`, `reserve`, `deposit`, `claim`,
+`reapExpired`) and the public `LlmGatewayLeanin.Exchange.Runner` surfaces (`tryReserve`,
+`release`, `emitRecordOnly`, `finalizeClaimed`, `nextExchangeId`, `shutdown`) against two real
+`LlmClientLeanin.ExchangeHandle`s opened against the scripted loopback HTTPS upstream stub,
+driven by `tests/gateway/run.sh`.
+
+**Boundary.** The public `LlmGatewayLeanin.Handoff` state machine and `Exchange.Runner` permit
+and record surfaces on the configured `LeanIn.Runtime.Clock`, observed through the returned
+`Handoff.Entry` / `ClaimResult` values, the `Exchange.Runner.tryReserve` permit reservation
+results, and the scenario-local `onExchange` observer list of
+`Delivery.GatewayExchangeRecord`s.
+
+**Given.** The request fixture is `tests/gateway/fixtures/requests/stream_true.json` and the
+scripted stub scenario `stream-hold` writes a chunked `200 text/event-stream` head plus
+`tests/gateway/fixtures/responses/stream_hold.sse` and holds the socket open; no new fixture or
+stub scenario is added. The deterministic clock has `t0 = 1000000000`,
+`t50 = t0 + 50 * 1000000` (`1050000000`), `t100 = t0 + 100 * 1000000` (`1100000000`) and
+`t150 = t0 + 150 * 1000000` (`1150000000`), with `nowRef ← IO.mkRef t0` and
+`detClock := { ctx.clock with now := nowRef.get }`, so every handoff expiry, reap and claim
+reads only `nowRef` with no sleep. A gateway config is built with `makeConfigWith` using
+`exchangeDeadlineMs := 600000`, `maxInFlight := 2`, `maxPendingHandoffs := 2`,
+`handoffDeadlineMs := 100`, `clock := some detClock` and an `onExchange` observer collecting
+records into a scenario-local `IO.Ref (Array Delivery.GatewayExchangeRecord)`. A
+`runner ← Exchange.Runner.new config` supplies the shared permit and exchange-id state, and a
+dedicated test owner `owner ← Handoff.new detClock 100 2` is used through
+`testRunner := { runner with handoff := owner }` for `release`, `emitRecordOnly` and
+`finalizeClaimed`; the original runner is shut down at the end. Two real `ExchangeHandle`s are
+opened through `LlmClientLeanin.Client.openExchange` and `ExchangeHandle.head` for the
+`stream_true.json` body under stub scenario `stream-hold`, each yielding head status `200`,
+with exchange ids from `Exchange.Runner.nextExchangeId`.
+
+**When.** `gateway-check` runs scenario `owner-expiry`: it reserves two permits with
+`Exchange.Runner.tryReserve` (a third reservation is refused), reserves and deposits ticket A
+at clock `t0` and ticket B at clock `t50` under `Handoff.new detClock 100 2`, advances the
+controllable clock to `t100`, reaps through `Handoff.reapExpired`, attempts `Handoff.claim`
+for A and B, advances to `t150`, cancels each real handle and settles A through
+`Exchange.Runner.release` plus `Exchange.Runner.emitRecordOnly` and B through
+`Exchange.Runner.finalizeClaimed`, refills permits after each settlement, repeats
+finalization, and shuts down the runner.
+
+**Then.** The scenario establishes these exact observable relations and assertion keys:
+
+1. Real handles open with `owner-expiry.handle_a.head_status == 200` and
+   `owner-expiry.handle_b.head_status == 200` (setup failures are recorded as
+   `owner-expiry.handle_a.open_error` / `.head_error` and the same for `handle_b`). Permit
+   capacity admits two and refuses a third: `owner-expiry.reserve_a == true`,
+   `owner-expiry.reserve_b == true`, `owner-expiry.reserve_full == true` (the third
+   reservation is `false`). Clock readings are `owner-expiry.clock_t0 == 1000000000`,
+   `owner-expiry.clock_t50 == 1050000000`, `owner-expiry.clock_t100 == 1100000000`.
+1. Deposits succeed (`owner-expiry.deposit_a == true`, `owner-expiry.deposit_b == true`;
+   missing tickets fail `owner-expiry.reserve_ticket_a` / `.reserve_ticket_b`), tickets and
+   exchange ids are distinct (`owner-expiry.distinct_tickets == true`,
+   `owner-expiry.distinct_exchange_ids == true`), and each ticket's absolute expiry is
+   measured from its own deposit: A at `t100 == 1100000000`, B at `t150 == 1150000000`.
+1. At clock `t100`, `Handoff.reapExpired` returns exactly one entry:
+   `owner-expiry.reap_a_count == 1`, `owner-expiry.reap_a_id == idA`,
+   `owner-expiry.reap_a_exchange_id == exchangeIdA`,
+   `owner-expiry.reap_a_phase_pending == true` (`phase == .pending`),
+   `owner-expiry.reap_a_expiry == 1100000000`; only ticket A is reaped and
+   `owner-expiry.claim_a_refused == true` (`Handoff.claim owner idA` returns `.refused`). A
+   second `reapExpired` at `t100` returns no entries (`owner-expiry.reap_b_live == 0`), so
+   live sibling B is not reaped. `Handoff.claim owner idB` returns `.claimed`:
+   `owner-expiry.claim_b_id == idB`,
+   `owner-expiry.claim_b_exchange_id == exchangeIdB`,
+   `owner-expiry.claim_b_phase_claimed == true`,
+   `owner-expiry.claim_b_expiry == 1150000000` (a non-claimed result fails
+   `owner-expiry.claim_b_claimed`). After advancing to `t150`,
+   `owner-expiry.claimed_b_not_reaped == 0` (claimed B is never reaped by the handoff
+   deadline) and `owner-expiry.second_claim_b_refused == true`.
+1. Each ticket settles once with one independent terminal record. For reaped A:
+   `owner-expiry.a_observation_cancelled == true`; `release` then `emitRecordOnly` adds
+   exactly one record (`owner-expiry.a_record_delta == 1`,
+   `owner-expiry.a_record_count == 1`) with
+   `owner-expiry.a_record_outcome_cancelled == true` (`observation.outcome == .cancelled`),
+   `owner-expiry.a_record_not_completed == true` (`!upstreamCompleted`),
+   `owner-expiry.a_record_delivery_notRun == true` (`delivery == .notRun`). Refilling permits
+   after A shows exactly one release (`owner-expiry.a_one_release == true`,
+   `owner-expiry.a_refill_full == true`), and a subsequent `finalizeClaimed` for A is a no-op
+   (`owner-expiry.a_finalize_noop_records == 1`,
+   `owner-expiry.a_finalize_noop_release == true`).
+1. For claimed B: `owner-expiry.b_observation_cancelled == true`,
+   `owner-expiry.b_records_before_finalize == 1`; `finalizeClaimed` adds exactly one record
+   (`owner-expiry.b_record_delta == 1`, `owner-expiry.b_record_count == 1`,
+   `owner-expiry.b_record_outcome_cancelled == true`,
+   `owner-expiry.b_record_not_completed == true`,
+   `owner-expiry.b_record_delivery_closedEarly == true`); the two records have distinct
+   exchange ids (`owner-expiry.two_distinct_exchange_ids == 2`). Refilling after B shows
+   exactly one further release (`owner-expiry.b_one_release == true`,
+   `owner-expiry.b_refill_full == true`). Repeating `finalizeClaimed` for A and B adds no
+   record and releases no permit (`owner-expiry.repeat_finalize_records == 2`,
+   `owner-expiry.repeat_finalize_no_release == true`). Non-singleton shape failures are
+   recorded under `owner-expiry.reap_a_shape`, `owner-expiry.a_record_shape` and
+   `owner-expiry.b_record_shape`.
+1. Shutdown adds no record (`owner-expiry.shutdown_records == 2`), the scenario finishes
+   with `owner-expiry.final_records == 2`, and credential lookup and upstream request counts
+   each increase by exactly `2` for the two real handles
+   (`owner-expiry.credential_lookups == before + 2`,
+   `owner-expiry.upstream_requests == before + 2`).
+
+**Why.** Two pending handoffs with staggered expiries must expire independently on the
+configured clock: advancing past A alone reaps only A and leaves live sibling B claimable;
+claimed B is never reaped by the handoff deadline; each ticket releases its permit once and
+emits one independent terminal record with no duplicate release or record on repeat
+finalization. This deterministically pins the real owner state machine before increasing
+concurrency without wall-clock sleeps or a fake owner.
+
+**Scenarios and group.** `owner-expiry`; group `streaming`.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh owner-expiry`

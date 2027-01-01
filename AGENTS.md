@@ -39,9 +39,9 @@
   `tests/gateway/stream-peer.bun.js`; `tests/gateway/run.sh` generates ephemeral loopback TLS
   certificates in a temporary directory outside the repository, starts the stub on loopback, runs
   `gateway-check` and `gateway-import-closure-check`, and accepts optional scenario or group names
-  (`streaming` selects the twelve streaming scenarios, including
-  `stream-observation-pending-limit` and `stream-observation-eof-unverified`; `closure` runs
-  only the closure check).
+  (`streaming` selects the thirteen streaming scenarios, including
+  `stream-observation-pending-limit`, `stream-observation-eof-unverified` and
+  `owner-expiry`; `closure` runs only the closure check).
 - Gateway streaming scenarios are deterministic loopback checks: stub scenario selection, body
   gates, held sockets and mid-body resets are driven by files in a temporary sync directory, no
   real provider, network or model is contacted, and configured exchange and handoff deadlines are
