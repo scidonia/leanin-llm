@@ -102,7 +102,9 @@ the DeepSeek provider and Chat Completions operation, looks up the deployment by
 model, and resolves an absent `upstreamModel` to `requestedModel`. No credential is touched by
 planning. -/
 def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
-    Except Error ExchangePlan :=
+    Except Error ExchangePlan := do
+  if (Llm.Request.summary request).provider != ProviderId.deepSeek then
+    throw { code := .unsupportedParameter, param := some "provider" }
   Llm.Request.plan registry request
 
 /-- Build a fresh opaque upstream request for a planned DeepSeek exchange. Every call validates the
@@ -111,6 +113,8 @@ origin, provider-owned path `/chat/completions`, empty query and ordered five-he
 with the admitted body bytes unchanged; the credential is never stored in the plan or an error. -/
 def buildUpstreamRequest (plan : ExchangePlan) (credential : Credential) :
     Except Error UpstreamRequest := do
+  if (Llm.Request.planSummary plan).provider != ProviderId.deepSeek then
+    throw { code := .unsupportedParameter, param := some "provider" }
   let secret := credentialSecret credential
   if !isValidCredentialSecret secret then
     throw { code := .invalidCredential }

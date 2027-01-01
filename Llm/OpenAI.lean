@@ -1,5 +1,6 @@
 import Llm.Request
 import Llm.OpenAI.Inspect
+import Llm.OpenAI.Plan
 
 /-!
 # `Llm.OpenAI`

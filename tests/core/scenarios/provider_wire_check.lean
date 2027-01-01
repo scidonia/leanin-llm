@@ -324,6 +324,7 @@ def expectedLlmFiles : List String := [
   "Limits.lean",
   "OpenAI.lean",
   "OpenAI/Inspect.lean",
+  "OpenAI/Plan.lean",
   "Pricing.lean",
   "Request.lean",
   "Snapshot.lean",

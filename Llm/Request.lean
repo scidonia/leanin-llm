@@ -238,18 +238,25 @@ private def isAuthorizationHeaderValue (value : String) : Bool :=
   | _ => false
 
 /-- Build a fresh opaque provider-prepared upstream request for a planned exchange. The request
-uses method `POST`, the plan's canonical origin, the provider-owned path `/chat/completions` and
-no query, with exactly the ordered five-header allowlist `Host`, `Authorization`,
-`Content-Type: application/json`, `Content-Length` and the mode-appropriate `Accept`, and carries
-the plan's sealed admitted body bytes unchanged. `authorizationValue` must be exactly
-`"Bearer " ++ secret` for a nonempty visible-ASCII `33..126` secret, and must also satisfy the
-header value bound; refusals name no value. -/
+uses method `POST`, the plan's canonical origin, the provider-owned path (`/chat/completions` for
+DeepSeek, `/v1/chat/completions` for OpenAI) and no query, with exactly the ordered five-header
+allowlist `Host`, `Authorization`, `Content-Type: application/json`, `Content-Length` and the
+mode-appropriate `Accept`, and carries the plan's sealed admitted body bytes unchanged.
+`authorizationValue` must be exactly `"Bearer " ++ secret` for a nonempty visible-ASCII `33..126`
+secret, and must also satisfy the header value bound; refusals name no value. A plan for any other
+provider is refused with `.unsupportedParameter (some "provider")`. -/
 def buildPreparedUpstream (plan : ExchangePlan) (authorizationValue : String) :
     Except Error UpstreamRequest := do
   if !isAuthorizationHeaderValue authorizationValue then
     throw { code := .invalidCredential, param := none }
   if !isValidHeaderValue authorizationValue then
     throw { code := .invalidHeaderValue, param := some "Authorization" }
+  let providerName := (planSummary plan).provider.value
+  let path ←
+    match providerName with
+    | "deepseek" => pure "/chat/completions"
+    | "openai" => pure "/v1/chat/completions"
+    | _ => throw { code := .unsupportedParameter, param := some "provider" }
   let accept :=
     match planMode plan with
     | .stream => "text/event-stream"
@@ -264,7 +271,7 @@ def buildPreparedUpstream (plan : ExchangePlan) (authorizationValue : String) :
   let planImpl := exchangePlanImpl plan
   let requestImpl := validatedRequestImpl planImpl.requestValue
   pure (mkUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
-    "/chat/completions" none headers requestImpl.bodyValue)
+    path none headers requestImpl.bodyValue)
 
 private structure GenericUpstreamRequestImpl where
   methodValue : String
@@ -343,14 +350,15 @@ def assembleUpstream (plan : ExchangePlan) (path : String) (query : Option Strin
   pure (mkGenericUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
     path query headers requestImpl.bodyValue)
 
-/-- Plan a DeepSeek exchange: require the DeepSeek provider and Chat Completions operation,
-look up the deployment by `(provider, operation, requestedModel)`, refuse a missing deployment
-or a rewritten upstream model, and resolve an absent `upstreamModel` to `requestedModel`. No
-credential is touched by planning and no body bytes leave the module. -/
+/-- Plan a provider exchange: require the DeepSeek or OpenAI provider and the Chat Completions
+operation, look up the deployment by `(provider, operation, requestedModel)`, refuse a missing
+deployment or a rewritten upstream model, and resolve an absent `upstreamModel` to
+`requestedModel`. No credential is touched by planning and no body bytes leave the module. -/
 def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
     Except Error ExchangePlan := do
   let requestSummary := summary request
-  if requestSummary.provider != ProviderId.deepSeek then
+  if requestSummary.provider != ProviderId.deepSeek
+      && requestSummary.provider != ProviderId.openAI then
     throw { code := .unsupportedParameter, param := some "provider" }
   match requestSummary.operation with
   | .chatCompletions => pure ()
