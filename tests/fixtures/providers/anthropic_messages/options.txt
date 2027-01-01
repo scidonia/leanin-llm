@@ -1,0 +1,6 @@
+provider: anthropic
+operation: messages
+path: /v1/messages
+query: -
+header: anthropic-version: 2023-syn-06-01
+header: x-api-key: placeholder-syn-anthropic-key

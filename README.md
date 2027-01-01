@@ -22,7 +22,14 @@ nix develop "path:$PWD" -c lake build
 - `Llm.lean`, `Llm/`: the dependency-free core library: strict DeepSeek request admission and
   deployment planning, bounded SSE observation, pure finite-response classification
   (`Llm.DeepSeek.Finite`), versioned pricing, first-wins exchange lifecycle and terminal
-  observation.
+  observation. The accepted provider order is DeepSeek Chat Completions → OpenAI Chat
+  Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants. DeepSeek
+  remains the only implemented provider, and no new provider route or protocol is implemented:
+  the shared SSE framing preserves named `event:` names without applying DeepSeek `[DONE]` or
+  final-usage assumptions to the counterexamples. Hand-written synthetic counterexample
+  fixtures under `tests/fixtures/providers/` are exercised by the pure core check
+  `tests/core/scenarios/provider_wire_check.lean` and pinned by contract `C15a`
+  (`tests/core/contracts/C15a.lean`).
 - `packages/client-leanin/`: the direct LeanIn client package (`LlmClientLeanin.Client`), pinned to
   LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`. It exposes `Client.new`, `openExchange`, `runFinite`
   and `withExchange` over the core's opaque plan and prepared upstream request, with loopback TLS

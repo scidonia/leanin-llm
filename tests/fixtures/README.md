@@ -10,7 +10,7 @@ They are not captured exchanges or records from a live provider.
   identifiers (`chatcmpl-syn-*`), synthetic tool names and synthetic payloads.
 - Never commit a credential, token, connection string, full provider URL, customer payload or
   captured exchange. Where a test needs an origin or credential, use the reserved
-  `https://upstream.invalid` origin and synthetic values such as `sk-synthetic-...`.
+  `https://upstream.invalid` origin and a clearly synthetic placeholder value.
 - Fixtures are plain data consumed by the checks under `tests/core/`; they carry no
   production code and no real destination.
 
@@ -26,6 +26,22 @@ They are not captured exchanges or records from a live provider.
   truncated stream without `[DONE]`, an in-band provider error event, malformed event lines,
   and split-invariance vectors for multi-byte UTF-8, CR, LF, CRLF, comments, multiple `data:`
   lines and empty records.
+- `providers/` — hand-written synthetic provider wire counterexamples grouped by provider
+  convention: `openai_chat/`, `openai_responses/`, `anthropic_messages/` and `azure/`. Each
+  group holds `options.txt` (provider, operation, path, query and header descriptor),
+  `request.json` and a small synthetic `.sse` stream (`stream_final_usage.sse` for
+  `openai_chat`, `stream_named_events.sse` for the other three). They cover the accepted
+  provider order DeepSeek Chat Completions → OpenAI Chat Completions → OpenAI Responses →
+  Anthropic Messages → Azure hosting variants; DeepSeek remains the only implemented provider
+  and no new provider route or protocol is implemented. The counterexample conventions are
+  named SSE events with no unnamed data event, streams without `[DONE]`, completion in named
+  terminal events, usage in first/last/intermediate frames, and provider-specific options or
+  deployment/query selection outside the JSON body (`options.txt` carries provider, path,
+  query and headers separately from `request.json`). The `openai_chat` stream is the
+  unnamed-data `[DONE]` final-usage comparison. These fixtures are hand-written synthetic
+  counterexamples for the pure core check (`tests/core/scenarios/provider_wire_check.lean`)
+  and pinned contract `C15a`, with no customer data, credential, token, connection string,
+  full provider URL or origin, and implement no provider route.
 
 ## Provenance
 
