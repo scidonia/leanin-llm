@@ -1409,6 +1409,7 @@ private structure ConfigArgs where
   handoffDeadlineMs : Nat := 5000
   maxPendingHandoffs : Nat := 4
   streamLimits : Llm.Limits.StreamLimits := {}
+  lifecycleHooks : Llm.Instrumentation.Hooks := Llm.Instrumentation.Hooks.noop
   clock : Option LeanIn.Runtime.Clock := none
   onExchange : Option Delivery.ExchangeObserver := none
 
@@ -1434,7 +1435,8 @@ private def makeConfigWith (ctx : CheckState) (args : ConfigArgs) :
               (handoffDeadlineMs := args.handoffDeadlineMs)
               (maxPendingHandoffs := args.maxPendingHandoffs)
               (streamLimits := args.streamLimits)
-              (onExchange := onExchange) with
+              (onExchange := onExchange)
+              (lifecycleHooks := args.lifecycleHooks) with
           | .ok config => pure config
           | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
 
@@ -2619,6 +2621,1484 @@ private def scenarioStreamDeadlineRaces (ctx : CheckState) : IO Unit := do
       (dRecords.size + 1) (← ctx.records.get).size
     followSuccess "stream-deadline-races.early-close.sibling"
 
+
+/-! ## Lifecycle hook harness and scenarios -/
+
+private inductive LifecycleEvent where
+  | ingressStart (facts : Llm.Instrumentation.IngressFacts)
+      (handle : Llm.Instrumentation.IngressHandle)
+  | ingressEnd (handle : Llm.Instrumentation.IngressHandle)
+      (facts : Llm.Instrumentation.IngressEndFacts)
+  | attemptStart (facts : Llm.Instrumentation.AttemptFacts)
+      (handle : Llm.Instrumentation.AttemptHandle)
+  | attemptEnd (handle : Llm.Instrumentation.AttemptHandle)
+      (observation : Llm.Lifecycle.Observation)
+deriving Repr
+
+private structure HookLog where
+  events : Array String := #[]
+  ordered : Array String := #[]
+  orderedEvents : Array LifecycleEvent := #[]
+  ingressStarts : Array
+    (Llm.Instrumentation.IngressFacts × Llm.Instrumentation.IngressHandle) := #[]
+  ingressEnds : Array
+    (Llm.Instrumentation.IngressHandle × Llm.Instrumentation.IngressEndFacts) := #[]
+  attemptStarts : Array
+    (Llm.Instrumentation.AttemptFacts × Llm.Instrumentation.AttemptHandle) := #[]
+  attemptEnds : Array
+    (Llm.Instrumentation.AttemptHandle × Llm.Lifecycle.Observation) := #[]
+  rendered : Array String := #[]
+
+private structure HookRecorder where
+  log : IO.Ref HookLog
+  ingressCounter : IO.Ref USize
+  attemptCounter : IO.Ref USize
+
+private def newHookRecorder : IO HookRecorder := do
+  let log ← IO.mkRef ({} : HookLog)
+  let ingressCounter ← IO.mkRef (3000 : USize)
+  let attemptCounter ← IO.mkRef (4000 : USize)
+  pure { log := log, ingressCounter := ingressCounter, attemptCounter := attemptCounter }
+
+private def recordingHooks (rec : HookRecorder) : Llm.Instrumentation.Hooks :=
+  {
+    ingressStart := fun facts => do
+      rec.ingressCounter.modify (· + 1)
+      let token ← rec.ingressCounter.get
+      let handle := Llm.Instrumentation.IngressHandle.ofToken token
+      let event := LifecycleEvent.ingressStart facts handle
+      rec.log.modify fun state => { state with
+        events := state.events.push "ingressStart"
+        ordered := state.ordered.push (reprStr event)
+        orderedEvents := state.orderedEvents.push event
+        ingressStarts := state.ingressStarts.push (facts, handle)
+        rendered := ((state.rendered.push (reprStr facts)).push (reprStr handle)) }
+      pure handle
+    ingressEnd := fun handle facts => do
+      let event := LifecycleEvent.ingressEnd handle facts
+      rec.log.modify fun state => { state with
+        events := state.events.push "ingressEnd"
+        ordered := state.ordered.push (reprStr event)
+        orderedEvents := state.orderedEvents.push event
+        ingressEnds := state.ingressEnds.push (handle, facts)
+        rendered := ((state.rendered.push (reprStr handle)).push (reprStr facts)) }
+    attemptStart := fun facts => do
+      rec.attemptCounter.modify (· + 1)
+      let token ← rec.attemptCounter.get
+      let handle := Llm.Instrumentation.AttemptHandle.ofToken token
+      let event := LifecycleEvent.attemptStart facts handle
+      rec.log.modify fun state => { state with
+        events := state.events.push "attemptStart"
+        ordered := state.ordered.push (reprStr event)
+        orderedEvents := state.orderedEvents.push event
+        attemptStarts := state.attemptStarts.push (facts, handle)
+        rendered := ((state.rendered.push (reprStr facts)).push (reprStr handle)) }
+      pure handle
+    attemptEnd := fun handle observation => do
+      let event := LifecycleEvent.attemptEnd handle observation
+      rec.log.modify fun state => { state with
+        events := state.events.push "attemptEnd"
+        ordered := state.ordered.push (reprStr event)
+        orderedEvents := state.orderedEvents.push event
+        attemptEnds := state.attemptEnds.push (handle, observation)
+        rendered := ((state.rendered.push (reprStr handle)).push (reprStr observation)) }
+  }
+
+private structure ThrowFlags where
+  ingressStart : Bool := false
+  ingressEnd : Bool := false
+  attemptStart : Bool := false
+  attemptEnd : Bool := false
+
+private abbrev secretGatewayIngressStartMarker : String :=
+  "SECRET_GATEWAY_INGRESS_START_EXCEPTION"
+private abbrev secretGatewayIngressEndMarker : String :=
+  "SECRET_GATEWAY_INGRESS_END_EXCEPTION"
+private abbrev secretGatewayAttemptStartMarker : String :=
+  "SECRET_GATEWAY_ATTEMPT_START_EXCEPTION"
+private abbrev secretGatewayAttemptEndMarker : String :=
+  "SECRET_GATEWAY_ATTEMPT_END_EXCEPTION"
+
+private def throwingHooks (rec : HookRecorder) (flags : ThrowFlags) :
+    Llm.Instrumentation.Hooks :=
+  let base := recordingHooks rec
+  { base with
+    ingressStart := fun facts => do
+      let handle ← base.ingressStart facts
+      if flags.ingressStart then
+        throw (IO.userError secretGatewayIngressStartMarker)
+      else
+        pure handle
+    ingressEnd := fun handle facts => do
+      base.ingressEnd handle facts
+      if flags.ingressEnd then
+        throw (IO.userError secretGatewayIngressEndMarker)
+      else
+        pure ()
+    attemptStart := fun facts => do
+      let handle ← base.attemptStart facts
+      if flags.attemptStart then
+        throw (IO.userError secretGatewayAttemptStartMarker)
+      else
+        pure handle
+    attemptEnd := fun handle observation => do
+      base.attemptEnd handle observation
+      if flags.attemptEnd then
+        throw (IO.userError secretGatewayAttemptEndMarker)
+      else
+        pure () }
+
+private def caughtErrorMessage? {α : Type} (act : IO α) : IO (Option String) := do
+  try
+    let _ ← act
+    pure none
+  catch error =>
+    match error with
+    | .userError message => pure (some message)
+    | other => pure (some (toString other))
+
+private def defaultAttemptFacts : Llm.Instrumentation.AttemptFacts := {
+  provider := Llm.Deployment.ProviderId.deepSeek
+  operation := .chatCompletions
+  mode := .finite
+  usageRole := .owner
+  deploymentId := none
+  parent := none }
+
+private def syntheticAttemptObservation : Llm.Lifecycle.Observation := {
+  provider := Llm.Deployment.ProviderId.deepSeek
+  operation := .chatCompletions
+  requestedModel := "deepseek-chat"
+  deploymentId := some "deepseek-chat-main"
+  observedModel := some "deepseek-chat"
+  usageRole := .owner
+  outcome := .success
+  usage := {
+    availability := .complete
+    input := .known 13
+    output := .known 6
+    totalReported := .known 19 }
+  cost := none
+  sseEvents := 0
+  trailingUsage := false
+  responseBytes := 0 }
+
+private def listGet? {α : Type} (xs : Array α) (index : Nat) : Option α :=
+  xs.toList[index]?
+
+private def ingressStartAt (log : HookLog) (index : Nat) :
+    Llm.Instrumentation.IngressFacts × Llm.Instrumentation.IngressHandle :=
+  match listGet? log.ingressStarts index with
+  | some entry => entry
+  | none => ({ surface := .gateway }, Llm.Instrumentation.IngressHandle.none)
+
+private def ingressEndAt (log : HookLog) (index : Nat) :
+    Llm.Instrumentation.IngressHandle × Llm.Instrumentation.IngressEndFacts :=
+  match listGet? log.ingressEnds index with
+  | some entry => entry
+  | none => (Llm.Instrumentation.IngressHandle.none,
+      ({ outcome := .completed, mode := none } : Llm.Instrumentation.IngressEndFacts))
+
+private def attemptStartAt (log : HookLog) (index : Nat) :
+    Llm.Instrumentation.AttemptFacts × Llm.Instrumentation.AttemptHandle :=
+  match listGet? log.attemptStarts index with
+  | some entry => entry
+  | none => (defaultAttemptFacts, Llm.Instrumentation.AttemptHandle.none)
+
+private def attemptEndAt (log : HookLog) (index : Nat) :
+    Llm.Instrumentation.AttemptHandle × Llm.Lifecycle.Observation :=
+  match listGet? log.attemptEnds index with
+  | some entry => entry
+  | none => (Llm.Instrumentation.AttemptHandle.none, syntheticAttemptObservation)
+
+private def countInList {α : Type} [DecidableEq α] (xs : List α) (target : α) : Nat :=
+  xs.foldl (fun count x => if x = target then count + 1 else count) 0
+
+private def optionTokensDistinct (tokens : List (Option USize)) : Bool :=
+  tokens.all (fun token => token.isSome) &&
+    (let values := tokens.filterMap id
+     values.all (fun token => countInList values token == 1))
+
+private def listBijection {α : Type} [DecidableEq α] (starts ends : List α) : Bool :=
+  starts.all (fun start => countInList ends start == 1) &&
+    ends.all (fun finish => countInList starts finish == 1)
+
+private def ingressTokenPresent (handle : Llm.Instrumentation.IngressHandle) : Bool :=
+  (Llm.Instrumentation.IngressHandle.token? handle).isSome
+
+private def attemptTokenPresent (handle : Llm.Instrumentation.AttemptHandle) : Bool :=
+  (Llm.Instrumentation.AttemptHandle.token? handle).isSome
+
+private def findEventIndexAux (predicate : LifecycleEvent → Bool) :
+    Nat → List LifecycleEvent → Option Nat
+  | _, [] => none
+  | index, event :: rest =>
+      if predicate event then some index
+      else findEventIndexAux predicate (index + 1) rest
+
+private def findEventIndex (events : List LifecycleEvent)
+    (predicate : LifecycleEvent → Bool) : Option Nat :=
+  findEventIndexAux predicate 0 events
+
+private def ingressStartIndex? (log : HookLog)
+    (handle : Llm.Instrumentation.IngressHandle) : Option Nat :=
+  findEventIndex log.orderedEvents.toList fun event =>
+    match event with
+    | .ingressStart _ h => h == handle
+    | _ => false
+
+private def ingressEndIndex? (log : HookLog)
+    (handle : Llm.Instrumentation.IngressHandle) : Option Nat :=
+  findEventIndex log.orderedEvents.toList fun event =>
+    match event with
+    | .ingressEnd h _ => h == handle
+    | _ => false
+
+private def attemptStartIndex? (log : HookLog)
+    (handle : Llm.Instrumentation.AttemptHandle) : Option Nat :=
+  findEventIndex log.orderedEvents.toList fun event =>
+    match event with
+    | .attemptStart _ h => h == handle
+    | _ => false
+
+private def attemptStartIndexByParent? (log : HookLog)
+    (parent : Llm.Instrumentation.IngressHandle) : Option Nat :=
+  findEventIndex log.orderedEvents.toList fun event =>
+    match event with
+    | .attemptStart facts _ => facts.parent == some parent
+    | _ => false
+
+private def attemptStartEntryByParent? (log : HookLog)
+    (parent : Llm.Instrumentation.IngressHandle) :
+    Option (Llm.Instrumentation.AttemptFacts × Llm.Instrumentation.AttemptHandle) :=
+  log.attemptStarts.toList.find? fun entry => entry.1.parent == some parent
+
+private def attemptEndIndex? (log : HookLog)
+    (handle : Llm.Instrumentation.AttemptHandle) : Option Nat :=
+  findEventIndex log.orderedEvents.toList fun event =>
+    match event with
+    | .attemptEnd h _ => h == handle
+    | _ => false
+
+private def chainOrdered (first second third fourth : Option Nat) : Bool :=
+  match first, second, third, fourth with
+  | some a, some b, some c, some d => a < b && b < c && c < d
+  | _, _, _, _ => false
+
+private def hookRendered (log : HookLog) : String :=
+  String.intercalate "\n" (log.ordered.toList ++ log.rendered.toList)
+
+private def headersText (response : ParsedResponse) : String :=
+  String.intercalate "\n" (response.headers.map fun (name, value) => name ++ ": " ++ value)
+
+private def sendRawAtPort (ctx : CheckState) (port : Nat) (request : ByteArray) :
+    IO ParsedResponse := do
+  match ← tcpExchangeRaw port request with
+  | .ok bytes => pure (parseResponse bytes)
+  | .error detail => do
+      recordFailure ctx s!"request_transport_error: {detail}"
+      pure {}
+
+private def eventSliceEquals (log : HookLog) (startIndex : Nat)
+    (expected : List String) : Bool :=
+  log.events.toList.drop startIndex == expected
+
+private def expectEventSlice (ctx : CheckState) (label : String) (log : HookLog)
+    (startIndex : Nat) (expected : List String) : IO Unit := do
+  expect ctx (label ++ ".event_slice")
+    (eventSliceEquals log startIndex expected)
+
+private def expectIngressEnd (ctx : CheckState) (label : String)
+    (actual : Llm.Instrumentation.IngressEndFacts)
+    (outcome : Llm.Instrumentation.IngressOutcome)
+    (mode : Option Llm.Deployment.Mode) : IO Unit := do
+  expect ctx (label ++ ".outcome_exact") (actual.outcome == outcome)
+  expect ctx (label ++ ".mode_exact") (actual.mode == mode)
+  expect ctx (label ++ ".facts_exact")
+    (actual == ({ outcome := outcome, mode := mode } :
+      Llm.Instrumentation.IngressEndFacts))
+
+private def expectAttemptFactsFields (ctx : CheckState) (label : String)
+    (facts : Llm.Instrumentation.AttemptFacts) : IO Unit := do
+  expect ctx (label ++ ".provider") (facts.provider == Llm.Deployment.ProviderId.deepSeek)
+  expect ctx (label ++ ".operation") (facts.operation == .chatCompletions)
+  expect ctx (label ++ ".mode_finite") (facts.mode == .finite)
+  expect ctx (label ++ ".usage_role_owner") (facts.usageRole == .owner)
+  expect ctx (label ++ ".deployment_id")
+    (facts.deploymentId == some "deepseek-chat-main")
+
+private def expectAttemptFacts (ctx : CheckState) (label : String)
+    (facts : Llm.Instrumentation.AttemptFacts)
+    (expectedParent : Option Llm.Instrumentation.IngressHandle) : IO Unit := do
+  expectAttemptFactsFields ctx label facts
+  expect ctx (label ++ ".parent") (facts.parent == expectedParent)
+
+private def expectSuccessObservation (ctx : CheckState) (label : String)
+    (observation : Llm.Lifecycle.Observation) (successBody : ByteArray) : IO Unit := do
+  expect ctx (label ++ ".outcome_success") (observation.outcome == .success)
+  expect ctx (label ++ ".provider")
+    (observation.provider == Llm.Deployment.ProviderId.deepSeek)
+  expect ctx (label ++ ".operation") (observation.operation == .chatCompletions)
+  expectEq ctx (label ++ ".requested_model") "deepseek-chat"
+    observation.requestedModel
+  expect ctx (label ++ ".deployment_id")
+    (observation.deploymentId == some "deepseek-chat-main")
+  expect ctx (label ++ ".observed_model")
+    (observation.observedModel == some "deepseek-chat")
+  expect ctx (label ++ ".usage_role") (observation.usageRole == .owner)
+  expect ctx (label ++ ".usage_availability")
+    (observation.usage.availability == .complete)
+  expect ctx (label ++ ".usage_input") (observation.usage.input == .known 13)
+  expect ctx (label ++ ".usage_output") (observation.usage.output == .known 6)
+  expect ctx (label ++ ".usage_total_reported")
+    (observation.usage.totalReported == .known 19)
+  expectNat ctx (label ++ ".sse_events") 0 observation.sseEvents
+  expectNat ctx (label ++ ".response_bytes") successBody.size observation.responseBytes
+
+private def expectSameResponse (ctx : CheckState) (label : String)
+    (actual reference : ParsedResponse) : IO Unit := do
+  expectNat ctx (label ++ ".status_equal") reference.status actual.status
+  expect ctx (label ++ ".headers_equal") (actual.headers == reference.headers)
+  expect ctx (label ++ ".body_equal") (actual.body == reference.body)
+
+private def exceptionMarkers : List String :=
+  [secretGatewayIngressStartMarker, secretGatewayIngressEndMarker,
+   secretGatewayAttemptStartMarker, secretGatewayAttemptEndMarker]
+
+private def expectExceptionMarkersAbsent (ctx : CheckState) (label : String)
+    (text : String) : IO Unit := do
+  for marker in exceptionMarkers do
+    expect ctx (label ++ ".marker_absent." ++ marker) (!containsSubstr text marker)
+
+private def withConfig (ctx : CheckState) (config : GatewayConfig)
+    (action : Nat → IO Unit) : IO Unit := do
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  action port
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"route_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"route_outcome: {error}"
+
+private def makeDefaultLifecycleConfig (ctx : CheckState) : IO GatewayConfig := do
+  let args : ConfigArgs := {}
+  let clock := args.clock.getD ctx.clock
+  let onExchange :=
+    args.onExchange.getD (fun record => ctx.records.modify fun records => records.push record)
+  match StaticBearer.ofString bearerSecret with
+  | .error error => throw (IO.userError s!"static bearer refused: {reprStr error}")
+  | .ok bearer =>
+      match buildDeployments ctx.stubPort with
+      | .error error => throw (IO.userError s!"deployment build failed: {reprStr error}")
+      | .ok deployments =>
+          match GatewayConfig.create deployments bearer
+              (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks clock
+              (requestLimits := { maxBodyBytes := maxBodyBytes })
+              (maxResponseBytes := args.maxResponseBytes)
+              (maxInFlight := args.maxInFlight)
+              (exchangeDeadlineMs := args.exchangeDeadlineMs)
+              (readDeadlineMs := args.readDeadlineMs)
+              (caFile := some ctx.caFile)
+              (handoffDeadlineMs := args.handoffDeadlineMs)
+              (maxPendingHandoffs := args.maxPendingHandoffs)
+              (streamLimits := args.streamLimits)
+              (onExchange := onExchange) with
+          | .ok config => pure config
+          | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
+
+private structure RefusalRow where
+  label : String
+  request : ByteArray
+  status : Nat
+  code : String := ""
+  errorType : String := ""
+  param : Option String := none
+  handlerLevel : Bool := true
+
+private def scenarioRecordRefusals (ctx : CheckState) : IO Unit := do
+  emit "lifecycle" "record-refusals"
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let rec ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec } fun port => do
+    let validBody ← bodyFixture ctx "success_chat.json"
+    let validHeaders := defaultHeadersAtPort port validBody
+    let tooLargeBody := limitBody (maxBodyBytes + 1)
+    let tooLargeHeaders := defaultHeadersAtPort port tooLargeBody
+    let invalidBody ← bodyFixture ctx "invalid_json.json"
+    let privilegedBody ← bodyFixture ctx "privileged_mode.json"
+    let postAt : List (String × String) → ByteArray → ByteArray :=
+      fun headers body => buildRequest "POST" chatCompletionsPath "HTTP/1.1" headers body
+    let trailerPayload ← bodyFixture ctx "success_chat.json"
+    let trailerHeaders :=
+      removeHeader (defaultHeadersAtPort port trailerPayload) "Content-Length"
+    let trailerHeaders := replaceHeader trailerHeaders "Transfer-Encoding" "chunked"
+    let trailerHeadLines := ("POST " ++ chatCompletionsPath ++ " HTTP/1.1") ::
+      (trailerHeaders.map fun (name, value) => name ++ ": " ++ value)
+    let trailerBody :=
+      (natToHex trailerPayload.size ++ "\r\n").toUTF8 ++ trailerPayload ++ "\r\n".toUTF8 ++
+        "0\r\nX-Synthetic-Trailer: inert\r\n\r\n".toUTF8
+    let trailerRequest :=
+      (String.intercalate "\r\n" trailerHeadLines ++ "\r\n\r\n").toUTF8 ++ trailerBody
+    let rows : List RefusalRow := [
+      { label := "route-method",
+        request := buildRequest "GET" chatCompletionsPath "HTTP/1.1" validHeaders validBody,
+        status := 405, code := "method_not_allowed",
+        errorType := "invalid_request_error", param := none },
+      { label := "route-target",
+        request := buildRequest "POST" "/deepseek/v1/chat/completions?api-version=1"
+          "HTTP/1.1" validHeaders validBody,
+        status := 404, code := "route_not_found",
+        errorType := "invalid_request_error", param := none },
+      { label := "auth-missing",
+        request := postAt (removeHeader validHeaders "Authorization") validBody,
+        status := 401, code := "unauthorized",
+        errorType := "authentication_error", param := none },
+      { label := "body-trailers",
+        request := trailerRequest,
+        status := 400, code := "invalid_request",
+        errorType := "invalid_request_error", param := some "trailer" },
+      { label := "admission",
+        request := postAt (defaultHeadersAtPort port invalidBody) invalidBody,
+        status := 400, code := "invalid_json",
+        errorType := "invalid_request_error", param := none },
+      { label := "admission-privileged",
+        request := postAt (defaultHeadersAtPort port privilegedBody) privilegedBody,
+        status := 400, code := "unsupported_mode",
+        errorType := "invalid_request_error", param := some "web_search" },
+      { label := "body-limit-too-large",
+        request := postAt tooLargeHeaders tooLargeBody,
+        status := 413, handlerLevel := false }
+    ]
+    for row in rows do
+      let label := s!"record-refusals.{row.label}"
+      let before ← snapshot ctx
+      let logBefore ← rec.log.get
+      let response ← sendRawAtPort ctx port row.request
+      if row.handlerLevel then do
+        assertError ctx label response row.status row.code row.errorType row.param
+        expectNoProvider ctx label before
+        let logAfter ← rec.log.get
+        expect ctx (label ++ ".event_order")
+          (eventSliceEquals logAfter logBefore.events.size ["ingressStart", "ingressEnd"])
+        expectNat ctx (label ++ ".ingress_start_delta")
+          (logBefore.ingressStarts.size + 1) logAfter.ingressStarts.size
+        expectNat ctx (label ++ ".ingress_end_delta")
+          (logBefore.ingressEnds.size + 1) logAfter.ingressEnds.size
+        expectNat ctx (label ++ ".attempt_start_delta")
+          logBefore.attemptStarts.size logAfter.attemptStarts.size
+        expectNat ctx (label ++ ".attempt_end_delta")
+          logBefore.attemptEnds.size logAfter.attemptEnds.size
+        let (startFacts, startHandle) :=
+          ingressStartAt logAfter logBefore.ingressStarts.size
+        let (endHandle, endFacts) :=
+          ingressEndAt logAfter logBefore.ingressEnds.size
+        expect ctx (label ++ ".surface_gateway") (startFacts.surface == .gateway)
+        expect ctx (label ++ ".start_handle_present") (ingressTokenPresent startHandle)
+        expect ctx (label ++ ".end_handle_equality") (endHandle == startHandle)
+        expect ctx (label ++ ".end_handle_token")
+          ((Llm.Instrumentation.IngressHandle.token? endHandle ==
+            Llm.Instrumentation.IngressHandle.token? startHandle) &&
+           ingressTokenPresent startHandle)
+        expectIngressEnd ctx (label ++ ".end_facts") endFacts .refused none
+      else do
+        expectNat ctx (label ++ ".status") row.status response.status
+        expectNoProvider ctx label before
+        let logAfter ← rec.log.get
+        expect ctx (label ++ ".no_events_appended")
+          (logAfter.events.size == logBefore.events.size)
+        expectNat ctx (label ++ ".ingress_start_delta")
+          logBefore.ingressStarts.size logAfter.ingressStarts.size
+        expectNat ctx (label ++ ".ingress_end_delta")
+          logBefore.ingressEnds.size logAfter.ingressEnds.size
+        expectNat ctx (label ++ ".attempt_start_delta")
+          logBefore.attemptStarts.size logAfter.attemptStarts.size
+        expectNat ctx (label ++ ".attempt_end_delta")
+          logBefore.attemptEnds.size logAfter.attemptEnds.size
+    let finalLog ← rec.log.get
+    let rowCount := (rows.filter fun row => row.handlerLevel).length
+    expectNat ctx "record-refusals.total_ingress_starts" rowCount
+      finalLog.ingressStarts.size
+    expectNat ctx "record-refusals.total_ingress_ends" rowCount
+      finalLog.ingressEnds.size
+    expectNat ctx "record-refusals.total_attempt_starts" 0 finalLog.attemptStarts.size
+    expectNat ctx "record-refusals.total_attempt_ends" 0 finalLog.attemptEnds.size
+    let startHandles := finalLog.ingressStarts.toList.map fun entry => entry.2
+    let endHandles := finalLog.ingressEnds.toList.map fun entry => entry.1
+    let startTokens := startHandles.map fun handle =>
+      Llm.Instrumentation.IngressHandle.token? handle
+    expect ctx "record-refusals.start_tokens_distinct"
+      (optionTokensDistinct startTokens)
+    expect ctx "record-refusals.end_start_bijection"
+      (listBijection startHandles endHandles)
+    expect ctx "record-refusals.no_end_without_start"
+      (endHandles.all (fun handle =>
+        (startHandles.filter fun start => start == handle).length == 1))
+    IO.sleep 60
+    let settled ← rec.log.get
+    expect ctx "record-refusals.no_extra_events_after_settle"
+      (settled.events.size == finalLog.events.size &&
+       settled.ingressStarts.size == finalLog.ingressStarts.size &&
+       settled.ingressEnds.size == finalLog.ingressEnds.size &&
+       settled.attemptStarts.size == finalLog.attemptStarts.size &&
+       settled.attemptEnds.size == finalLog.attemptEnds.size)
+    let rendered := hookRendered finalLog
+    expect ctx "record-refusals.control_gateway" (containsSubstr rendered "gateway")
+    expect ctx "record-refusals.control_refused" (containsSubstr rendered "refused")
+    expect ctx "record-refusals.control_none" (containsSubstr rendered "none")
+
+private def scenarioRecordFinite (ctx : CheckState) : IO Unit := do
+  emit "lifecycle" "record-finite"
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let rec ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec } fun port => do
+    let body ← bodyFixture ctx "success_chat.json"
+    let successBody ← bodyFixture ctx "responses/success.json"
+    let before ← snapshot ctx
+    let response ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    assertSuccess ctx "record-finite" response successBody
+    expectDispatched ctx "record-finite" before
+    checkUpstreamRequest ctx "record-finite" (before.2 + 1) body
+    let log ← rec.log.get
+    expect ctx "record-finite.events_order"
+      (log.events.toList == ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectNat ctx "record-finite.ingress_start_count" 1 log.ingressStarts.size
+    expectNat ctx "record-finite.ingress_end_count" 1 log.ingressEnds.size
+    expectNat ctx "record-finite.attempt_start_count" 1 log.attemptStarts.size
+    expectNat ctx "record-finite.attempt_end_count" 1 log.attemptEnds.size
+    expectNat ctx "record-finite.client_surface_ingress_count" 0
+      (log.ingressStarts.toList.filter fun entry => entry.1.surface == .client).length
+    let (istartFacts, istartHandle) := ingressStartAt log 0
+    let (iendHandle, iendFacts) := ingressEndAt log 0
+    let (astartFacts, astartHandle) := attemptStartAt log 0
+    let (aendHandle, aendObs) := attemptEndAt log 0
+    expect ctx "record-finite.ingress_surface" (istartFacts.surface == .gateway)
+    expect ctx "record-finite.ingress_start_handle_present"
+      (ingressTokenPresent istartHandle)
+    expect ctx "record-finite.ingress_start_token_3001"
+      (Llm.Instrumentation.IngressHandle.token? istartHandle == some (3001 : USize))
+    expectAttemptFacts ctx "record-finite.attempt_start" astartFacts (some istartHandle)
+    expect ctx "record-finite.attempt_handle_present"
+      (attemptTokenPresent astartHandle)
+    expect ctx "record-finite.attempt_start_token_4001"
+      (Llm.Instrumentation.AttemptHandle.token? astartHandle == some (4001 : USize))
+    expect ctx "record-finite.attempt_handle_distinct_from_ingress"
+      (Llm.Instrumentation.AttemptHandle.token? astartHandle !=
+        Llm.Instrumentation.IngressHandle.token? istartHandle)
+    expect ctx "record-finite.attempt_end_handle_matches"
+      (aendHandle == astartHandle)
+    expectSuccessObservation ctx "record-finite.attempt_end_observation"
+      aendObs successBody
+    expect ctx "record-finite.ingress_end_handle_matches"
+      (iendHandle == istartHandle)
+    expect ctx "record-finite.ingress_end_handle_token"
+      ((Llm.Instrumentation.IngressHandle.token? iendHandle ==
+          Llm.Instrumentation.IngressHandle.token? istartHandle) &&
+        ingressTokenPresent istartHandle)
+    expectIngressEnd ctx "record-finite.ingress_end_facts"
+      iendFacts .completed (some .finite)
+    IO.sleep 60
+    let settled ← rec.log.get
+    expect ctx "record-finite.no_extra_events_after_settle"
+      (settled.events.size == log.events.size &&
+       settled.ingressStarts.size == 1 && settled.ingressEnds.size == 1 &&
+       settled.attemptStarts.size == 1 && settled.attemptEnds.size == 1)
+
+private def scenarioRecordFiniteFailures (ctx : CheckState) : IO Unit := do
+  emit "lifecycle" "record-finite-failures"
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  removeIfExists (ctx.syncDir ++ "/capacity-release")
+  ctx.storeMode.set "ok"
+  setScenario ctx "slow-success"
+  let rec1 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec1, maxInFlight := 1 } fun port => do
+    let before ← snapshot ctx
+    let firstTask ← IO.asTask (tcpExchangeRaw port (rawRequestAtPort ctx port body))
+      _root_.Task.Priority.dedicated
+    let arrived ← waitForRequestCount ctx (before.2 + 1) 400
+    expect ctx "record-finite-failures.capacity.first_dispatched" arrived
+    let hooksReady ← waitForCondition (do
+      let log ← rec1.log.get
+      pure (log.ingressStarts.size >= 1 && log.attemptStarts.size >= 1)) 400
+    expect ctx "record-finite-failures.capacity.first_hooks_started" hooksReady
+    let midSnapshot ← snapshot ctx
+    let midLog ← rec1.log.get
+    let secondResponse ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    assertError ctx "record-finite-failures.capacity.second" secondResponse 502
+      "upstream_failed" "server_error" none
+    expectNat ctx "record-finite-failures.capacity.second.credential_lookup_delta"
+      midSnapshot.1 (← ctx.lookups.get)
+    expectNat ctx "record-finite-failures.capacity.second.upstream_request_delta"
+      midSnapshot.2 (← stubRequestCount ctx)
+    let afterSecondLog ← rec1.log.get
+    expectEventSlice ctx "record-finite-failures.capacity.second" afterSecondLog
+      midLog.events.size ["ingressStart", "ingressEnd"]
+    expectNat ctx "record-finite-failures.capacity.second.ingress_start_delta"
+      (midLog.ingressStarts.size + 1) afterSecondLog.ingressStarts.size
+    expectNat ctx "record-finite-failures.capacity.second.ingress_end_delta"
+      (midLog.ingressEnds.size + 1) afterSecondLog.ingressEnds.size
+    expectNat ctx "record-finite-failures.capacity.second.attempt_start_delta"
+      midLog.attemptStarts.size afterSecondLog.attemptStarts.size
+    expectNat ctx "record-finite-failures.capacity.second.attempt_end_delta"
+      midLog.attemptEnds.size afterSecondLog.attemptEnds.size
+    let (secondStartFacts, secondStartHandle) :=
+      ingressStartAt afterSecondLog midLog.ingressStarts.size
+    let (secondEndHandle, secondEndFacts) :=
+      ingressEndAt afterSecondLog midLog.ingressEnds.size
+    expect ctx "record-finite-failures.capacity.second.surface_gateway"
+      (secondStartFacts.surface == .gateway)
+    expect ctx "record-finite-failures.capacity.second.start_handle_present"
+      (ingressTokenPresent secondStartHandle)
+    expect ctx "record-finite-failures.capacity.second.end_handle_matches"
+      (secondEndHandle == secondStartHandle)
+    expectIngressEnd ctx "record-finite-failures.capacity.second.end_facts"
+      secondEndFacts .failed (some .finite)
+    expectNat ctx "record-finite-failures.capacity.first_still_held_attempt_ends" 0
+      afterSecondLog.attemptEnds.size
+    expectNat ctx "record-finite-failures.capacity.first_still_held_ingress_ends" 1
+      afterSecondLog.ingressEnds.size
+    IO.FS.writeFile (ctx.syncDir ++ "/capacity-release") "go\n"
+    let firstOutcome ← IO.wait firstTask
+    match firstOutcome with
+    | .ok (.ok bytes) =>
+        let firstResponse := parseResponse bytes
+        assertSuccess ctx "record-finite-failures.capacity.first" firstResponse
+          successBody
+    | .ok (.error detail) =>
+        recordFailure ctx s!"record-finite-failures.capacity.first.transport: {detail}"
+    | .error error =>
+        recordFailure ctx s!"record-finite-failures.capacity.first.task: {error}"
+    let completionReady ← waitForCondition (do
+      let log ← rec1.log.get
+      pure (log.attemptEnds.size >= 1 && log.ingressEnds.size >= 2)) 400
+    expect ctx "record-finite-failures.capacity.first_hooks_completed"
+      completionReady
+    let finalLog ← rec1.log.get
+    expect ctx "record-finite-failures.capacity.event_order"
+      (finalLog.events.toList ==
+        ["ingressStart", "attemptStart", "ingressStart", "ingressEnd",
+         "attemptEnd", "ingressEnd"])
+    expectNat ctx "record-finite-failures.capacity.final_ingress_starts" 2
+      finalLog.ingressStarts.size
+    expectNat ctx "record-finite-failures.capacity.final_ingress_ends" 2
+      finalLog.ingressEnds.size
+    expectNat ctx "record-finite-failures.capacity.final_attempt_starts" 1
+      finalLog.attemptStarts.size
+    expectNat ctx "record-finite-failures.capacity.final_attempt_ends" 1
+      finalLog.attemptEnds.size
+    let (firstStartFacts, firstStartHandle) := ingressStartAt finalLog 0
+    let (firstAttemptFacts, firstAttemptHandle) := attemptStartAt finalLog 0
+    let (firstAttemptEndHandle, firstAttemptEndObs) := attemptEndAt finalLog 0
+    let (secondFinalEndHandle, secondFinalEndFacts) := ingressEndAt finalLog 0
+    let (firstEndHandle, firstEndFacts) := ingressEndAt finalLog 1
+    expect ctx "record-finite-failures.capacity.first.surface_gateway"
+      (firstStartFacts.surface == .gateway)
+    expectAttemptFacts ctx "record-finite-failures.capacity.first.attempt_start"
+      firstAttemptFacts (some firstStartHandle)
+    expect ctx "record-finite-failures.capacity.first.attempt_handle_present"
+      (attemptTokenPresent firstAttemptHandle)
+    expect ctx "record-finite-failures.capacity.first.attempt_end_handle_matches"
+      (firstAttemptEndHandle == firstAttemptHandle)
+    expectSuccessObservation ctx "record-finite-failures.capacity.first.observation"
+      firstAttemptEndObs successBody
+    expect ctx "record-finite-failures.capacity.first.ingress_end_handle_matches"
+      (firstEndHandle == firstStartHandle)
+    expectIngressEnd ctx "record-finite-failures.capacity.first.end_facts"
+      firstEndFacts .completed (some .finite)
+    expect ctx "record-finite-failures.capacity.second.end_handle_matches_final"
+      (secondFinalEndHandle == secondStartHandle)
+    expectIngressEnd ctx "record-finite-failures.capacity.second.end_facts_final"
+      secondFinalEndFacts .failed (some .finite)
+    expect ctx "record-finite-failures.capacity.start_tokens_distinct"
+      (Llm.Instrumentation.IngressHandle.token? firstStartHandle !=
+        Llm.Instrumentation.IngressHandle.token? secondStartHandle)
+    expectNat ctx "record-finite-failures.capacity.final_credential_lookups"
+      (before.1 + 1) (← ctx.lookups.get)
+    expectNat ctx "record-finite-failures.capacity.final_upstream_requests"
+      (before.2 + 1) (← stubRequestCount ctx)
+  removeIfExists (ctx.syncDir ++ "/capacity-release")
+  -- Credential refusal row.
+  ctx.storeMode.set "missing"
+  setScenario ctx "success"
+  let rec2 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec2, maxInFlight := 1 } fun port => do
+    let before ← snapshot ctx
+    let response ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    assertError ctx "record-finite-failures.credential" response 500
+      "provider_credential_failed" "server_error" none
+    expectNat ctx "record-finite-failures.credential.credential_lookups"
+      (before.1 + 1) (← ctx.lookups.get)
+    expectNat ctx "record-finite-failures.credential.upstream_requests"
+      before.2 (← stubRequestCount ctx)
+    let log ← rec2.log.get
+    expect ctx "record-finite-failures.credential.event_order"
+      (log.events.toList == ["ingressStart", "ingressEnd"])
+    expectNat ctx "record-finite-failures.credential.ingress_starts" 1
+      log.ingressStarts.size
+    expectNat ctx "record-finite-failures.credential.ingress_ends" 1
+      log.ingressEnds.size
+    expectNat ctx "record-finite-failures.credential.attempt_starts" 0
+      log.attemptStarts.size
+    expectNat ctx "record-finite-failures.credential.attempt_ends" 0
+      log.attemptEnds.size
+    let (startFacts, startHandle) := ingressStartAt log 0
+    let (endHandle, endFacts) := ingressEndAt log 0
+    expect ctx "record-finite-failures.credential.surface_gateway"
+      (startFacts.surface == .gateway)
+    expect ctx "record-finite-failures.credential.start_handle_present"
+      (ingressTokenPresent startHandle)
+    expect ctx "record-finite-failures.credential.end_handle_matches"
+      (endHandle == startHandle)
+    expectIngressEnd ctx "record-finite-failures.credential.end_facts"
+      endFacts .failed (some .finite)
+    IO.sleep 60
+    let settled ← rec2.log.get
+    expect ctx "record-finite-failures.credential.no_double_end"
+      (settled.events.size == log.events.size &&
+       settled.ingressStarts.size == 1 && settled.ingressEnds.size == 1 &&
+       settled.attemptStarts.size == 0 && settled.attemptEnds.size == 0)
+  -- Dispatched upstream failure row.
+  ctx.storeMode.set "ok"
+  setScenario ctx "status-500"
+  let rec3 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec3 } fun port => do
+    let before ← snapshot ctx
+    let response ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    assertError ctx "record-finite-failures.upstream-500" response 500
+      "synthetic_provider_code" "server_error" none
+    expectNat ctx "record-finite-failures.upstream-500.credential_lookups"
+      (before.1 + 1) (← ctx.lookups.get)
+    expectNat ctx "record-finite-failures.upstream-500.upstream_requests"
+      (before.2 + 1) (← stubRequestCount ctx)
+    checkUpstreamRequest ctx "record-finite-failures.upstream-500" (before.2 + 1) body
+    let log ← rec3.log.get
+    expect ctx "record-finite-failures.upstream-500.event_order"
+      (log.events.toList == ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectNat ctx "record-finite-failures.upstream-500.ingress_starts" 1
+      log.ingressStarts.size
+    expectNat ctx "record-finite-failures.upstream-500.attempt_starts" 1
+      log.attemptStarts.size
+    expectNat ctx "record-finite-failures.upstream-500.attempt_ends" 1
+      log.attemptEnds.size
+    expectNat ctx "record-finite-failures.upstream-500.ingress_ends" 1
+      log.ingressEnds.size
+    let (istartFacts, istartHandle) := ingressStartAt log 0
+    let (iendHandle, iendFacts) := ingressEndAt log 0
+    let (astartFacts, astartHandle) := attemptStartAt log 0
+    let (aendHandle, aendObs) := attemptEndAt log 0
+    expect ctx "record-finite-failures.upstream-500.ingress_surface"
+      (istartFacts.surface == .gateway)
+    expect ctx "record-finite-failures.upstream-500.ingress_start_handle_present"
+      (ingressTokenPresent istartHandle)
+    expectAttemptFacts ctx "record-finite-failures.upstream-500.attempt_start"
+      astartFacts (some istartHandle)
+    expect ctx "record-finite-failures.upstream-500.attempt_handle_present"
+      (attemptTokenPresent astartHandle)
+    expect ctx "record-finite-failures.upstream-500.attempt_end_handle_matches"
+      (aendHandle == astartHandle)
+    match aendObs.outcome with
+    | .providerError (some observedStatus) _ =>
+        expectNat ctx "record-finite-failures.upstream-500.observation_status" 500
+          observedStatus
+    | other =>
+        recordFailure ctx
+          s!"record-finite-failures.upstream-500.observation_outcome: expected providerError (some 500), got {reprStr other}"
+    expect ctx "record-finite-failures.upstream-500.observation_provider"
+      (aendObs.provider == Llm.Deployment.ProviderId.deepSeek)
+    expect ctx "record-finite-failures.upstream-500.observation_operation"
+      (aendObs.operation == .chatCompletions)
+    expectEq ctx "record-finite-failures.upstream-500.observation_model"
+      "deepseek-chat" aendObs.requestedModel
+    expect ctx "record-finite-failures.upstream-500.observation_deployment"
+      (aendObs.deploymentId == some "deepseek-chat-main")
+    expect ctx "record-finite-failures.upstream-500.ingress_end_handle_matches"
+      (iendHandle == istartHandle)
+    expectIngressEnd ctx "record-finite-failures.upstream-500.end_facts"
+      iendFacts .failed (some .finite)
+    IO.sleep 60
+    let settled ← rec3.log.get
+    expect ctx "record-finite-failures.upstream-500.no_extra_events"
+      (settled.events.size == log.events.size &&
+       settled.ingressStarts.size == 1 && settled.ingressEnds.size == 1 &&
+       settled.attemptStarts.size == 1 && settled.attemptEnds.size == 1)
+  -- Dispatched deadline row.
+  ctx.storeMode.set "ok"
+  setScenario ctx "deadline"
+  let rec4 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec4, exchangeDeadlineMs := 250 }
+      fun port => do
+    let before ← snapshot ctx
+    match ← tcpExchangeRawBounded port (rawRequestAtPort ctx port body) 3000 with
+    | none =>
+        recordFailure ctx "record-finite-failures.deadline.settle_timeout"
+    | some (.error detail) =>
+        recordFailure ctx s!"record-finite-failures.deadline.transport: {detail}"
+    | some (.ok bytes) =>
+        let response := parseResponse bytes
+        assertError ctx "record-finite-failures.deadline" response 504
+          "upstream_deadline_exceeded" "server_error" none
+        expectNat ctx "record-finite-failures.deadline.credential_lookups"
+          (before.1 + 1) (← ctx.lookups.get)
+        expectNat ctx "record-finite-failures.deadline.upstream_requests"
+          (before.2 + 1) (← stubRequestCount ctx)
+        let log ← rec4.log.get
+        expect ctx "record-finite-failures.deadline.event_order"
+          (log.events.toList ==
+            ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+        expectNat ctx "record-finite-failures.deadline.ingress_starts" 1
+          log.ingressStarts.size
+        expectNat ctx "record-finite-failures.deadline.attempt_starts" 1
+          log.attemptStarts.size
+        expectNat ctx "record-finite-failures.deadline.attempt_ends" 1
+          log.attemptEnds.size
+        expectNat ctx "record-finite-failures.deadline.ingress_ends" 1
+          log.ingressEnds.size
+        let (istartFacts, istartHandle) := ingressStartAt log 0
+        let (iendHandle, iendFacts) := ingressEndAt log 0
+        let (astartFacts, astartHandle) := attemptStartAt log 0
+        let (aendHandle, aendObs) := attemptEndAt log 0
+        expect ctx "record-finite-failures.deadline.ingress_surface"
+          (istartFacts.surface == .gateway)
+        expect ctx "record-finite-failures.deadline.ingress_start_handle_present"
+          (ingressTokenPresent istartHandle)
+        expectAttemptFacts ctx "record-finite-failures.deadline.attempt_start"
+          astartFacts (some istartHandle)
+        expect ctx "record-finite-failures.deadline.attempt_handle_present"
+          (attemptTokenPresent astartHandle)
+        expect ctx "record-finite-failures.deadline.attempt_end_handle_matches"
+          (aendHandle == astartHandle)
+        expect ctx "record-finite-failures.deadline.observation_outcome"
+          (aendObs.outcome == .deadline)
+        expect ctx "record-finite-failures.deadline.ingress_end_handle_matches"
+          (iendHandle == istartHandle)
+        expectIngressEnd ctx "record-finite-failures.deadline.end_facts"
+          iendFacts .deadline (some .finite)
+        IO.sleep 60
+        let settled ← rec4.log.get
+        expect ctx "record-finite-failures.deadline.no_double_end"
+          (settled.events.size == log.events.size &&
+           settled.ingressStarts.size == 1 && settled.ingressEnds.size == 1 &&
+           settled.attemptStarts.size == 1 && settled.attemptEnds.size == 1)
+
+private def scenarioRecordContainment (ctx : CheckState) : IO Unit := do
+  emit "lifecycle" "record-containment"
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  for marker in exceptionMarkers do
+    expect ctx ("record-containment.marker_detector_control." ++ marker)
+      (containsSubstr ("prefix:" ++ marker ++ ":suffix") marker)
+  -- Raw throwing callback controls for T1 (all four throw).
+  let recThrow1 ← newHookRecorder
+  let throwHooks1 := throwingHooks recThrow1
+    { ingressStart := true, ingressEnd := true, attemptStart := true, attemptEnd := true }
+  match ← caughtErrorMessage? (throwHooks1.ingressStart { surface := .gateway }) with
+  | some message =>
+      expect ctx "record-containment.throw.control.ingress_start"
+        (containsSubstr message secretGatewayIngressStartMarker)
+  | none => recordFailure ctx "record-containment.throw.control.ingress_start.missing"
+  match ← caughtErrorMessage?
+      (throwHooks1.ingressEnd Llm.Instrumentation.IngressHandle.none
+        { outcome := .refused, mode := none }) with
+  | some message =>
+      expect ctx "record-containment.throw.control.ingress_end"
+        (containsSubstr message secretGatewayIngressEndMarker)
+  | none => recordFailure ctx "record-containment.throw.control.ingress_end.missing"
+  match ← caughtErrorMessage? (throwHooks1.attemptStart defaultAttemptFacts) with
+  | some message =>
+      expect ctx "record-containment.throw.control.attempt_start"
+        (containsSubstr message secretGatewayAttemptStartMarker)
+  | none => recordFailure ctx "record-containment.throw.control.attempt_start.missing"
+  match ← caughtErrorMessage?
+      (throwHooks1.attemptEnd Llm.Instrumentation.AttemptHandle.none
+        syntheticAttemptObservation) with
+  | some message =>
+      expect ctx "record-containment.throw.control.attempt_end"
+        (containsSubstr message secretGatewayAttemptEndMarker)
+  | none => recordFailure ctx "record-containment.throw.control.attempt_end.missing"
+  -- Raw controls for T2 (starts return tokens, ends throw).
+  let recThrow2 ← newHookRecorder
+  let throwHooks2 := throwingHooks recThrow2
+    { ingressEnd := true, attemptEnd := true }
+  let rawIngressStart ← throwHooks2.ingressStart { surface := .gateway }
+  expect ctx "record-containment.throw.control.t2_ingress_start_present"
+    (ingressTokenPresent rawIngressStart)
+  let rawAttemptStart ← throwHooks2.attemptStart defaultAttemptFacts
+  expect ctx "record-containment.throw.control.t2_attempt_start_present"
+    (attemptTokenPresent rawAttemptStart)
+  match ← caughtErrorMessage?
+      (throwHooks2.ingressEnd Llm.Instrumentation.IngressHandle.none
+        { outcome := .refused, mode := none }) with
+  | some message =>
+      expect ctx "record-containment.throw.control.t2_ingress_end"
+        (containsSubstr message secretGatewayIngressEndMarker)
+  | none => recordFailure ctx "record-containment.throw.control.t2_ingress_end.missing"
+  match ← caughtErrorMessage?
+      (throwHooks2.attemptEnd Llm.Instrumentation.AttemptHandle.none
+        syntheticAttemptObservation) with
+  | some message =>
+      expect ctx "record-containment.throw.control.t2_attempt_end"
+        (containsSubstr message secretGatewayAttemptEndMarker)
+  | none => recordFailure ctx "record-containment.throw.control.t2_attempt_end.missing"
+  -- No-op control route responses.
+  let noopSuccessRef ← IO.mkRef ({} : ParsedResponse)
+  let noopRefusalRef ← IO.mkRef ({} : ParsedResponse)
+  withRoute ctx ({} : ConfigArgs) fun port => do
+    let success ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    noopSuccessRef.set success
+    let refusalRequest := buildRequest "POST" chatCompletionsPath "HTTP/1.1"
+      (removeHeader (defaultHeadersAtPort port body) "Authorization") body
+    let refusal ← sendRawAtPort ctx port refusalRequest
+    noopRefusalRef.set refusal
+    assertSuccess ctx "record-containment.noop.success" success successBody
+    assertError ctx "record-containment.noop.refusal" refusal 401 "unauthorized"
+      "authentication_error" none
+  let noopSuccess ← noopSuccessRef.get
+  let noopRefusal ← noopRefusalRef.get
+  -- T1 route: all four callbacks record then throw.
+  let rec1 ← newHookRecorder
+  let hooks1 := throwingHooks rec1
+    { ingressStart := true, ingressEnd := true, attemptStart := true, attemptEnd := true }
+  withRoute ctx { lifecycleHooks := hooks1, maxInFlight := 1 } fun port => do
+    let first ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    expectSameResponse ctx "record-containment.t1.first" first noopSuccess
+    assertSuccess ctx "record-containment.t1.first" first successBody
+    expect ctx "record-containment.t1.first.not_error"
+      (parseErrorEnvelope first.body).isNone
+    let log1 ← rec1.log.get
+    expect ctx "record-containment.t1.first.event_order"
+      (log1.events.toList == ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectNat ctx "record-containment.t1.first.ingress_starts" 1 log1.ingressStarts.size
+    expectNat ctx "record-containment.t1.first.attempt_starts" 1 log1.attemptStarts.size
+    expectNat ctx "record-containment.t1.first.attempt_ends" 1 log1.attemptEnds.size
+    expectNat ctx "record-containment.t1.first.ingress_ends" 1 log1.ingressEnds.size
+    let (istartFacts1, _istartHandle1) := ingressStartAt log1 0
+    let (iendHandle1, iendFacts1) := ingressEndAt log1 0
+    let (astartFacts1, _astartHandle1) := attemptStartAt log1 0
+    let (aendHandle1, aendObs1) := attemptEndAt log1 0
+    expect ctx "record-containment.t1.first.ingress_surface"
+      (istartFacts1.surface == .gateway)
+    expectAttemptFacts ctx "record-containment.t1.first.attempt_start"
+      astartFacts1 (some Llm.Instrumentation.IngressHandle.none)
+    expect ctx "record-containment.t1.first.attempt_end_handle_none"
+      (aendHandle1 == Llm.Instrumentation.AttemptHandle.none)
+    expectSuccessObservation ctx "record-containment.t1.first.observation"
+      aendObs1 successBody
+    expect ctx "record-containment.t1.first.ingress_end_handle_none"
+      (iendHandle1 == Llm.Instrumentation.IngressHandle.none)
+    expectIngressEnd ctx "record-containment.t1.first.end_facts"
+      iendFacts1 .completed (some .finite)
+    let text1 := hookRendered log1 ++ "\n" ++ (String.fromUTF8? first.body).getD "" ++
+      "\n" ++ headersText first
+    expectExceptionMarkersAbsent ctx "record-containment.t1.first" text1
+    let second ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    assertSuccess ctx "record-containment.t1.second" second successBody
+    let log2 ← rec1.log.get
+    expectNat ctx "record-containment.t1.second.ingress_starts" 2 log2.ingressStarts.size
+    expectNat ctx "record-containment.t1.second.attempt_starts" 2 log2.attemptStarts.size
+    expectNat ctx "record-containment.t1.second.attempt_ends" 2 log2.attemptEnds.size
+    expectNat ctx "record-containment.t1.second.ingress_ends" 2 log2.ingressEnds.size
+    expectEventSlice ctx "record-containment.t1.second" log2 4
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    let (astartFacts2, _astartHandle2) := attemptStartAt log2 1
+    let (aendHandle2, aendObs2) := attemptEndAt log2 1
+    let (iendHandle2, iendFacts2) := ingressEndAt log2 1
+    expectAttemptFacts ctx "record-containment.t1.second.attempt_start"
+      astartFacts2 (some Llm.Instrumentation.IngressHandle.none)
+    expect ctx "record-containment.t1.second.attempt_end_handle_none"
+      (aendHandle2 == Llm.Instrumentation.AttemptHandle.none)
+    expectSuccessObservation ctx "record-containment.t1.second.observation"
+      aendObs2 successBody
+    expect ctx "record-containment.t1.second.ingress_end_handle_none"
+      (iendHandle2 == Llm.Instrumentation.IngressHandle.none)
+    expectIngressEnd ctx "record-containment.t1.second.end_facts"
+      iendFacts2 .completed (some .finite)
+    let refusalRequest := buildRequest "POST" chatCompletionsPath "HTTP/1.1"
+      (removeHeader (defaultHeadersAtPort port body) "Authorization") body
+    let refusal ← sendRawAtPort ctx port refusalRequest
+    expectSameResponse ctx "record-containment.t1.refusal" refusal noopRefusal
+    assertError ctx "record-containment.t1.refusal" refusal 401 "unauthorized"
+      "authentication_error" none
+    let log3 ← rec1.log.get
+    expectNat ctx "record-containment.t1.refusal.ingress_starts" 3 log3.ingressStarts.size
+    expectNat ctx "record-containment.t1.refusal.attempt_starts" 2 log3.attemptStarts.size
+    expectNat ctx "record-containment.t1.refusal.attempt_ends" 2 log3.attemptEnds.size
+    expectNat ctx "record-containment.t1.refusal.ingress_ends" 3 log3.ingressEnds.size
+    expectEventSlice ctx "record-containment.t1.refusal" log3 8
+      ["ingressStart", "ingressEnd"]
+    let (refusalEndHandle, refusalEndFacts) := ingressEndAt log3 2
+    expect ctx "record-containment.t1.refusal.end_handle_none"
+      (refusalEndHandle == Llm.Instrumentation.IngressHandle.none)
+    expectIngressEnd ctx "record-containment.t1.refusal.end_facts"
+      refusalEndFacts .refused none
+    let text3 := hookRendered log3 ++ "\n" ++ (String.fromUTF8? refusal.body).getD "" ++
+      "\n" ++ headersText refusal
+    expectExceptionMarkersAbsent ctx "record-containment.t1.refusal" text3
+    IO.sleep 60
+    let settled ← rec1.log.get
+    expect ctx "record-containment.t1.no_double_end"
+      (settled.events.size == log3.events.size &&
+       settled.ingressStarts.size == 3 && settled.ingressEnds.size == 3 &&
+       settled.attemptStarts.size == 2 && settled.attemptEnds.size == 2)
+  -- T2 route: starts return tokens, ends record then throw.
+  let rec2 ← newHookRecorder
+  let hooks2 := throwingHooks rec2 { ingressEnd := true, attemptEnd := true }
+  withRoute ctx { lifecycleHooks := hooks2, maxInFlight := 1 } fun port => do
+    let first ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    expectSameResponse ctx "record-containment.t2.first" first noopSuccess
+    assertSuccess ctx "record-containment.t2.first" first successBody
+    expect ctx "record-containment.t2.first.not_error"
+      (parseErrorEnvelope first.body).isNone
+    let log1 ← rec2.log.get
+    expect ctx "record-containment.t2.first.event_order"
+      (log1.events.toList == ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"])
+    expectNat ctx "record-containment.t2.first.ingress_starts" 1 log1.ingressStarts.size
+    expectNat ctx "record-containment.t2.first.attempt_starts" 1 log1.attemptStarts.size
+    expectNat ctx "record-containment.t2.first.attempt_ends" 1 log1.attemptEnds.size
+    expectNat ctx "record-containment.t2.first.ingress_ends" 1 log1.ingressEnds.size
+    let (istartFacts, istartHandle) := ingressStartAt log1 0
+    let (iendHandle, iendFacts) := ingressEndAt log1 0
+    let (astartFacts, astartHandle) := attemptStartAt log1 0
+    let (aendHandle, aendObs) := attemptEndAt log1 0
+    expect ctx "record-containment.t2.first.ingress_surface"
+      (istartFacts.surface == .gateway)
+    expect ctx "record-containment.t2.first.ingress_start_present"
+      (ingressTokenPresent istartHandle)
+    expect ctx "record-containment.t2.first.attempt_start_present"
+      (attemptTokenPresent astartHandle)
+    expect ctx "record-containment.t2.first.start_tokens_distinct"
+      (Llm.Instrumentation.IngressHandle.token? istartHandle !=
+        Llm.Instrumentation.AttemptHandle.token? astartHandle)
+    expectAttemptFacts ctx "record-containment.t2.first.attempt_start"
+      astartFacts (some istartHandle)
+    expect ctx "record-containment.t2.first.attempt_end_handle_matches"
+      (aendHandle == astartHandle)
+    expectSuccessObservation ctx "record-containment.t2.first.observation"
+      aendObs successBody
+    expect ctx "record-containment.t2.first.ingress_end_handle_matches"
+      (iendHandle == istartHandle)
+    expect ctx "record-containment.t2.first.ingress_end_handle_token"
+      ((Llm.Instrumentation.IngressHandle.token? iendHandle ==
+          Llm.Instrumentation.IngressHandle.token? istartHandle) &&
+        ingressTokenPresent istartHandle)
+    expectIngressEnd ctx "record-containment.t2.first.end_facts"
+      iendFacts .completed (some .finite)
+    let text1 := hookRendered log1 ++ "\n" ++ (String.fromUTF8? first.body).getD "" ++
+      "\n" ++ headersText first
+    expectExceptionMarkersAbsent ctx "record-containment.t2.first" text1
+    let second ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    assertSuccess ctx "record-containment.t2.second" second successBody
+    let log2 ← rec2.log.get
+    expectNat ctx "record-containment.t2.second.ingress_starts" 2 log2.ingressStarts.size
+    expectNat ctx "record-containment.t2.second.attempt_starts" 2 log2.attemptStarts.size
+    expectNat ctx "record-containment.t2.second.attempt_ends" 2 log2.attemptEnds.size
+    expectNat ctx "record-containment.t2.second.ingress_ends" 2 log2.ingressEnds.size
+    expectEventSlice ctx "record-containment.t2.second" log2 4
+      ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd"]
+    let (istartFacts2, istartHandle2) := ingressStartAt log2 1
+    let (iendHandle2, iendFacts2) := ingressEndAt log2 1
+    let (astartFacts2, astartHandle2) := attemptStartAt log2 1
+    let (aendHandle2, aendObs2) := attemptEndAt log2 1
+    expect ctx "record-containment.t2.second.ingress_surface"
+      (istartFacts2.surface == .gateway)
+    expectAttemptFacts ctx "record-containment.t2.second.attempt_start"
+      astartFacts2 (some istartHandle2)
+    expect ctx "record-containment.t2.second.attempt_end_handle_matches"
+      (aendHandle2 == astartHandle2)
+    expectSuccessObservation ctx "record-containment.t2.second.observation"
+      aendObs2 successBody
+    expect ctx "record-containment.t2.second.ingress_end_handle_matches"
+      (iendHandle2 == istartHandle2)
+    expectIngressEnd ctx "record-containment.t2.second.end_facts"
+      iendFacts2 .completed (some .finite)
+    let text2 := hookRendered log2 ++ "\n" ++ (String.fromUTF8? second.body).getD "" ++
+      "\n" ++ headersText second
+    expectExceptionMarkersAbsent ctx "record-containment.t2.second" text2
+
+private def scenarioRecordNoopParity (ctx : CheckState) : IO Unit := do
+  emit "lifecycle" "record-noop-parity"
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  let beforeAll ← snapshot ctx
+  let defaultSuccessRef ← IO.mkRef ({} : ParsedResponse)
+  let defaultRefusalRef ← IO.mkRef ({} : ParsedResponse)
+  let defaultConfig ← makeDefaultLifecycleConfig ctx
+  withConfig ctx defaultConfig fun port => do
+    let beforeSuccess ← snapshot ctx
+    let success ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    defaultSuccessRef.set success
+    assertSuccess ctx "record-noop-parity.default.success" success successBody
+    expectDispatched ctx "record-noop-parity.default.success" beforeSuccess
+    checkUpstreamRequest ctx "record-noop-parity.default.success"
+      (beforeSuccess.2 + 1) body
+    let beforeRefusal ← snapshot ctx
+    let refusalRequest := buildRequest "POST" chatCompletionsPath "HTTP/1.1"
+      (removeHeader (defaultHeadersAtPort port body) "Authorization") body
+    let refusal ← sendRawAtPort ctx port refusalRequest
+    defaultRefusalRef.set refusal
+    assertError ctx "record-noop-parity.default.refusal" refusal 401 "unauthorized"
+      "authentication_error" none
+    expectNoProvider ctx "record-noop-parity.default.refusal" beforeRefusal
+  let explicitSuccessRef ← IO.mkRef ({} : ParsedResponse)
+  let explicitRefusalRef ← IO.mkRef ({} : ParsedResponse)
+  withRoute ctx { lifecycleHooks := Llm.Instrumentation.Hooks.noop } fun port => do
+    let beforeSuccess ← snapshot ctx
+    let success ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    explicitSuccessRef.set success
+    assertSuccess ctx "record-noop-parity.explicit.success" success successBody
+    expectDispatched ctx "record-noop-parity.explicit.success" beforeSuccess
+    checkUpstreamRequest ctx "record-noop-parity.explicit.success"
+      (beforeSuccess.2 + 1) body
+    let beforeRefusal ← snapshot ctx
+    let refusalRequest := buildRequest "POST" chatCompletionsPath "HTTP/1.1"
+      (removeHeader (defaultHeadersAtPort port body) "Authorization") body
+    let refusal ← sendRawAtPort ctx port refusalRequest
+    explicitRefusalRef.set refusal
+    assertError ctx "record-noop-parity.explicit.refusal" refusal 401 "unauthorized"
+      "authentication_error" none
+    expectNoProvider ctx "record-noop-parity.explicit.refusal" beforeRefusal
+  let defaultSuccess ← defaultSuccessRef.get
+  let defaultRefusal ← defaultRefusalRef.get
+  let explicitSuccess ← explicitSuccessRef.get
+  let explicitRefusal ← explicitRefusalRef.get
+  expect ctx "record-noop-parity.success_status_equal"
+    (defaultSuccess.status == explicitSuccess.status)
+  expect ctx "record-noop-parity.success_headers_equal"
+    (defaultSuccess.headers == explicitSuccess.headers)
+  expect ctx "record-noop-parity.success_body_equal"
+    (defaultSuccess.body == explicitSuccess.body &&
+      defaultSuccess.body == successBody)
+  expect ctx "record-noop-parity.refusal_status_equal"
+    (defaultRefusal.status == explicitRefusal.status)
+  expect ctx "record-noop-parity.refusal_headers_equal"
+    (defaultRefusal.headers == explicitRefusal.headers)
+  expect ctx "record-noop-parity.refusal_body_equal"
+    (defaultRefusal.body == explicitRefusal.body)
+  let lookups ← ctx.lookups.get
+  let requests ← stubRequestCount ctx
+  expectNat ctx "record-noop-parity.total_credential_lookups"
+    (beforeAll.1 + 2) lookups
+  expectNat ctx "record-noop-parity.total_upstream_requests"
+    (beforeAll.2 + 2) requests
+  let headersEqual :=
+    defaultSuccess.headers == explicitSuccess.headers &&
+    defaultRefusal.headers == explicitRefusal.headers
+  emit "record_noop_parity_headers_equal" (toString headersEqual)
+  emit "record_noop_parity_credential_lookups" (toString lookups)
+  emit "record_noop_parity_upstream_requests" (toString requests)
+
+private def scenarioRecordConcurrent (ctx : CheckState) : IO Unit := do
+  emit "lifecycle" "record-concurrent"
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  -- Row 1: two concurrent finite requests.
+  removeIfExists (ctx.syncDir ++ "/capacity-release")
+  ctx.storeMode.set "ok"
+  setScenario ctx "slow-success"
+  let rec1 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec1, maxInFlight := 2 } fun port => do
+    let before ← snapshot ctx
+    let request := rawRequestAtPort ctx port body
+    let task1 ← IO.asTask (tcpExchangeRaw port request) _root_.Task.Priority.dedicated
+    let task2 ← IO.asTask (tcpExchangeRaw port request) _root_.Task.Priority.dedicated
+    let arrived ← waitForRequestCount ctx (before.2 + 2) 400
+    expect ctx "record-concurrent.finite.both_dispatched" arrived
+    let hooksReady ← waitForCondition (do
+      let log ← rec1.log.get
+      pure (log.ingressStarts.size >= 2 && log.attemptStarts.size >= 2)) 400
+    expect ctx "record-concurrent.finite.both_hooks_started" hooksReady
+    let midLog ← rec1.log.get
+    expectNat ctx "record-concurrent.finite.no_attempt_end_while_held" 0
+      midLog.attemptEnds.size
+    expectNat ctx "record-concurrent.finite.no_ingress_end_while_held" 0
+      midLog.ingressEnds.size
+    IO.FS.writeFile (ctx.syncDir ++ "/capacity-release") "go\n"
+    let outcome1 ← IO.wait task1
+    let outcome2 ← IO.wait task2
+    match outcome1 with
+    | .ok (.ok bytes) =>
+        assertSuccess ctx "record-concurrent.finite.first" (parseResponse bytes)
+          successBody
+    | .ok (.error detail) =>
+        recordFailure ctx s!"record-concurrent.finite.first.transport: {detail}"
+    | .error error =>
+        recordFailure ctx s!"record-concurrent.finite.first.task: {error}"
+    match outcome2 with
+    | .ok (.ok bytes) =>
+        expect ctx "record-concurrent.finite.second_body"
+          ((parseResponse bytes).body == successBody)
+    | .ok (.error detail) =>
+        recordFailure ctx s!"record-concurrent.finite.second.transport: {detail}"
+    | .error error =>
+        recordFailure ctx s!"record-concurrent.finite.second.task: {error}"
+    expectNat ctx "record-concurrent.finite.credential_lookups" (before.1 + 2)
+      (← ctx.lookups.get)
+    expectNat ctx "record-concurrent.finite.upstream_requests" (before.2 + 2)
+      (← stubRequestCount ctx)
+    let completionReady ← waitForCondition (do
+      let log ← rec1.log.get
+      pure (log.attemptEnds.size >= 2 && log.ingressEnds.size >= 2)) 400
+    expect ctx "record-concurrent.finite.hooks_completed" completionReady
+    let log ← rec1.log.get
+    expectNat ctx "record-concurrent.finite.ingress_starts" 2 log.ingressStarts.size
+    expectNat ctx "record-concurrent.finite.attempt_starts" 2 log.attemptStarts.size
+    expectNat ctx "record-concurrent.finite.attempt_ends" 2 log.attemptEnds.size
+    expectNat ctx "record-concurrent.finite.ingress_ends" 2 log.ingressEnds.size
+    let (i1f, i1h) := ingressStartAt log 0
+    let (i2f, i2h) := ingressStartAt log 1
+    let (a1f, a1h) := attemptStartAt log 0
+    let (a2f, a2h) := attemptStartAt log 1
+    let (ae1h, ae1o) := attemptEndAt log 0
+    let (ae2h, ae2o) := attemptEndAt log 1
+    let (ie1h, ie1f) := ingressEndAt log 0
+    let (ie2h, ie2f) := ingressEndAt log 1
+    expect ctx "record-concurrent.finite.ingress_surface_1" (i1f.surface == .gateway)
+    expect ctx "record-concurrent.finite.ingress_surface_2" (i2f.surface == .gateway)
+    let startTokens : List (Option USize) :=
+      [Llm.Instrumentation.IngressHandle.token? i1h,
+       Llm.Instrumentation.IngressHandle.token? i2h,
+       Llm.Instrumentation.AttemptHandle.token? a1h,
+       Llm.Instrumentation.AttemptHandle.token? a2h]
+    expect ctx "record-concurrent.finite.start_tokens_pairwise_distinct"
+      (optionTokensDistinct startTokens)
+    expectAttemptFactsFields ctx "record-concurrent.finite.attempt_facts_1" a1f
+    expectAttemptFactsFields ctx "record-concurrent.finite.attempt_facts_2" a2f
+    expect ctx "record-concurrent.finite.parent_present_1" a1f.parent.isSome
+    expect ctx "record-concurrent.finite.parent_present_2" a2f.parent.isSome
+    let parents := [a1f.parent, a2f.parent]
+    expect ctx "record-concurrent.finite.parent_bijection"
+      (parents.all (fun parent => parent.isSome) &&
+       countInList parents (some i1h) == 1 &&
+       countInList parents (some i2h) == 1 &&
+       parents.all (fun parent => parent == some i1h || parent == some i2h))
+    expect ctx "record-concurrent.finite.attempt_end_bijection"
+      (listBijection [a1h, a2h] [ae1h, ae2h])
+    expect ctx "record-concurrent.finite.ingress_end_bijection"
+      (listBijection [i1h, i2h] [ie1h, ie2h])
+    expectSuccessObservation ctx "record-concurrent.finite.observation_1" ae1o successBody
+    expectSuccessObservation ctx "record-concurrent.finite.observation_2" ae2o successBody
+    expectIngressEnd ctx "record-concurrent.finite.end_facts_1" ie1f .completed
+      (some .finite)
+    expectIngressEnd ctx "record-concurrent.finite.end_facts_2" ie2f .completed
+      (some .finite)
+    for ih in [i1h, i2h] do
+      match attemptStartEntryByParent? log ih with
+      | none =>
+          recordFailure ctx "record-concurrent.finite.correlation_attempt_missing"
+      | some (_, ah) =>
+          expect ctx "record-concurrent.finite.correlation_order"
+            (chainOrdered (ingressStartIndex? log ih)
+              (attemptStartIndexByParent? log ih)
+              (attemptEndIndex? log ah) (ingressEndIndex? log ih))
+          expect ctx "record-concurrent.finite.correlation_attempt_handle_order"
+            (chainOrdered (ingressStartIndex? log ih)
+              (attemptStartIndex? log ah) (attemptEndIndex? log ah)
+              (ingressEndIndex? log ih))
+    IO.sleep 60
+    let settled ← rec1.log.get
+    expect ctx "record-concurrent.finite.no_extra_events"
+      (settled.events.size == log.events.size &&
+       settled.ingressStarts.size == 2 && settled.ingressEnds.size == 2 &&
+       settled.attemptStarts.size == 2 && settled.attemptEnds.size == 2)
+  removeIfExists (ctx.syncDir ++ "/capacity-release")
+  -- Row 2: held finite request with concurrent refusal.
+  removeIfExists (ctx.syncDir ++ "/capacity-release")
+  ctx.storeMode.set "ok"
+  setScenario ctx "slow-success"
+  let rec2 ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec2, maxInFlight := 2 } fun port => do
+    let before ← snapshot ctx
+    let heldTask ← IO.asTask (tcpExchangeRaw port (rawRequestAtPort ctx port body))
+      _root_.Task.Priority.dedicated
+    let arrived ← waitForRequestCount ctx (before.2 + 1) 400
+    expect ctx "record-concurrent.held.refusal.held_dispatched" arrived
+    let hooksReady ← waitForCondition (do
+      let log ← rec2.log.get
+      pure (log.ingressStarts.size >= 1 && log.attemptStarts.size >= 1)) 400
+    expect ctx "record-concurrent.held.refusal.held_hooks_started" hooksReady
+    let midLog ← rec2.log.get
+    let refusalRequest := buildRequest "POST" chatCompletionsPath "HTTP/1.1"
+      (removeHeader (defaultHeadersAtPort port body) "Authorization") body
+    let refusal ← sendRawAtPort ctx port refusalRequest
+    assertError ctx "record-concurrent.held.refusal" refusal 401 "unauthorized"
+      "authentication_error" none
+    let afterRefusalLog ← rec2.log.get
+    expectEventSlice ctx "record-concurrent.held.refusal" afterRefusalLog
+      midLog.events.size ["ingressStart", "ingressEnd"]
+    expectNat ctx "record-concurrent.held.refusal.ingress_start_delta"
+      (midLog.ingressStarts.size + 1) afterRefusalLog.ingressStarts.size
+    expectNat ctx "record-concurrent.held.refusal.ingress_end_delta"
+      (midLog.ingressEnds.size + 1) afterRefusalLog.ingressEnds.size
+    expectNat ctx "record-concurrent.held.refusal.attempt_start_delta"
+      midLog.attemptStarts.size afterRefusalLog.attemptStarts.size
+    expectNat ctx "record-concurrent.held.refusal.attempt_end_delta" 0
+      afterRefusalLog.attemptEnds.size
+    let (refusalStartFacts, refusalStartHandle) :=
+      ingressStartAt afterRefusalLog midLog.ingressStarts.size
+    let (refusalEndHandle, refusalEndFacts) :=
+      ingressEndAt afterRefusalLog midLog.ingressEnds.size
+    let (heldStartFacts, heldStartHandle) := ingressStartAt afterRefusalLog 0
+    let (heldAttemptFacts, heldAttemptHandle) := attemptStartAt afterRefusalLog 0
+    expect ctx "record-concurrent.held.refusal.surface_gateway"
+      (refusalStartFacts.surface == .gateway)
+    expect ctx "record-concurrent.held.refusal.start_handle_present"
+      (ingressTokenPresent refusalStartHandle)
+    expect ctx "record-concurrent.held.refusal.end_handle_matches"
+      (refusalEndHandle == refusalStartHandle)
+    expectIngressEnd ctx "record-concurrent.held.refusal.end_facts"
+      refusalEndFacts .refused none
+    expect ctx "record-concurrent.held.refusal.refusal_token_distinct"
+      (Llm.Instrumentation.IngressHandle.token? refusalStartHandle !=
+        Llm.Instrumentation.IngressHandle.token? heldStartHandle &&
+       Llm.Instrumentation.IngressHandle.token? refusalStartHandle !=
+        Llm.Instrumentation.AttemptHandle.token? heldAttemptHandle)
+    expect ctx "record-concurrent.held.refusal.held_not_ended"
+      (heldStartFacts.surface == .gateway &&
+       afterRefusalLog.attemptEnds.size == 0 &&
+       afterRefusalLog.ingressEnds.size == 1)
+    IO.FS.writeFile (ctx.syncDir ++ "/capacity-release") "go\n"
+    let heldOutcome ← IO.wait heldTask
+    match heldOutcome with
+    | .ok (.ok bytes) =>
+        assertSuccess ctx "record-concurrent.held.first" (parseResponse bytes)
+          successBody
+    | .ok (.error detail) =>
+        recordFailure ctx s!"record-concurrent.held.first.transport: {detail}"
+    | .error error =>
+        recordFailure ctx s!"record-concurrent.held.first.task: {error}"
+    let completionReady ← waitForCondition (do
+      let log ← rec2.log.get
+      pure (log.attemptEnds.size >= 1 && log.ingressEnds.size >= 2)) 400
+    expect ctx "record-concurrent.held.hooks_completed" completionReady
+    let finalLog ← rec2.log.get
+    expectNat ctx "record-concurrent.held.ingress_starts" 2 finalLog.ingressStarts.size
+    expectNat ctx "record-concurrent.held.ingress_ends" 2 finalLog.ingressEnds.size
+    expectNat ctx "record-concurrent.held.attempt_starts" 1 finalLog.attemptStarts.size
+    expectNat ctx "record-concurrent.held.attempt_ends" 1 finalLog.attemptEnds.size
+    expect ctx "record-concurrent.held.event_order"
+      (finalLog.events.toList ==
+        ["ingressStart", "attemptStart", "ingressStart", "ingressEnd",
+         "attemptEnd", "ingressEnd"])
+    let (heldAttemptEndHandle, heldAttemptEndObs) := attemptEndAt finalLog 0
+    let (heldIngressEndHandle, heldIngressEndFacts) := ingressEndAt finalLog 1
+    let (refusalFinalEndHandle, refusalFinalEndFacts) := ingressEndAt finalLog 0
+    expectAttemptFacts ctx "record-concurrent.held.attempt_start"
+      heldAttemptFacts (some heldStartHandle)
+    expect ctx "record-concurrent.held.attempt_end_handle_matches"
+      (heldAttemptEndHandle == heldAttemptHandle)
+    expectSuccessObservation ctx "record-concurrent.held.observation"
+      heldAttemptEndObs successBody
+    expect ctx "record-concurrent.held.ingress_end_handle_matches"
+      (heldIngressEndHandle == heldStartHandle)
+    expectIngressEnd ctx "record-concurrent.held.end_facts"
+      heldIngressEndFacts .completed (some .finite)
+    expect ctx "record-concurrent.held.refusal_end_matches"
+      (refusalFinalEndHandle == refusalStartHandle)
+    expectIngressEnd ctx "record-concurrent.held.refusal_end_facts"
+      refusalFinalEndFacts .refused none
+    expect ctx "record-concurrent.held.refusal_handle_never_crossed"
+      (refusalStartHandle != heldStartHandle &&
+       heldAttemptFacts.parent != some refusalStartHandle &&
+       heldIngressEndHandle != refusalStartHandle)
+    expectNat ctx "record-concurrent.held.credential_lookups" (before.1 + 1)
+      (← ctx.lookups.get)
+    expectNat ctx "record-concurrent.held.upstream_requests" (before.2 + 1)
+      (← stubRequestCount ctx)
+  removeIfExists (ctx.syncDir ++ "/capacity-release")
+
+private def scenarioRecordPayloadFree (ctx : CheckState) : IO Unit := do
+  emit "lifecycle" "record-payload-free"
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let rec ← newHookRecorder
+  withRoute ctx { lifecycleHooks := recordingHooks rec } fun port => do
+    let body ← bodyFixture ctx "success_chat.json"
+    let successBody ← bodyFixture ctx "responses/success.json"
+    let before ← snapshot ctx
+    let success ← sendRawAtPort ctx port (rawRequestAtPort ctx port body)
+    assertSuccess ctx "record-payload-free.success" success successBody
+    let refusalRequest := buildRequest "POST" chatCompletionsPath "HTTP/1.1"
+      (removeHeader (defaultHeadersAtPort port body) "Authorization") body
+    let refusal ← sendRawAtPort ctx port refusalRequest
+    assertError ctx "record-payload-free.refusal" refusal 401 "unauthorized"
+      "authentication_error" none
+    expectNat ctx "record-payload-free.credential_lookups" (before.1 + 1)
+      (← ctx.lookups.get)
+    expectNat ctx "record-payload-free.upstream_requests" (before.2 + 1)
+      (← stubRequestCount ctx)
+    let log ← rec.log.get
+    expectNat ctx "record-payload-free.ingress_start_count" 2 log.ingressStarts.size
+    expectNat ctx "record-payload-free.attempt_start_count" 1 log.attemptStarts.size
+    expectNat ctx "record-payload-free.attempt_end_count" 1 log.attemptEnds.size
+    expectNat ctx "record-payload-free.ingress_end_count" 2 log.ingressEnds.size
+    expect ctx "record-payload-free.happy_and_refused_present"
+      (log.events.toList ==
+        ["ingressStart", "attemptStart", "attemptEnd", "ingressEnd",
+         "ingressStart", "ingressEnd"] &&
+       log.ingressStarts.size == 2 && log.attemptStarts.size == 1 &&
+       log.attemptEnds.size == 1 && log.ingressEnds.size == 2)
+    let strings : List String := log.ordered.toList ++ log.rendered.toList
+    let requestText ← readFixtureText ctx "requests/success_chat.json"
+    let responseText ← readFixtureText ctx "responses/success.json"
+    let origin := s!"https://127.0.0.1:{ctx.stubPort}"
+    let authControl := "Authorization: Bearer " ++ bearerSecret
+    let entries : List (String × String × String) := [
+      ("request_body", "Synthetic gateway request.", requestText),
+      ("request_temperature", "temperature", requestText),
+      ("request_messages", "messages", requestText),
+      ("response_body", "Synthetic gateway answer.", responseText),
+      ("response_id", "chatcmpl-syn-gateway-1", responseText),
+      ("response_choices", "choices", responseText),
+      ("url_scheme", "https://", origin),
+      ("loopback_host", "127.0.0.1", origin),
+      ("upstream_path", "/chat/completions", "/chat/completions"),
+      ("ingress_path", "/deepseek/v1/chat/completions", chatCompletionsPath),
+      ("header_authorization", "Authorization", authControl),
+      ("header_bearer", "Bearer ", authControl),
+      ("caller_bearer", bearerSecret, authControl),
+      ("provider_secret", providerSecret, providerSecret),
+      ("exception_ingress_start", secretGatewayIngressStartMarker,
+        secretGatewayIngressStartMarker),
+      ("exception_ingress_end", secretGatewayIngressEndMarker,
+        secretGatewayIngressEndMarker),
+      ("exception_attempt_start", secretGatewayAttemptStartMarker,
+        secretGatewayAttemptStartMarker),
+      ("exception_attempt_end", secretGatewayAttemptEndMarker,
+        secretGatewayAttemptEndMarker)
+    ]
+    for entry in entries do
+      let (label, marker, control) := entry
+      expect ctx s!"record-payload-free.absent.{label}"
+        (strings.all fun text => !containsSubstr text marker)
+      expect ctx s!"record-payload-free.detector_control.{label}"
+        (containsSubstr control marker)
+    let providerValue :=
+      Llm.Deployment.ProviderId.value Llm.Deployment.ProviderId.deepSeek
+    let benignValues : List (String × String) := [
+      ("deployment_id", "deepseek-chat-main"),
+      ("provider_value", providerValue),
+      ("operation", "chatCompletions"),
+      ("mode", "finite"),
+      ("usage_role", "owner"),
+      ("surface", "gateway"),
+      ("completed", "completed"),
+      ("refused", "refused"),
+      ("model", "deepseek-chat")
+    ]
+    for entry in benignValues do
+      let (label, value) := entry
+      expect ctx s!"record-payload-free.benign_present.{label}"
+        (strings.any fun text => containsSubstr text value)
+
 private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   emit "scenario" name
   match name with
@@ -2727,6 +4207,13 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "stream-early-close" => scenarioStreamEarlyClose ctx
   | "stream-delivery-distinction" => scenarioStreamDeliveryDistinction ctx
   | "stream-deadline-races" => scenarioStreamDeadlineRaces ctx
+  | "record-refusals" => scenarioRecordRefusals ctx
+  | "record-finite" => scenarioRecordFinite ctx
+  | "record-finite-failures" => scenarioRecordFiniteFailures ctx
+  | "record-containment" => scenarioRecordContainment ctx
+  | "record-noop-parity" => scenarioRecordNoopParity ctx
+  | "record-concurrent" => scenarioRecordConcurrent ctx
+  | "record-payload-free" => scenarioRecordPayloadFree ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
 private def individualScenarios : List String := [
@@ -2758,7 +4245,10 @@ private def individualScenarios : List String := [
   "stream-parity", "stream-tool-fragments", "stream-precommit-errors",
   "stream-sibling-isolation", "stream-late-claim",
   "stream-pending-limit", "stream-response-bound", "stream-early-close",
-  "stream-delivery-distinction", "stream-deadline-races"
+  "stream-delivery-distinction", "stream-deadline-races",
+  "record-refusals", "record-finite", "record-finite-failures",
+  "record-containment", "record-noop-parity", "record-concurrent",
+  "record-payload-free"
 ]
 
 private def addUnique (items : List String) (item : String) : List String :=
@@ -2795,6 +4285,9 @@ private def expandScenario (name : String) : List String :=
       "stream-sibling-isolation", "stream-late-claim", "stream-pending-limit",
       "stream-response-bound", "stream-early-close", "stream-delivery-distinction",
       "stream-deadline-races"]
+  | "lifecycle" => ["record-refusals", "record-finite", "record-finite-failures",
+      "record-containment", "record-noop-parity", "record-concurrent",
+      "record-payload-free"]
   | "all" => individualScenarios
   | other => [other]
 

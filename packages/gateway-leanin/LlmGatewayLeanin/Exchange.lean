@@ -8,6 +8,7 @@ import LeanIn.Task.Sync
 import Std.Sync.Mutex
 import LlmClientLeanin
 import Llm.DeepSeek
+import Llm.Instrumentation
 import LlmGatewayLeanin.Config
 import LlmGatewayLeanin.Error
 import LlmGatewayLeanin.Delivery
@@ -294,6 +295,7 @@ def new (config : GatewayConfig) : IO Runner := do
     maxResponseBytes := config.maxResponseBytes
     credentialStore := safeCredentialStore config
     hooks := config.hooks
+    lifecycleHooks := config.lifecycleHooks
     clock := config.clock
     caFile := config.caFile
     serverName := config.serverName
@@ -358,7 +360,8 @@ def shutdown (runner : Runner) : IO Unit := do
 /-- Reserve a permit, submit exactly one finite exchange job to the runner executor, and await
 its single terminal result on the calling pinned lane. A capacity refusal or spawn failure makes
 no credential lookup and no provider call. -/
-def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
+def exchange (runner : Runner) (input : Llm.Request.RequestInput)
+    (parentIngress : Option Llm.Instrumentation.IngressHandle := none) :
     LeanIn.Runtime.Pinned (Except GatewayError LlmClientLeanin.FiniteResult) := do
   let reserved ← LeanIn.Runtime.Pinned.liftIO (tryReserve runner)
   if !reserved then
@@ -373,7 +376,7 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
     let job : LeanIn.Task.Async Unit := do
       let body : LeanIn.Task.Async Unit := do
         let result ← LlmClientLeanin.Client.runFinite runner.client input
-          { deadlineMs := some deadlineMs }
+          { deadlineMs := some deadlineMs, parentIngress := parentIngress }
         let mapped : Except GatewayError LlmClientLeanin.FiniteResult :=
           match result with
           | .ok finite => .ok finite
