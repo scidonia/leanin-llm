@@ -325,10 +325,12 @@ scenario and again under `no-content-type`.
    the upstream omitted `Content-Type`), and exactly one `Content-Length` header is present
    with value equal to the decimal byte count of the response body.
 1. Every response header name is in the positive allowlist `{content-type, content-length,
-   connection}`; none of `set-cookie`, `location`, `www-authenticate`, `x-powered-by`,
-   `x-upstream-route`, `transfer-encoding`, `content-encoding` appears, under a detector that
-   returns `true` for a synthetic control head carrying each forbidden name and `false` for a
-   control head carrying only `Content-Type`.
+   connection, x-request-id}`, where `x-request-id` appears only as a single bounded
+   visible-ASCII value relayed according to GC6a; none of `set-cookie`, `location`,
+   `www-authenticate`, `x-powered-by`, `x-upstream-route`, `transfer-encoding`,
+   `content-encoding` appears, and `retry-after` never appears on a success; the forbidden-header
+   detector returns `true` for a synthetic control head carrying each forbidden name and `false`
+   for a control head carrying only `Content-Type`.
 1. The response body bytes contain neither the caller bearer nor the provider secret, under
    the same substring detector that fires on the two affirmative control strings above.
 
@@ -337,10 +339,96 @@ positive header set, never mirroring cookies, challenges, redirects, provider ro
 hop-by-hop/encoded headers.
 
 **Scenarios and group.** `forwarding`, `response-no-content-type`; groups `headers` and
-`forwarding`.
+`forwarding`; the validated header-relay rows are detailed in GC6a.
 
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh forwarding
 response-no-content-type`
+
+### GC6a — A finite success relays only a bounded validated upstream X-Request-Id and never relays Retry-After, while safe provider error statuses relay validated X-Request-Id and eligible-status Retry-After
+
+**Actor.** The raw loopback HTTP/1.1 client inside `gateway-check` and the scripted loopback
+HTTPS upstream stub, driven by `tests/gateway/run.sh`.
+
+**Boundary.** Loopback response status, parsed header names and values, response body bytes,
+the stub's scripted upstream response headers and recorded request count, the check's
+credential-store lookup counter, and a synthetic parsed response and header list for the
+response-header detectors.
+
+**Given.** Stub success scenario `headers-x-request-id-valid` returns HTTP `200` with
+`responses/success.json`, the forbidden headers `Set-Cookie`, `Location`, `WWW-Authenticate`,
+`X-Powered-By` and `X-Upstream-Route`, `X-Request-Id: synthetic-request-id-200` and
+`Retry-After: 120`; `headers-x-request-id-invalid` returns HTTP `200` with
+`X-Request-Id: synthetic request id` containing spaces; `headers-x-request-id-oversized` returns
+HTTP `200` with an `X-Request-Id` of `200` characters. Stub provider-error scenarios
+`status-429-retry` and `status-503-retry-date` return `responses/provider_error.json` at statuses
+`429` and `503` with `X-Request-Id` values `synthetic-request-id-429` and
+`synthetic-request-id-503` and `Retry-After` values `120` and
+`Wed, 21 Oct 2026 07:28:00 GMT`; `status-429-retry-invalid` and
+`status-429-retry-oversized` return status `429` with `Retry-After: soon` and a `100`-digit
+`Retry-After`; `status-500-retry` returns status `500` with `Retry-After: 120`. The provider
+error fixture contains `provider-secret-marker`, `https://provider.invalid/account-9876`.
+
+**When.** `gateway-check` sends an accepted `success_chat` request under each success stub
+scenario and under each provider-error stub scenario.
+
+**Then.** The responses and their counters establish these relations:
+
+1. Under `headers-x-request-id-valid` the response status is `200`, the body bytes equal
+   `responses/success.json`, exactly one `X-Request-Id` header carries
+   `synthetic-request-id-200`, `Retry-After` is absent, exactly one `Content-Type` is
+   `application/json` and exactly one `Content-Length` equals the decimal body byte count, the
+   credential lookup count and stub request count each increase by exactly `1`, the upstream
+   request is the single forwarded `POST`, and every forbidden header is absent under the
+   forbidden-header detector described below.
+1. Under `headers-x-request-id-invalid` and `headers-x-request-id-oversized` the response status
+   is `200`, the body bytes equal `responses/success.json`, zero `X-Request-Id` headers are
+   relayed, `Retry-After` is absent, `Content-Type` is exactly one `application/json`,
+   `Content-Length` is exactly one decimal body byte count, and the credential lookup count and
+   stub request count each increase by exactly `1`.
+1. Under `status-429-retry` and `status-503-retry-date` the response preserves status `429` or
+   `503`, `error.code == "synthetic_provider_code"`, `error.type ==
+   "invalid_request_error"` for `429` and `"server_error"` for `503`, `error.param == null` and a
+   non-empty message; exactly one `X-Request-Id` carries the upstream value unchanged, exactly
+   one `Retry-After` carries `120` or `Wed, 21 Oct 2026 07:28:00 GMT` unchanged, `Content-Type`
+   is exactly one `application/json`, `Content-Length` is exactly one decimal body byte count,
+   the credential lookup count and stub request count each increase by exactly `1`, and the body
+   contains no `provider-secret-marker`, `provider.invalid` or `account-9876` under detectors
+   whose affirmative controls fire on `responses/provider_error.json`.
+1. Under `status-429-retry-invalid` and `status-429-retry-oversized` the response preserves
+   status `429`, `error.code == "synthetic_provider_code"`, `error.type ==
+   "invalid_request_error"` and `error.param == null`; `Retry-After` and `X-Request-Id` are
+   absent, `Content-Type` is exactly one `application/json`, `Content-Length` is exactly one
+   decimal body byte count, the credential lookup count and stub request count each increase by
+   exactly `1`, and no provider body marker, URL or account detail appears.
+1. Under `status-500-retry` the response preserves status `500`, `error.code ==
+   "synthetic_provider_code"`, `error.type == "server_error"` and `error.param == null`;
+   `Retry-After` and `X-Request-Id` are absent even though the upstream sent a valid
+   `Retry-After`, `Content-Type` is exactly one `application/json`, `Content-Length` is exactly
+   one decimal body byte count, the credential lookup count and stub request count each increase
+   by exactly `1`, and no provider body marker, URL or account detail appears.
+1. Every error body in this group contains neither the caller bearer nor the provider secret
+   under the same substring detector that fires on the two affirmative `Authorization: Bearer`
+   control strings.
+1. In each success row, the response-header detectors used for the header assertions fire on a
+   synthetic parsed response carrying one `X-Request-Id` and one `Retry-After`, and the
+   forbidden-header detector returns `true` on a synthetic head carrying each of `set-cookie`,
+   `location`, `www-authenticate`, `x-powered-by`, `x-upstream-route`, `transfer-encoding` and
+   `content-encoding` and `false` on an allowed-only head.
+
+**Why.** Success responses relay only a bounded visible-ASCII request identifier and never a
+`Retry-After`, while provider errors relay only validated header values on the statuses where
+they are meaningful, dropping invalid, oversized and ineligible values.
+
+**Scenarios and group.** `forward-x-request-id-valid`, `forward-x-request-id-invalid`,
+`forward-x-request-id-oversized`, `upstream-status-429-retry`,
+`upstream-status-503-retry-date`, `upstream-status-429-retry-invalid`,
+`upstream-status-429-retry-oversized`, `upstream-status-500-retry`; groups `headers` and
+`forwarding` for the success rows and `upstream-errors` for the provider-error rows.
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh
+forward-x-request-id-valid forward-x-request-id-invalid forward-x-request-id-oversized
+upstream-status-429-retry upstream-status-503-retry-date upstream-status-429-retry-invalid
+upstream-status-429-retry-oversized upstream-status-500-retry`
 
 ### GC7 — Every upstream, credential-store and capacity failure returns a bounded sanitised provider-shaped error with no provider payload or secret leakage
 
@@ -352,14 +440,19 @@ bytes, stub scenario script and recorded request count, credential-store mode an
 counter, and response/error fixture bytes for detector positive controls.
 
 **Given.** Stub scenarios: `provider-error` returns HTTP `200` with body
-`responses/provider_error.json`; `status-429`, `status-503` and `status-401` return the same
-body at those statuses; `malformed` returns HTTP `200` with `responses/malformed.json`;
-`oversized` returns HTTP `200` with a body exceeding `maxResponseBytes`; `deadline` withholds
-the response beyond `exchangeDeadlineMs`. The provider error fixture contains
-`provider-secret-marker`, `https://provider.invalid/account-9876`; the malformed fixture
-contains `not-valid-json-provider-marker`; the oversized body contains `oversized-synthetic`.
-Credential store modes are `missing`, `refused` and `throw`. Secret-detector positive controls
-are the two `Authorization: Bearer ...` control strings and the fixture containment controls.
+`responses/provider_error.json`; `status-400`, `status-422`, `status-429`, `status-500` and
+`status-503` return the same body at those statuses; `status-401` and `status-403` return the
+same body at those statuses; `status-422-type-only` returns
+`responses/provider_error_type_only.json` at status `422`; `status-400-unsafe-code` returns
+`responses/provider_error_bad_code.json` at status `400`; `status-500-long-code` returns
+`responses/provider_error_long_code.json` at status `500`; the retry-header scenarios are
+detailed in GC6a; `malformed` returns HTTP `200` with `responses/malformed.json`; `oversized`
+returns HTTP `200` with a body exceeding `maxResponseBytes`; `deadline` withholds the response
+beyond `exchangeDeadlineMs`. The provider error fixture contains `provider-secret-marker`,
+`https://provider.invalid/account-9876`; the malformed fixture contains
+`not-valid-json-provider-marker`; the oversized body contains `oversized-synthetic`. Credential
+store modes are `missing`, `refused` and `throw`. Secret-detector positive controls are the two
+`Authorization: Bearer ...` control strings and the fixture containment controls.
 
 **When.** `gateway-check` sends an accepted `success_chat` request under each of the stub
 scenarios and under each credential-store failure mode, and the capacity refusal sends a second
@@ -368,13 +461,24 @@ in-flight request under `slow-success` (GC5).
 **Then.** Each failure method returns a provider-shaped envelope with a non-empty message and
 safe status/type/code/param, and no raw provider payload or secret leaks:
 
-1. `provider-error`, `status-429`, `status-503` and `status-401` each return status `502`,
+1. `upstream-provider-error` (an HTTP `200` error object) returns status `502`,
    `error.code == "upstream_failed"`, `error.type == "server_error"`, `error.param == null`,
    with credential lookup count `+1` and stub request count `+1`; the response body bytes do
    not contain `provider-secret-marker`, `provider.invalid` or `account-9876` while the
    provider-error fixture `responses/provider_error.json` contains them under the same
-   detector; the error body does not contain the provider secret or caller bearer under
-   detectors that fire on the affirmative control strings.
+   detector; `X-Request-Id` and `Retry-After` are absent.
+1. Safe non-200 upstream provider statuses other than `401` and `403` (`400`, `422`, `429`,
+   `500`, `503`) preserve the exact status, a generic non-empty message, `error.type ==
+   "invalid_request_error"` below `500` and `error.type == "server_error"` at or above `500`,
+   `error.param == null`, and `error.code` equal to the bounded safe provider code-or-type
+   defined in GC7a; credential lookup count and stub request count each increase by exactly
+   `1`; the response body contains no provider marker, URL or account detail; `X-Request-Id`
+   and `Retry-After` are absent when the upstream sent neither.
+1. Upstream `401` and `403` each map to status `502`,
+   `error.code == "upstream_credential_failed"`, `error.type == "server_error"`,
+   `error.param == null` and never to caller status `401` or `403`, with credential lookup
+   count and stub request count each increasing by exactly `1` and no provider marker, URL or
+   account detail in the body.
 1. `malformed` returns status `502`, `error.code == "upstream_failed"`,
    `error.type == "server_error"`, `error.param == null`, with lookup count `+1` and stub
    request count `+1`; the response body does not contain `not-valid-json-provider-marker`
@@ -388,23 +492,101 @@ safe status/type/code/param, and no raw provider payload or secret leaks:
 1. Each credential-store failure (`missing`, `refused`, `throw`) returns status `500`,
    `error.code == "provider_credential_failed"`, `error.type == "server_error"`,
    `error.param == null`, with credential lookup count `+1` and stub request count unchanged.
-1. Every error response body in the suite contains neither the provider secret nor the caller
-   bearer under the same substring detector that returns `true` on the two affirmative control
-   strings.
+1. Every error response carries exactly one `Content-Type: application/json` and exactly one
+   `Content-Length` equal to the decimal body byte count, and every error response body in the
+   suite contains neither the provider secret nor the caller bearer under the same substring
+   detector that returns `true` on the two affirmative control strings.
 
 **Why.** Every upstream, credential and capacity failure is closed and sanitised into the
 provider-shaped envelope without leaking provider bodies, URLs, account details or credentials,
-while provider credentials only ever appear on the upstream leg.
+while provider credentials only ever appear on the upstream leg; safe provider statuses keep
+their status and bounded code-or-type as detailed in GC7a.
 
-**Scenarios and group.** `upstream-provider-error`, `upstream-status-429`,
-`upstream-status-401`, `upstream-status-503`, `upstream-malformed`, `upstream-deadline`,
-`upstream-oversized`, `upstream-transport`, `credential-missing`, `credential-refused`,
-`credential-throws`, `capacity`; groups `upstream-errors` and `credential`.
+**Scenarios and group.** `upstream-provider-error`, `upstream-status-400`,
+`upstream-status-422`, `upstream-status-429`, `upstream-status-422-type-only`,
+`upstream-status-400-unsafe-code`, `upstream-status-401`, `upstream-status-403`,
+`upstream-status-500`, `upstream-status-500-long-code`, `upstream-status-503`,
+`upstream-status-429-retry`, `upstream-status-503-retry-date`,
+`upstream-status-429-retry-invalid`, `upstream-status-429-retry-oversized`,
+`upstream-status-500-retry`, `upstream-malformed`, `upstream-deadline`, `upstream-oversized`,
+`upstream-transport`, `credential-missing`, `credential-refused`, `credential-throws`,
+`credential-ordering`, `capacity`; groups `upstream-errors` and `credential`.
 
 **Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh upstream-provider-error
-upstream-status-429 upstream-status-401 upstream-status-503 upstream-malformed
+upstream-status-400 upstream-status-422 upstream-status-429 upstream-status-422-type-only
+upstream-status-400-unsafe-code upstream-status-401 upstream-status-403 upstream-status-500
+upstream-status-500-long-code upstream-status-503 upstream-status-429-retry
+upstream-status-503-retry-date upstream-status-429-retry-invalid
+upstream-status-429-retry-oversized upstream-status-500-retry upstream-malformed
 upstream-deadline upstream-oversized upstream-transport credential-missing credential-refused
-credential-throws capacity`
+credential-throws credential-ordering capacity`
+
+### GC7a — Safe upstream provider statuses preserve their exact status and bounded safe code-or-type while upstream 401 and 403 map to a gateway credential failure
+
+**Actor.** The raw loopback HTTP/1.1 client inside `gateway-check` and the scripted loopback
+HTTPS upstream stub, driven by `tests/gateway/run.sh`.
+
+**Boundary.** Loopback response status and parsed error envelope, response body bytes, the
+stub's scripted status and provider error fixture, its recorded request count, and the check's
+credential-store lookup counter.
+
+**Given.** Stub `status-400`, `status-422`, `status-429`, `status-500` and `status-503` return
+`responses/provider_error.json` at those statuses, whose parsed provider error has `code ==
+"synthetic_provider_code"` and `type == "synthetic_provider_error"`. Stub `status-422-type-only`
+returns HTTP `422` with
+`responses/provider_error_type_only.json`, whose provider error has no `code` and `type ==
+"synthetic_provider_type"`. Stub `status-400-unsafe-code` returns HTTP `400` with
+`responses/provider_error_bad_code.json`, whose `code` is `bad code <script> marker`. Stub
+`status-500-long-code` returns HTTP `500` with `responses/provider_error_long_code.json`, whose
+`code` is `84` characters long. Stub `status-401` and `status-403` return HTTP `401` and `403`
+with `responses/provider_error.json`. Every provider error fixture contains
+`provider-secret-marker`, `provider.invalid` and `account-9876`.
+
+**When.** `gateway-check` sends an accepted `success_chat` request under each of those stub
+scenarios.
+
+**Then.** The responses establish these relations:
+
+1. For `status-400`, `status-422`, `status-429`, `status-500` and `status-503`, the response
+   preserves the exact upstream status, has a generic non-empty `error.message`,
+   `error.type == "invalid_request_error"` for statuses below `500` and `error.type ==
+   "server_error"` for statuses at or above `500`, `error.param == null`, and
+   `error.code == "synthetic_provider_code"` from the provider code matching the safe alphabet
+   `[A-Za-z0-9_.-]` within `64` characters.
+1. For `status-422-type-only` the response preserves status `422`, has a generic non-empty
+   message, `error.type == "invalid_request_error"`, `error.param == null`, and
+   `error.code == "synthetic_provider_type"` taken from the provider type when the provider
+   sent no code and the type matches the safe alphabet and length bound.
+1. For `status-400-unsafe-code` and `status-500-long-code` the response preserves status `400`
+   and `500` with `error.type == "invalid_request_error"` and `"server_error"` respectively,
+   `error.param == null`, and `error.code == "upstream_error"` because the provider code fails
+   the safe alphabet or `64`-character bound.
+1. For `status-401` and `status-403` the response has status `502`,
+   `error.code == "upstream_credential_failed"`, `error.type == "server_error"`,
+   `error.param == null` and a non-empty message, never status `401` or `403`.
+1. Every scenario dispatches exactly once: the credential lookup count increases by exactly `1`
+   and the stub request count increases by exactly `1`; `X-Request-Id` and `Retry-After` are
+   absent, under detectors that fire on a synthetic parsed response carrying both headers, when
+   the upstream sent none; exactly one `Content-Type: application/json` and exactly one
+   `Content-Length` equal to the decimal body byte count appear; the response body contains
+   none of `provider-secret-marker`, `provider.invalid`, `account-9876`, the caller bearer or
+   the provider secret under substring detectors that fire on the provider error fixtures and
+   the two affirmative `Authorization: Bearer` control strings.
+
+**Why.** Safe upstream provider errors keep their status and bounded safe code-or-type without
+mirroring provider messages or payloads, while provider authentication and authorisation
+rejections become a gateway-side credential failure rather than a caller `401` or `403`.
+
+**Scenarios and group.** `upstream-status-400`, `upstream-status-422`,
+`upstream-status-429`, `upstream-status-422-type-only`, `upstream-status-400-unsafe-code`,
+`upstream-status-401`, `upstream-status-403`, `upstream-status-500`,
+`upstream-status-500-long-code`, `upstream-status-503`; groups `upstream-errors` and
+`credential` (the `401` and `403` rows).
+
+**Command.** `nix develop "path:$PWD" -c bash tests/gateway/run.sh upstream-status-400
+upstream-status-422 upstream-status-429 upstream-status-422-type-only
+upstream-status-400-unsafe-code upstream-status-401 upstream-status-403 upstream-status-500
+upstream-status-500-long-code upstream-status-503`
 
 ### GC8 — The gateway closure and manifest use the pinned server and direct-client packages with no OTel, core and client stay unchanged, and the route is finite-only
 

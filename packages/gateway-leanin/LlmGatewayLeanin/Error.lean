@@ -32,6 +32,11 @@ inductive GatewayError where
   | requestTooLarge
   /-- The configured credential store refused or lacked the planned provider credential (500). -/
   | providerCredentialFailed
+  /-- The upstream provider rejected the planned credential (502, gateway-side). -/
+  | upstreamCredentialFailed
+  /-- The upstream provider returned an error at a safe HTTP status, carrying only its bounded
+  safe code-or-type (preserved status, gateway-side sanitised message/type). -/
+  | upstreamProviderError (status : Nat) (code : String)
   /-- The upstream exchange failed before a finite success body (502). -/
   | upstreamFailed
   /-- The upstream exchange exceeded its absolute deadline (504). -/
@@ -39,6 +44,27 @@ inductive GatewayError where
 deriving DecidableEq, Repr
 
 namespace GatewayError
+
+/-- The maximum length of a preserved provider error code. -/
+def maxProviderCodeLength : Nat := 64
+
+/-- Whether a provider error code character is safe for the bounded identifier alphabet. -/
+def isSafeProviderCodeChar (c : Char) : Bool :=
+  let n := c.toNat
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
+    || c == '_' || c == '-' || c == '.'
+
+/-- The preserved provider code when it matches the safe identifier alphabet and length bound,
+otherwise the generic `upstream_error` code. -/
+def safeProviderCode (candidate : Option String) : String :=
+  match candidate with
+  | some value =>
+      if !value.isEmpty && value.length ≤ maxProviderCodeLength &&
+          value.toList.all isSafeProviderCodeChar then
+        value
+      else
+        "upstream_error"
+  | none => "upstream_error"
 
 /-- The stable wire code of a gateway-owned error row. -/
 def wireCode : GatewayError → String
@@ -50,6 +76,8 @@ def wireCode : GatewayError → String
   | .invalidRequest _ => "invalid_request"
   | .requestTooLarge => "request_too_large"
   | .providerCredentialFailed => "provider_credential_failed"
+  | .upstreamCredentialFailed => "upstream_credential_failed"
+  | .upstreamProviderError _ code => code
   | .upstreamFailed => "upstream_failed"
   | .upstreamDeadlineExceeded => "upstream_deadline_exceeded"
 
@@ -63,6 +91,8 @@ def status : GatewayError → Nat
   | .invalidRequest _ => 400
   | .requestTooLarge => 413
   | .providerCredentialFailed => 500
+  | .upstreamCredentialFailed => 502
+  | .upstreamProviderError status _ => status
   | .upstreamFailed => 502
   | .upstreamDeadlineExceeded => 504
 
@@ -76,6 +106,9 @@ def errorType : GatewayError → String
   | .invalidRequest _ => "invalid_request_error"
   | .requestTooLarge => "invalid_request_error"
   | .providerCredentialFailed => "server_error"
+  | .upstreamCredentialFailed => "server_error"
+  | .upstreamProviderError status _ =>
+      if status < 500 then "invalid_request_error" else "server_error"
   | .upstreamFailed => "server_error"
   | .upstreamDeadlineExceeded => "server_error"
 
@@ -89,12 +122,15 @@ def message : GatewayError → String
   | .invalidRequest _ => "request is invalid"
   | .requestTooLarge => "request body exceeds size limit"
   | .providerCredentialFailed => "provider credential is unavailable"
+  | .upstreamCredentialFailed => "upstream provider credential failed"
+  | .upstreamProviderError _ _ => "upstream provider returned an error"
   | .upstreamFailed => "upstream provider request failed"
   | .upstreamDeadlineExceeded => "upstream provider request timed out"
 
 /-- The bounded parameter name, when the row names one. -/
 def param? : GatewayError → Option String
   | .invalidRequest param => param
+  | .upstreamProviderError _ _ => none
   | _ => none
 
 end GatewayError

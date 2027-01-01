@@ -6,6 +6,7 @@ import LeanIn.Task.Basic
 import LeanIn.Task.Sync
 import Std.Sync.Mutex
 import LlmClientLeanin
+import Llm.DeepSeek
 import LlmGatewayLeanin.Config
 import LlmGatewayLeanin.Error
 
@@ -20,7 +21,11 @@ or provider call. Each job runs exactly one `Client.runFinite` under the absolut
 deadline and publishes its single terminal result to the waiting handler; no exchange handle
 escapes the runner and the client performs its own one terminal cleanup. Exchange failures map to
 the closed sanitised gateway rows: credential-store failures to `provider_credential_failed`,
-deadlines to `upstream_deadline_exceeded`, and every other failure to `upstream_failed`.
+deadlines to `upstream_deadline_exceeded`, and every other failure to `upstream_failed`. A finite
+provider error at a safe 4xx/5xx status other than 401/403 preserves only that status and a
+bounded safe provider code-or-type, upstream 401/403 map to the gateway-side
+`upstream_credential_failed` row, and every other non-success finite outcome stays
+`upstream_failed`.
 -/
 
 namespace LlmGatewayLeanin
@@ -32,6 +37,40 @@ def mapClientError : LlmClientLeanin.ExchangeError → GatewayError
   | .credential _ => .providerCredentialFailed
   | .deadline => .upstreamDeadlineExceeded
   | _ => .upstreamFailed
+
+/-- Whether an upstream status is a safe 4xx/5xx provider error status other than 401/403. -/
+def isSafeProviderStatus (status : Nat) : Bool :=
+  (400 ≤ status && status < 600) && status != 401 && status != 403
+
+private def providerCode? (finite : LlmClientLeanin.FiniteResult) : Option String :=
+  match finite.observation.outcome with
+  | .providerError _ (some code) => some code
+  | .providerError (some _) none =>
+      match Llm.DeepSeek.parseFiniteSnapshot finite.body with
+      | .ok snapshot =>
+          Llm.DeepSeek.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
+      | .error _ => none
+  | _ => none
+
+/-- Map a finite client result to either the success to relay or a closed sanitised gateway
+error. A safe non-200 provider status other than 401/403 preserves the status with a generic
+provider-shaped message/type and a bounded safe code-or-type; 401/403 map to the gateway-side
+`upstream_credential_failed` row; every other non-success outcome maps to `upstream_failed`. -/
+def mapFiniteResult (finite : LlmClientLeanin.FiniteResult) :
+    Except GatewayError LlmClientLeanin.FiniteResult :=
+  match finite.observation.outcome with
+  | .success =>
+      if finite.head.status == 200 then .ok finite else .error .upstreamFailed
+  | .providerError (some status) _ =>
+      if status == 401 || status == 403 then
+        .error .upstreamCredentialFailed
+      else if isSafeProviderStatus status then
+        .error
+          (.upstreamProviderError status
+            (GatewayError.safeProviderCode (providerCode? finite)))
+      else
+        .error .upstreamFailed
+  | _ => .error .upstreamFailed
 
 private structure RunnerState where
   inFlight : Nat := 0

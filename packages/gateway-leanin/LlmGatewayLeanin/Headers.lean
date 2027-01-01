@@ -9,10 +9,12 @@ parsed request head before any body byte or authentication step: server-framing 
 transport-owned after server validation, the allowlisted caller fields are admitted, duplicate
 `Content-Type`, `Host` and framing fields are refused, any caller `Content-Encoding` other than
 absent/`identity` is refused, and any other header is refused naming only its name. Response
-headers are built from the positive allowlist only: in the finite route only a validated
-`Content-Type` is relayed (defaulting to `application/json`); cookies, redirects, authentication
-challenges, routing data and framing fields are never copied from the upstream head. Server-owned
-framing is written by the server from the response body source.
+headers are built from the positive allowlist only: a validated `Content-Type` (defaulting to
+`application/json`), an optional bounded visible-ASCII `x-request-id`, and an optional bounded
+`Retry-After` (decimal seconds or IMF-fixdate) only on eligible status responses (429 and 503);
+cookies, redirects, authentication challenges, routing data, framing fields and every other
+upstream header are never copied from the upstream head, and invalid or oversized optional values
+are dropped. Server-owned framing is written by the server from the response body source.
 -/
 
 namespace LlmGatewayLeanin
@@ -171,17 +173,100 @@ def responseContentType (upstreamHeaders : List (String × String)) : String :=
 private def defaultContentTypeHeader : Http.Header :=
   Http.Header.ofValid "Content-Type" "application/json" (by decide)
 
-/-- Build the minimal positive-allowlisted response headers for a finite success response. In the
-finite route only the validated `Content-Type` is relayed; server-owned framing is written by the
-server from the body source. -/
+/-- The maximum length of a relayed `x-request-id` value. -/
+def maxRequestIdLength : Nat := 128
+
+/-- The maximum length of a relayed `Retry-After` value. -/
+def maxRetryAfterLength : Nat := 64
+
+private def isAsciiDigitChar (c : Char) : Bool :=
+  let n := c.toNat
+  48 ≤ n && n ≤ 57
+
+private def isWeekdayAbbrev (s : String) : Bool :=
+  ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains s
+
+private def isMonthAbbrev (s : String) : Bool :=
+  ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].contains s
+
+private def isImfFixdate (value : String) : Bool :=
+  match value.toList with
+  | d0 :: d1 :: d2 :: ',' :: ' ' :: d3 :: d4 :: ' ' :: m0 :: m1 :: m2 :: ' ' ::
+      y0 :: y1 :: y2 :: y3 :: ' ' :: h0 :: h1 :: ':' :: n0 :: n1 :: ':' :: s0 :: s1 ::
+      ' ' :: 'G' :: 'M' :: 'T' :: [] =>
+      isWeekdayAbbrev (String.ofList [d0, d1, d2]) &&
+      isAsciiDigitChar d3 && isAsciiDigitChar d4 &&
+      isMonthAbbrev (String.ofList [m0, m1, m2]) &&
+      [y0, y1, y2, y3].all isAsciiDigitChar &&
+      [h0, h1, n0, n1, s0, s1].all isAsciiDigitChar
+  | _ => false
+
+/-- Whether an upstream `x-request-id` is a bounded visible-ASCII value. -/
+def isSafeRequestIdValue (value : String) : Bool :=
+  let v := trimAscii value
+  !v.isEmpty && v.length ≤ maxRequestIdLength &&
+    v.toList.all fun c =>
+      let n := c.toNat
+      33 ≤ n && n ≤ 126
+
+/-- Whether an upstream `Retry-After` is a bounded decimal-seconds value or safe IMF-fixdate. -/
+def isSafeRetryAfterValue (value : String) : Bool :=
+  let v := trimAscii value
+  let decimalSeconds :=
+    !v.isEmpty && v.length ≤ 10 && v.toList.all isAsciiDigitChar
+  !v.isEmpty && v.length ≤ maxRetryAfterLength && (decimalSeconds || isImfFixdate v)
+
+/-- Eligible statuses for relaying `Retry-After` on a provider error response. -/
+def isRetryAfterEligibleStatus (status : Nat) : Bool :=
+  status == 429 || status == 503
+
+private def headerValueIf? (upstreamHeaders : List (String × String)) (wanted : String)
+    (pred : String → Bool) : Option String :=
+  upstreamHeaders.findSome? fun (name, value) =>
+    if lowerAscii name == wanted && pred value then some (trimAscii value) else none
+
+/-- The validated `x-request-id` from an upstream head, if present and safe. -/
+def responseRequestId? (upstreamHeaders : List (String × String)) : Option String :=
+  headerValueIf? upstreamHeaders "x-request-id" isSafeRequestIdValue
+
+/-- The validated `Retry-After` from an upstream head, relayed only on eligible statuses. -/
+def responseRetryAfter? (status : Nat) (upstreamHeaders : List (String × String)) :
+    Option String :=
+  if !isRetryAfterEligibleStatus status then none
+  else headerValueIf? upstreamHeaders "retry-after" isSafeRetryAfterValue
+
+private def appendOptionalHeader (headers : Array Http.Header) (name : String)
+    (value? : Option String) : Array Http.Header :=
+  match value? with
+  | none => headers
+  | some value =>
+      match Http.Header.ofText? name value with
+      | .ok header => headers.push header
+      | .error _ => headers
+
+/-- Build the minimal positive-allowlisted response headers for a finite success response:
+validated `Content-Type` and optional bounded `x-request-id`; server-owned framing is written by
+the server from the body source. -/
 def responseHeaders (upstreamHeaders : List (String × String)) : Array Http.Header :=
   let value := responseContentType upstreamHeaders
-  match Http.Header.ofText? "Content-Type" value with
-  | .ok header => #[header]
-  | .error _ => #[defaultContentTypeHeader]
+  let contentTypeHeaders :=
+    match Http.Header.ofText? "Content-Type" value with
+    | .ok header => #[header]
+    | .error _ => #[defaultContentTypeHeader]
+  appendOptionalHeader contentTypeHeaders "X-Request-Id" (responseRequestId? upstreamHeaders)
 
 /-- The fixed JSON content-type header of a gateway error response. -/
 def errorResponseHeaders : Array Http.Header := #[defaultContentTypeHeader]
+
+/-- The fixed JSON content-type header of a gateway error response together with any validated
+upstream `x-request-id` and eligible-status `Retry-After`. -/
+def errorResponseHeadersWithStatus (status : Nat)
+    (upstreamHeaders : List (String × String)) : Array Http.Header :=
+  let withId :=
+    appendOptionalHeader errorResponseHeaders "X-Request-Id"
+      (responseRequestId? upstreamHeaders)
+  appendOptionalHeader withId "Retry-After"
+    (responseRetryAfter? status upstreamHeaders)
 
 end Headers
 

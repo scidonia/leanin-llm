@@ -10,11 +10,18 @@
 # route-headers, media-type-charset, auth-missing, auth-accepted, admission, body-limit-exact,
 # body-limit-too-large, body-limit-streamed, body-trailers, unknown-extension,
 # trailing-whitespace, deployment, deployment-duplicate-key, forwarding,
-# response-no-content-type, upstream-provider-error, upstream-status-429,
-# upstream-status-401, upstream-status-503, upstream-malformed, upstream-deadline,
+# response-no-content-type, forward-x-request-id-valid, forward-x-request-id-invalid,
+# forward-x-request-id-oversized, upstream-provider-error, upstream-status-400,
+# upstream-status-422, upstream-status-429, upstream-status-422-type-only,
+# upstream-status-400-unsafe-code, upstream-status-401, upstream-status-403,
+# upstream-status-500, upstream-status-500-long-code, upstream-status-503,
+# upstream-status-429-retry, upstream-status-503-retry-date,
+# upstream-status-429-retry-invalid, upstream-status-429-retry-oversized,
+# upstream-status-500-retry, upstream-malformed, upstream-deadline,
 # upstream-oversized, upstream-transport, credential-missing, credential-refused,
-# credential-throws, capacity, or the groups route, auth, admission, deployment, forwarding,
-# headers, upstream-errors, credential, all); `closure` selects only the closure check.
+# credential-throws, credential-ordering, capacity, or the groups route, auth, admission,
+# deployment, forwarding, headers, upstream-errors, credential, all); `closure` selects only
+# the closure check.
 set -euo pipefail
 export LC_ALL=C
 

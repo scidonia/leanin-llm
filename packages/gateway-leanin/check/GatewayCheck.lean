@@ -198,6 +198,13 @@ private def headerValue? (response : ParsedResponse) (name : String) : Option St
 private def headerNamesLower (response : ParsedResponse) : List String :=
   response.headers.map fun (n, _) => n.toLower
 
+private def forbiddenHeaderNames : List String :=
+  ["set-cookie", "location", "www-authenticate", "x-powered-by", "x-upstream-route",
+   "transfer-encoding", "content-encoding"]
+
+private def hasForbiddenHeader (headers : List (String × String)) : Bool :=
+  headers.any fun (name, _) => forbiddenHeaderNames.contains name.toLower
+
 private def netErrorText : LeanIn.Net.Error → String
   | .connect message => s!"connect: {message}"
   | .dns message => s!"dns: {message}"
@@ -326,6 +333,14 @@ private def parseErrorEnvelope (body : ByteArray) : Option ErrorEnvelope :=
 private def assertError (ctx : CheckState) (label : String) (response : ParsedResponse)
     (status : Nat) (code : String) (errorType : String) (param : Option String) : IO Unit := do
   expectNat ctx (label ++ ".status") status response.status
+  expectNat ctx (label ++ ".error_content_type_count") 1
+    (headerValues response "content-type").length
+  expectEq ctx (label ++ ".error_content_type") "application/json"
+    ((headerValue? response "content-type").getD "")
+  expectNat ctx (label ++ ".error_content_length_count") 1
+    (headerValues response "content-length").length
+  expectEq ctx (label ++ ".error_content_length") (toString response.body.size)
+    ((headerValue? response "content-length").getD "")
   match parseErrorEnvelope response.body with
   | none =>
       recordFailure ctx
@@ -366,12 +381,12 @@ private def assertSuccess (ctx : CheckState) (label : String) (response : Parsed
       expectEq ctx (label ++ ".content_length") (toString expectedBody.size) value
   | none => recordFailure ctx (label ++ ".content_length_absent")
   let names := headerNamesLower response
-  let allowed := ["content-type", "content-length", "connection"]
+  let allowed := ["content-type", "content-length", "connection", "x-request-id"]
   let unexpected := names.filter fun name => !allowed.contains name
   expect ctx (label ++ ".only_allowlisted_headers") unexpected.isEmpty
-  for forbidden in
-      ["set-cookie", "location", "www-authenticate", "x-powered-by", "x-upstream-route",
-       "transfer-encoding", "content-encoding"] do
+  expect ctx (label ++ ".no_forbidden_headers")
+    (!hasForbiddenHeader response.headers)
+  for forbidden in forbiddenHeaderNames do
     expect ctx (label ++ "." ++ forbidden ++ "_absent") !names.contains forbidden
   let bodyText := (String.fromUTF8? response.body).getD ""
   expect ctx (label ++ ".provider_secret_absent")
@@ -772,12 +787,11 @@ private def scenarioForwarding (ctx : CheckState) : IO Unit := do
   expect ctx "forwarding.provider_marker_detector_control"
     (containsSubstr bodyText "Synthetic gateway answer.")
   -- The header-stripping detector fires on a positive control head carrying each forbidden field.
-  let forbiddenNames := ["set-cookie", "location", "www-authenticate", "x-powered-by",
-    "x-upstream-route", "transfer-encoding", "content-encoding"]
+  let forbiddenNames := forbiddenHeaderNames
   let controlHead : List (String × String) :=
     (forbiddenNames.map fun name => (name, "synthetic")) ++ [("Content-Type", "application/json")]
   let forbiddenDetector (headers : List (String × String)) : Bool :=
-    headers.any fun (name, _) => forbiddenNames.contains name.toLower
+    hasForbiddenHeader headers
   expect ctx "forwarding.forbidden_header_detector_control" (forbiddenDetector controlHead)
   expect ctx "forwarding.forbidden_header_detector_control_each"
     (forbiddenNames.all fun name => forbiddenDetector [(name, "synthetic")])
@@ -794,13 +808,40 @@ private def scenarioResponseNoContentType (ctx : CheckState) : IO Unit := do
   expectDispatched ctx "response-no-content-type" before
   checkUpstreamRequest ctx "response-no-content-type" (before.2 + 1) body
 
+private def expectHeaderAbsent (ctx : CheckState) (label : String) (response : ParsedResponse)
+    (name : String) : IO Unit := do
+  expectNat ctx (label ++ "." ++ name.toLower ++ "_absent_count") 0
+    (headerValues response name).length
+
+private def expectHeader (ctx : CheckState) (label : String) (response : ParsedResponse)
+    (name expected : String) : IO Unit := do
+  match headerValue? response name with
+  | some value => expectEq ctx (label ++ ".header_" ++ name.toLower) expected value
+  | none => recordFailure ctx (label ++ ".header_" ++ name.toLower ++ "_absent")
+
+private def expectHeaderPresenceDetectorControls (ctx : CheckState) (label : String) :
+    IO Unit := do
+  let control : ParsedResponse := {
+    status := 200
+    headers := [
+      ("X-Request-Id", "synthetic-request-id-control"),
+      ("Retry-After", "120")
+    ]
+  }
+  expect ctx (label ++ ".x_request_id_detector_control")
+    (headerValues control "X-Request-Id" == ["synthetic-request-id-control"] &&
+      headerValue? control "X-Request-Id" == some "synthetic-request-id-control")
+  expect ctx (label ++ ".retry_after_detector_control")
+    (headerValues control "Retry-After" == ["120"] &&
+      headerValue? control "Retry-After" == some "120")
+
 private def scenarioUpstreamError (ctx : CheckState) (label scenario : String)
-    (expectedStatus : Nat) (expectedCode : String) : IO Unit := do
+    (expectedStatus : Nat) (expectedCode : String) (expectedType : String) : IO Unit := do
   setScenario ctx scenario
   let body ← bodyFixture ctx "success_chat.json"
   let before ← snapshot ctx
   let response ← sendValid ctx body
-  assertError ctx label response expectedStatus expectedCode "server_error" none
+  assertError ctx label response expectedStatus expectedCode expectedType none
   expectDispatched ctx label before
   let responseText := (String.fromUTF8? response.body).getD ""
   let providerErrorText ← readFixtureText ctx "responses/provider_error.json"
@@ -812,6 +853,95 @@ private def scenarioUpstreamError (ctx : CheckState) (label scenario : String)
     (!containsSubstr responseText "provider.invalid")
   expect ctx (label ++ ".provider_account_absent")
     (!containsSubstr responseText "account-9876")
+  expectHeaderPresenceDetectorControls ctx label
+  expectHeaderAbsent ctx label response "Retry-After"
+  expectHeaderAbsent ctx label response "X-Request-Id"
+
+private def scenarioUpstreamHeaderPreserved (ctx : CheckState) (label scenario : String)
+    (expectedStatus : Nat) (expectedCode expectedType : String)
+    (expectedRequestId? expectedRetry? : Option String) : IO Unit := do
+  setScenario ctx scenario
+  let body ← bodyFixture ctx "success_chat.json"
+  let before ← snapshot ctx
+  let response ← sendValid ctx body
+  assertError ctx label response expectedStatus expectedCode expectedType none
+  expectDispatched ctx label before
+  expectHeader ctx label response "Content-Type" "application/json"
+  match expectedRequestId? with
+  | some value => expectHeader ctx label response "X-Request-Id" value
+  | none => expectHeaderAbsent ctx label response "X-Request-Id"
+  match expectedRetry? with
+  | some value => expectHeader ctx label response "Retry-After" value
+  | none => expectHeaderAbsent ctx label response "Retry-After"
+  let responseText := (String.fromUTF8? response.body).getD ""
+  let providerErrorText ← readFixtureText ctx "responses/provider_error.json"
+  expect ctx (label ++ ".provider_marker_detector_control")
+    (containsSubstr providerErrorText "provider-secret-marker")
+  expect ctx (label ++ ".provider_marker_absent")
+    (!containsSubstr responseText "provider-secret-marker")
+  expect ctx (label ++ ".provider_url_absent")
+    (!containsSubstr responseText "provider.invalid")
+  expect ctx (label ++ ".provider_account_absent")
+    (!containsSubstr responseText "account-9876")
+
+private def scenarioForwardingHeaderScenario (ctx : CheckState) (label scenario : String)
+    (expectedRequestId? : Option String) : IO Unit := do
+  setScenario ctx scenario
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  let before ← snapshot ctx
+  let response ← sendValid ctx body
+  assertSuccess ctx label response successBody
+  expectDispatched ctx label before
+  checkUpstreamRequest ctx label (before.2 + 1) body
+  let forbiddenControlHeaders : List (String × String) :=
+    forbiddenHeaderNames.map fun name => (name, "synthetic")
+  expect ctx (label ++ ".forbidden_header_detector_control")
+    (hasForbiddenHeader forbiddenControlHeaders)
+  expect ctx (label ++ ".forbidden_header_detector_control_each")
+    (forbiddenHeaderNames.all fun name => hasForbiddenHeader [(name, "synthetic")])
+  let allowedControlHeaders : List (String × String) :=
+    [("Content-Type", "application/json"), ("Content-Length", "8"),
+     ("Connection", "close"), ("X-Request-Id", "synthetic-control")]
+  expect ctx (label ++ ".allowed_header_detector_negative_control")
+    (!hasForbiddenHeader allowedControlHeaders)
+  expectHeaderPresenceDetectorControls ctx label
+  match expectedRequestId? with
+  | some value => expectHeader ctx label response "X-Request-Id" value
+  | none => expectHeaderAbsent ctx label response "X-Request-Id"
+  expectHeaderAbsent ctx label response "Retry-After"
+
+private def scenarioCredentialOrdering (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let before ← snapshot ctx
+  let body ← bodyFixture ctx "success_chat.json"
+  let base := defaultHeaders ctx body
+  let missingAuth := rawRequest ctx body (removeHeader base "Authorization")
+  let response1 ← sendRaw ctx missingAuth
+  assertError ctx "credential-ordering.missing-auth" response1 401 "unauthorized"
+    "authentication_error" none
+  let malformedBody ← bodyFixture ctx "invalid_json.json"
+  let response2 ← sendRaw ctx (rawRequest ctx malformedBody
+    (defaultHeaders ctx malformedBody))
+  assertError ctx "credential-ordering.invalid-json" response2 400 "invalid_json"
+    "invalid_request_error" none
+  let unknownBody :=
+    "{\"model\":\"deepseek-unknown\",\"messages\":[{\"role\":\"user\",\"content\":\"unknown\"}]}".toUTF8
+  let response3 ← sendRaw ctx (rawRequest ctx unknownBody (defaultHeaders ctx unknownBody))
+  assertError ctx "credential-ordering.unknown-deployment" response3 404
+    "deployment_not_found" "invalid_request_error" none
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let response4 ← sendRaw ctx (rawRequest ctx streamBody (defaultHeaders ctx streamBody))
+  assertError ctx "credential-ordering.stream-mode" response4 400 "unsupported_mode"
+    "invalid_request_error" (some "stream")
+  expectNoProvider ctx "credential-ordering" before
+  let successBody ← bodyFixture ctx "responses/success.json"
+  let acceptedBefore ← snapshot ctx
+  let accepted ← sendValid ctx body
+  assertSuccess ctx "credential-ordering.accepted" accepted successBody
+  expectDispatched ctx "credential-ordering.accepted" acceptedBefore
+  checkUpstreamRequest ctx "credential-ordering.accepted" (acceptedBefore.2 + 1) body
 
 private def scenarioUpstreamMalformed (ctx : CheckState) : IO Unit := do
   setScenario ctx "malformed"
@@ -929,10 +1059,64 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "deployment-duplicate-key" => scenarioDeploymentDuplicate ctx
   | "forwarding" | "response-headers-strip" => scenarioForwarding ctx
   | "response-no-content-type" => scenarioResponseNoContentType ctx
-  | "upstream-provider-error" => scenarioUpstreamError ctx "upstream-provider-error" "provider-error" 502 "upstream_failed"
-  | "upstream-status-429" => scenarioUpstreamError ctx "upstream-status-429" "status-429" 502 "upstream_failed"
-  | "upstream-status-401" => scenarioUpstreamError ctx "upstream-status-401" "status-401" 502 "upstream_failed"
-  | "upstream-status-503" => scenarioUpstreamError ctx "upstream-status-503" "status-503" 502 "upstream_failed"
+  | "upstream-provider-error" => scenarioUpstreamError ctx "upstream-provider-error" "provider-error" 502 "upstream_failed" "server_error"
+  | "upstream-status-400" => scenarioUpstreamError ctx "upstream-status-400" "status-400" 400 "synthetic_provider_code" "invalid_request_error"
+  | "upstream-status-422" => scenarioUpstreamError ctx "upstream-status-422" "status-422" 422 "synthetic_provider_code" "invalid_request_error"
+  | "upstream-status-429" => scenarioUpstreamError ctx "upstream-status-429" "status-429" 429 "synthetic_provider_code" "invalid_request_error"
+  | "upstream-status-422-type-only" => scenarioUpstreamError ctx "upstream-status-422-type-only" "status-422-type-only" 422 "synthetic_provider_type" "invalid_request_error"
+  | "upstream-status-400-unsafe-code" => scenarioUpstreamError ctx "upstream-status-400-unsafe-code" "status-400-unsafe-code" 400 "upstream_error" "invalid_request_error"
+  | "upstream-status-401" => scenarioUpstreamError ctx "upstream-status-401" "status-401" 502 "upstream_credential_failed" "server_error"
+  | "upstream-status-403" => scenarioUpstreamError ctx "upstream-status-403" "status-403" 502 "upstream_credential_failed" "server_error"
+  | "upstream-status-500" => scenarioUpstreamError ctx "upstream-status-500" "status-500" 500 "synthetic_provider_code" "server_error"
+  | "upstream-status-500-long-code" => scenarioUpstreamError ctx "upstream-status-500-long-code" "status-500-long-code" 500 "upstream_error" "server_error"
+  | "upstream-status-503" => scenarioUpstreamError ctx "upstream-status-503" "status-503" 503 "synthetic_provider_code" "server_error"
+  | "upstream-status-429-retry" =>
+      scenarioUpstreamHeaderPreserved ctx "upstream-status-429-retry" "status-429-retry"
+        429 "synthetic_provider_code" "invalid_request_error"
+        (some "synthetic-request-id-429") (some "120")
+  | "upstream-status-503-retry-date" =>
+      scenarioUpstreamHeaderPreserved ctx "upstream-status-503-retry-date"
+        "status-503-retry-date" 503 "synthetic_provider_code" "server_error"
+        (some "synthetic-request-id-503") (some "Wed, 21 Oct 2026 07:28:00 GMT")
+  | "upstream-status-429-retry-invalid" => do
+      setScenario ctx "status-429-retry-invalid"
+      let body ← bodyFixture ctx "success_chat.json"
+      let before ← snapshot ctx
+      let response ← sendValid ctx body
+      assertError ctx "upstream-status-429-retry-invalid" response 429
+        "synthetic_provider_code" "invalid_request_error" none
+      expectDispatched ctx "upstream-status-429-retry-invalid" before
+      expectHeaderAbsent ctx "upstream-status-429-retry-invalid" response "Retry-After"
+      expectHeaderAbsent ctx "upstream-status-429-retry-invalid" response "X-Request-Id"
+  | "upstream-status-429-retry-oversized" => do
+      setScenario ctx "status-429-retry-oversized"
+      let body ← bodyFixture ctx "success_chat.json"
+      let before ← snapshot ctx
+      let response ← sendValid ctx body
+      assertError ctx "upstream-status-429-retry-oversized" response 429
+        "synthetic_provider_code" "invalid_request_error" none
+      expectDispatched ctx "upstream-status-429-retry-oversized" before
+      expectHeaderAbsent ctx "upstream-status-429-retry-oversized" response "Retry-After"
+      expectHeaderAbsent ctx "upstream-status-429-retry-oversized" response "X-Request-Id"
+  | "upstream-status-500-retry" => do
+      setScenario ctx "status-500-retry"
+      let body ← bodyFixture ctx "success_chat.json"
+      let before ← snapshot ctx
+      let response ← sendValid ctx body
+      assertError ctx "upstream-status-500-retry" response 500
+        "synthetic_provider_code" "server_error" none
+      expectDispatched ctx "upstream-status-500-retry" before
+      expectHeaderAbsent ctx "upstream-status-500-retry" response "Retry-After"
+      expectHeaderAbsent ctx "upstream-status-500-retry" response "X-Request-Id"
+  | "forward-x-request-id-valid" => do
+      scenarioForwardingHeaderScenario ctx "forward-x-request-id-valid"
+        "headers-x-request-id-valid" (some "synthetic-request-id-200")
+  | "forward-x-request-id-invalid" => do
+      scenarioForwardingHeaderScenario ctx "forward-x-request-id-invalid"
+        "headers-x-request-id-invalid" none
+  | "forward-x-request-id-oversized" => do
+      scenarioForwardingHeaderScenario ctx "forward-x-request-id-oversized"
+        "headers-x-request-id-oversized" none
   | "upstream-malformed" => scenarioUpstreamMalformed ctx
   | "upstream-deadline" => scenarioUpstreamDeadline ctx
   | "upstream-oversized" => scenarioUpstreamOversized ctx
@@ -940,6 +1124,7 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "credential-missing" => scenarioCredentialFailure ctx "credential-missing" "missing"
   | "credential-refused" => scenarioCredentialFailure ctx "credential-refused" "refused"
   | "credential-throws" => scenarioCredentialFailure ctx "credential-throws" "throw"
+  | "credential-ordering" => scenarioCredentialOrdering ctx
   | "capacity" => scenarioCapacity ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
@@ -953,10 +1138,19 @@ private def individualScenarios : List String := [
   "unknown-extension", "trailing-whitespace",
   "deployment", "deployment-duplicate-key",
   "forwarding", "response-no-content-type",
-  "upstream-provider-error", "upstream-status-429", "upstream-status-401",
-  "upstream-status-503", "upstream-malformed", "upstream-deadline",
+  "forward-x-request-id-valid", "forward-x-request-id-invalid",
+  "forward-x-request-id-oversized",
+  "upstream-provider-error", "upstream-status-400", "upstream-status-422",
+  "upstream-status-429", "upstream-status-422-type-only",
+  "upstream-status-400-unsafe-code", "upstream-status-401", "upstream-status-403",
+  "upstream-status-500", "upstream-status-500-long-code", "upstream-status-503",
+  "upstream-status-429-retry", "upstream-status-503-retry-date",
+  "upstream-status-429-retry-invalid", "upstream-status-429-retry-oversized",
+  "upstream-status-500-retry",
+  "upstream-malformed", "upstream-deadline",
   "upstream-oversized", "upstream-transport",
   "credential-missing", "credential-refused", "credential-throws",
+  "credential-ordering",
   "capacity"
 ]
 
@@ -973,12 +1167,21 @@ private def expandScenario (name : String) : List String :=
       "trailing-whitespace"]
   | "deployment" => ["deployment", "deployment-duplicate-key"]
   | "forwarding" => ["forwarding", "response-no-content-type", "unknown-extension",
-      "trailing-whitespace"]
-  | "headers" => ["forwarding", "response-no-content-type"]
-  | "upstream-errors" => ["upstream-provider-error", "upstream-status-429",
-      "upstream-status-401", "upstream-status-503", "upstream-malformed",
-      "upstream-deadline", "upstream-oversized", "upstream-transport"]
-  | "credential" => ["credential-missing", "credential-refused", "credential-throws"]
+      "trailing-whitespace", "forward-x-request-id-valid",
+      "forward-x-request-id-invalid", "forward-x-request-id-oversized"]
+  | "headers" => ["forwarding", "response-no-content-type",
+      "forward-x-request-id-valid", "forward-x-request-id-invalid",
+      "forward-x-request-id-oversized"]
+  | "upstream-errors" => ["upstream-provider-error", "upstream-status-400",
+      "upstream-status-422", "upstream-status-429", "upstream-status-422-type-only",
+      "upstream-status-400-unsafe-code", "upstream-status-401", "upstream-status-403",
+      "upstream-status-500", "upstream-status-500-long-code", "upstream-status-503",
+      "upstream-status-429-retry", "upstream-status-503-retry-date",
+      "upstream-status-429-retry-invalid", "upstream-status-429-retry-oversized",
+      "upstream-status-500-retry", "upstream-malformed", "upstream-deadline",
+      "upstream-oversized", "upstream-transport"]
+  | "credential" => ["credential-missing", "credential-refused", "credential-throws",
+      "credential-ordering", "upstream-status-401", "upstream-status-403"]
   | "all" => individualScenarios
   | other => [other]
 

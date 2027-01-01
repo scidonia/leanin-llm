@@ -22,6 +22,15 @@ const successResponse = fs.readFileSync(path.join(fixturesDir, "responses", "suc
 const providerErrorResponse = fs.readFileSync(
   path.join(fixturesDir, "responses", "provider_error.json"),
 );
+const typeOnlyErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "provider_error_type_only.json"),
+);
+const badCodeErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "provider_error_bad_code.json"),
+);
+const longCodeErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "provider_error_long_code.json"),
+);
 const malformedResponse = fs.readFileSync(path.join(fixturesDir, "responses", "malformed.json"));
 
 const state = {
@@ -96,9 +105,12 @@ function parseHead(headText) {
 
 function statusText(status) {
   if (status === 200) return "OK";
+  if (status === 400) return "Bad Request";
   if (status === 401) return "Unauthorized";
   if (status === 403) return "Forbidden";
+  if (status === 422) return "Unprocessable Entity";
   if (status === 429) return "Too Many Requests";
+  if (status === 500) return "Internal Server Error";
   if (status === 503) return "Service Unavailable";
   return "Status";
 }
@@ -163,12 +175,89 @@ function handleRequest(socket, request) {
     sendResponse(socket, 200, [], "application/json", providerErrorResponse);
     return;
   }
+  if (scenario === "status-400") {
+    sendResponse(socket, 400, [], "application/json", providerErrorResponse);
+    return;
+  }
+  if (scenario === "status-422") {
+    sendResponse(socket, 422, [], "application/json", providerErrorResponse);
+    return;
+  }
+  if (scenario === "status-422-type-only") {
+    sendResponse(socket, 422, [], "application/json", typeOnlyErrorResponse);
+    return;
+  }
+  if (scenario === "status-400-unsafe-code") {
+    sendResponse(socket, 400, [], "application/json", badCodeErrorResponse);
+    return;
+  }
   if (scenario === "status-429") {
     sendResponse(socket, 429, [], "application/json", providerErrorResponse);
     return;
   }
+  if (scenario === "status-429-retry") {
+    sendResponse(
+      socket,
+      429,
+      [["X-Request-Id", "synthetic-request-id-429"], ["Retry-After", "120"]],
+      "application/json",
+      providerErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "status-429-retry-invalid") {
+    sendResponse(
+      socket,
+      429,
+      [["Retry-After", "soon"]],
+      "application/json",
+      providerErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "status-429-retry-oversized") {
+    sendResponse(
+      socket,
+      429,
+      [["Retry-After", "9".repeat(100)]],
+      "application/json",
+      providerErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "status-500") {
+    sendResponse(socket, 500, [], "application/json", providerErrorResponse);
+    return;
+  }
+  if (scenario === "status-500-long-code") {
+    sendResponse(socket, 500, [], "application/json", longCodeErrorResponse);
+    return;
+  }
+  if (scenario === "status-500-retry") {
+    sendResponse(
+      socket,
+      500,
+      [["Retry-After", "120"]],
+      "application/json",
+      providerErrorResponse,
+    );
+    return;
+  }
   if (scenario === "status-503") {
     sendResponse(socket, 503, [], "application/json", providerErrorResponse);
+    return;
+  }
+  if (scenario === "status-503-retry-date") {
+    sendResponse(
+      socket,
+      503,
+      [
+        ["X-Request-Id", "synthetic-request-id-503"],
+        ["Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"],
+      ],
+      "application/json",
+      providerErrorResponse,
+    );
     return;
   }
   if (scenario === "status-401") {
@@ -177,6 +266,40 @@ function handleRequest(socket, request) {
   }
   if (scenario === "status-403") {
     sendResponse(socket, 403, [], "application/json", providerErrorResponse);
+    return;
+  }
+  if (scenario === "headers-x-request-id-valid") {
+    sendResponse(
+      socket,
+      200,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-request-id-200"],
+        ["Retry-After", "120"],
+      ],
+      "application/json",
+      successResponse,
+    );
+    return;
+  }
+  if (scenario === "headers-x-request-id-invalid") {
+    sendResponse(
+      socket,
+      200,
+      [["X-Request-Id", "synthetic request id"]],
+      "application/json",
+      successResponse,
+    );
+    return;
+  }
+  if (scenario === "headers-x-request-id-oversized") {
+    sendResponse(
+      socket,
+      200,
+      [["X-Request-Id", "x".repeat(200)]],
+      "application/json",
+      successResponse,
+    );
     return;
   }
   if (scenario === "malformed") {

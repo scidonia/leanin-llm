@@ -22,8 +22,9 @@ HTTP version, method, exact target, ingress headers and static bearer before pul
 byte; it then accumulates the body within the configured bound, admits and plans the native
 request through the pure core, performs one bounded finite exchange through the direct client,
 and returns a finite response plan. Success relays the native response bytes unchanged with only
-a validated `Content-Type` header and server-owned framing; every refusal and upstream failure is
-a closed sanitised provider-shaped error with no provider call before dispatch. The route never
+the positive response header allowlist (`Content-Type`, optional bounded `x-request-id`, optional
+eligible-status `Retry-After`) and server-owned framing; every refusal and upstream failure is a
+closed sanitised provider-shaped error with no provider call before dispatch. The route never
 returns a streaming plan.
 -/
 
@@ -35,15 +36,24 @@ private structure RouteContext where
   config : GatewayConfig
   runner : Exchange.Runner
 
-private def errorPlan (error : GatewayError) : HttpServerLeanin.ResponsePlan :=
+private def errorPlanWithHeaders (error : GatewayError)
+    (upstreamHeaders? : Option (List (String × String))) : HttpServerLeanin.ResponsePlan :=
   let response := Error.toResponse error
   let bodyBytes := response.body.toUTF8
+  let headers :=
+    match upstreamHeaders? with
+    | some upstreamHeaders =>
+        Headers.errorResponseHeadersWithStatus response.status upstreamHeaders
+    | none => Headers.errorResponseHeaders
   .finite {
     version := Http.Version.http11
     status := { code := response.status }
-    headers := Headers.errorResponseHeaders
+    headers := headers
     body := some (Http.BodySource.ofBytes bodyBytes)
   }
+
+private def errorPlan (error : GatewayError) : HttpServerLeanin.ResponsePlan :=
+  errorPlanWithHeaders error none
 
 private def successPlan (result : LlmClientLeanin.FiniteResult) : HttpServerLeanin.ResponsePlan :=
   .finite {
@@ -53,20 +63,15 @@ private def successPlan (result : LlmClientLeanin.FiniteResult) : HttpServerLean
     body := some (Http.BodySource.ofBytes result.body)
   }
 
-private def finiteSucceeded (result : LlmClientLeanin.FiniteResult) : Bool :=
-  result.head.status == 200 &&
-    match result.observation.outcome with
-    | .success => true
-    | _ => false
-
 private def resultPlan
     (result : Except GatewayError LlmClientLeanin.FiniteResult) :
     HttpServerLeanin.ResponsePlan :=
   match result with
   | .error error => errorPlan error
   | .ok finite =>
-      if finiteSucceeded finite then successPlan finite
-      else errorPlan .upstreamFailed
+      match Exchange.mapFiniteResult finite with
+      | .ok accepted => successPlan accepted
+      | .error error => errorPlanWithHeaders error (some finite.head.headers)
 
 private def handleRequest (ctx : RouteContext)
     (request : HttpServerLeanin.PinnedStreamingRequest) :
