@@ -226,6 +226,48 @@ function sendStreamFixture(socket, fixture, extraHeaders, sizes, completion) {
   if (completion) completion();
 }
 
+const firstStreamEvent = (() => {
+  const end = streamSuccessSse.indexOf("\n\n");
+  return end >= 0 ? streamSuccessSse.subarray(0, end + 2) : streamSuccessSse;
+})();
+const burstEvent = Buffer.from(
+  'data: {"id":"chatcmpl-syn-queued","object":"chat.completion.chunk","created":1700000199,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"queued synthetic body data"},"finish_reason":null}]}\n\n',
+  "utf8",
+);
+
+function makeBurstChunk(targetSize = 32768) {
+  const count = Math.max(1, Math.floor(targetSize / burstEvent.length));
+  const parts = [];
+  for (let i = 0; i < count; i += 1) parts.push(burstEvent);
+  return Buffer.concat(parts);
+}
+
+// Write synthetic SSE chunks through the response socket until Node reports a configured backlog
+// above the kernel's send buffer, or the total cap is reached, then leave the socket open. The
+// signal file records whether backpressure was reached, the observed backlog, and bytes written.
+async function sendBackpressureBurst(socket, signalName, options = {}) {
+  const targetBacklog = options.targetBacklog ?? 4 * 1024 * 1024;
+  const maxTotal = options.maxTotal ?? 64 * 1024 * 1024;
+  const chunk = makeBurstChunk(options.chunkSize ?? 32768);
+  let written = 0;
+  try {
+    while (written < maxTotal && !socket.destroyed) {
+      if (!writeStreamChunk(socket, chunk)) break;
+      written += chunk.length;
+      if (socket.writableLength >= targetBacklog) break;
+      if (written % (chunk.length * 8) === 0) await Bun.sleep(0);
+    }
+  } catch (_) {
+    socket.destroy();
+  }
+  const backlog = socket.writableLength;
+  const reached = backlog >= targetBacklog;
+  fs.writeFileSync(
+    path.join(syncDir, signalName),
+    `reached=${reached}\nbacklog=${backlog}\nwritten=${written}\n`,
+  );
+}
+
 function forbiddenHeaders() {
   return [
     ["Set-Cookie", "session=synthetic-cookie-value"],
@@ -619,6 +661,142 @@ function handleRequest(socket, request) {
         await Bun.sleep(140);
         if (socket.destroyed || !socket.writable) return;
         writeStreamChunk(socket, streamSuccessSse);
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "stream-cross-lane-capacity") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "cl-a-request"), "a\n");
+      (async () => {
+        try {
+          if (!sendStreamHead(socket, [], "text/event-stream")) return;
+          writeStreamChunk(socket, firstStreamEvent);
+          fs.writeFileSync(path.join(syncDir, "cl-a-first-chunk-sent"), "a\n");
+          await sendBackpressureBurst(socket, "cl-upstream-backpressured");
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    fs.writeFileSync(path.join(syncDir, "cl-b-request"), "b\n");
+    (async () => {
+      try {
+        if (!sendStreamHead(
+          socket,
+          [
+            ...forbiddenHeaders(),
+            ["X-Request-Id", "synthetic-request-id-cl-b"],
+          ],
+          "text/event-stream",
+        )) return;
+        const split = Math.max(1, Math.floor(streamSuccessSse.length / 2));
+        writeStreamChunk(socket, streamSuccessSse.subarray(0, split));
+        fs.writeFileSync(path.join(syncDir, "cl-b-first-chunk-sent"), "b\n");
+        const released = await waitForFile("cl-b-release", 15000);
+        if (!released || socket.destroyed) {
+          socket.destroy();
+          return;
+        }
+        writeStreamChunk(socket, streamSuccessSse.subarray(split));
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "stream-cancel-queued") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "cq-a-request"), "a\n");
+      (async () => {
+        try {
+          if (!sendStreamHead(socket, [], "text/event-stream")) return;
+          writeStreamChunk(socket, firstStreamEvent);
+          fs.writeFileSync(path.join(syncDir, "cq-a-first-chunk-sent"), "a\n");
+          await sendBackpressureBurst(socket, "cq-a-body-queued");
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    fs.writeFileSync(path.join(syncDir, "cq-b-request"), "b\n");
+    (async () => {
+      try {
+        if (!sendStreamHead(
+          socket,
+          [
+            ...forbiddenHeaders(),
+            ["X-Request-Id", "synthetic-request-id-cq-b"],
+          ],
+          "text/event-stream",
+        )) return;
+        const split = Math.max(1, Math.floor(streamSuccessSse.length / 2));
+        writeStreamChunk(socket, streamSuccessSse.subarray(0, split));
+        fs.writeFileSync(path.join(syncDir, "cq-b-first-chunk-sent"), "b\n");
+        const released = await waitForFile("cq-b-release", 15000);
+        if (!released || socket.destroyed) {
+          socket.destroy();
+          return;
+        }
+        writeStreamChunk(socket, streamSuccessSse.subarray(split));
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "stream-lane-capacity") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("deepseek-reasoner")) {
+      fs.writeFileSync(path.join(syncDir, "lane-a-request"), "a\n");
+      (async () => {
+        try {
+          const released = await waitForFile("lane-a-release", 8000);
+          if (!released || socket.destroyed) {
+            socket.destroy();
+            return;
+          }
+          sendStreamFixture(
+            socket,
+            streamSuccessSse,
+            [...forbiddenHeaders(), ["X-Request-Id", "synthetic-request-id-lane-a"]],
+            [streamSuccessSse.length],
+          );
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    fs.writeFileSync(path.join(syncDir, "lane-b-request"), "b\n");
+    (async () => {
+      try {
+        if (!sendStreamHead(
+          socket,
+          [
+            ...forbiddenHeaders(),
+            ["X-Request-Id", "synthetic-request-id-lane-b"],
+          ],
+          "text/event-stream",
+        )) return;
+        const split = Math.max(1, Math.floor(streamSuccessSse.length / 2));
+        writeStreamChunk(socket, streamSuccessSse.subarray(0, split));
+        fs.writeFileSync(path.join(syncDir, "lane-b-first-chunk-sent"), "b\n");
+        const released = await waitForFile("lane-b-release", 8000);
+        if (!released || socket.destroyed) {
+          socket.destroy();
+          return;
+        }
+        writeStreamChunk(socket, streamSuccessSse.subarray(split));
         endStreamChunks(socket);
       } catch (_) {
         socket.destroy();

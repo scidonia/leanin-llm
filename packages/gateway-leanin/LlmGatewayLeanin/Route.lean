@@ -160,25 +160,9 @@ private def deliveryOnDownstreamStop (observation : Llm.Lifecycle.Observation) :
   | .cancelled => .closedEarly
   | _ => .failed
 
-private def cleanWatcher (watcher : LeanIn.Runtime.PinnedTask Unit) : LeanIn.Runtime.Pinned Unit :=
-  LeanIn.Runtime.Pinned.handle
-    (do
-      LeanIn.Runtime.Pinned.cancel watcher LeanIn.Runtime.Pinned.cancelledError
-      let _ ← LeanIn.Runtime.Pinned.await watcher
-      pure ())
-    (fun _ => pure ())
-
 private partial def deliverClaimed (runner : Exchange.Runner) (entry : Handoff.Entry)
     (sink : HttpServerLeanin.ResponseSink) : LeanIn.Runtime.Pinned Unit := do
   let finalized ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
-  let ending ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
-  let watcher ← LeanIn.Runtime.Pinned.spawn do
-    let _ ← sink.waitClosed
-    let isEnding ← LeanIn.Runtime.Pinned.handle
-      (LeanIn.Runtime.Pinned.liftIO ending.get) (fun _ => pure true)
-    if !isEnding then
-      Exchange.Runner.recoverClaimed runner entry deliveryOnDownstreamStop
-    pure ()
   let finishAndThrow (observation : Llm.Lifecycle.Observation)
       (delivery : Delivery.DeliveryOutcome) (message : String) :
       LeanIn.Runtime.Pinned Unit := do
@@ -203,7 +187,6 @@ private partial def deliverClaimed (runner : Exchange.Runner) (entry : Handoff.E
             let observation ← Exchange.Runner.result runner entry.handle
             match observation.outcome with
             | .success =>
-                LeanIn.Runtime.Pinned.liftIO (ending.set true)
                 match ← sink.status with
                 | .closed =>
                     LeanIn.Runtime.Pinned.liftIO
@@ -238,7 +221,6 @@ private partial def deliverClaimed (runner : Exchange.Runner) (entry : Handoff.E
                 finishAndThrow observation (deliveryOnDownstreamStop observation)
                   "the downstream response closed before delivery completed"
   let cleanup : LeanIn.Runtime.Pinned Unit := do
-    cleanWatcher watcher
     let already ← LeanIn.Runtime.Pinned.handle
       (LeanIn.Runtime.Pinned.liftIO finalized.get) (fun _ => pure false)
     if !already then
@@ -424,7 +406,8 @@ private def announceWatch (announce : Announce)
   pure ()
 
 /-- A running loopback route: its bound address, the server executor and task, and the bounded
-exchange runner it owns. -/
+exchange runner it owns. The carrier observation accessors below read the fixed server carrier
+set without exposing mutable connection state. -/
 structure GatewayServer where
   /-- The bound loopback socket address; `port` is the announced port. -/
   address : Std.Net.SocketAddress
@@ -434,6 +417,33 @@ structure GatewayServer where
   runner : Exchange.Runner
   /-- The server task returning the route's terminal outcome. -/
   serverTask : _root_.Task (Except IO.Error (Except IO.Error Unit))
+
+/-- Read-only observation: the fixed number of server carrier threads in the route's group. -/
+def GatewayServer.serverCarrierCount (server : GatewayServer) : Nat :=
+  server.executor.workerCount
+
+/-- Read-only observation: the thread ids recorded by the fixed server carrier threads, in worker
+order. -/
+def GatewayServer.serverCarrierTids (server : GatewayServer) : IO (List UInt64) := do
+  match ← server.executor.metrics with
+  | some counters =>
+      pure (counters.filterMap fun counter =>
+        if counter.tid == 0 then none else some counter.tid)
+  | none => pure []
+
+/-- Wait a bounded moment for the metered server carrier group to record every carrier's tid so
+the read-only carrier observation is complete as soon as the route is announced. -/
+private partial def awaitServerCarrierTids (executor : LeanIn.Runtime.Executor 256)
+    (expected : Nat) (steps : Nat) : IO Unit := do
+  match ← executor.metrics with
+  | some counters =>
+      let recorded := (counters.filter fun counter => counter.tid != 0).length
+      if recorded >= expected || steps == 0 then
+        pure ()
+      else do
+        IO.sleep 1
+        awaitServerCarrierTids executor expected (steps - 1)
+  | none => pure ()
 
 /-- The TCP port of a bound loopback socket address. -/
 def socketPort (address : Std.Net.SocketAddress) : Nat :=
@@ -447,7 +457,7 @@ def start (config : GatewayConfig) (port : UInt16 := 0) (carriers : Nat := 1) :
     IO GatewayServer := do
   let runner ← Exchange.Runner.new config
   let carrierCount := if carriers == 0 then 1 else carriers
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 carrierCount
+  let executor ← LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 carrierCount
   let announce ← announceNew
   let context : RouteContext := { config := config, runner := runner }
   let requestLimits : HttpServerLeanin.RequestLimits := {
@@ -471,6 +481,7 @@ def start (config : GatewayConfig) (port : UInt16 := 0) (carriers : Nat := 1) :
   announceWatch announce serverTask
   match ← announceWait announce with
   | .ok address =>
+      awaitServerCarrierTids executor carrierCount 200
       pure {
         address := address
         executor := executor

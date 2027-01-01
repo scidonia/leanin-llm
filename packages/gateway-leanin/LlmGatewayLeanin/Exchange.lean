@@ -4,7 +4,6 @@ import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Task.Slot
-import LeanIn.Task.Sync
 import Std.Sync.Mutex
 import LlmClientLeanin
 import Llm.DeepSeek
@@ -138,6 +137,25 @@ def tryReserve (runner : Runner) : IO Bool :=
       set { current with inFlight := current.inFlight + 1 }
       return true
 
+/-- Read-only observation: admission permits currently reserved. It changes no runner state and is
+not read by any admission or settlement decision. -/
+def inFlightCount (runner : Runner) : IO Nat :=
+  runner.state.atomically do
+    return (← get).inFlight
+
+/-- Read-only observation: admitted exchanges currently awaiting terminal settlement. Every
+admitted exchange holds one permit from reservation through settlement. -/
+def activeExchangeCount (runner : Runner) : IO Nat :=
+  inFlightCount runner
+
+/-- Read-only observation: the fixed number of upstream carrier threads serving this runner. -/
+def carrierCount (runner : Runner) : Nat :=
+  LeanIn.Runtime.Carriers.count runner.carriers
+
+/-- Read-only observation: the thread ids recorded by the fixed upstream carrier threads. -/
+def carrierTids (runner : Runner) : IO (List UInt64) :=
+  LeanIn.Runtime.Carriers.tids runner.carriers
+
 /-- Allocate the next local gateway exchange id, unique per outbound submission. -/
 def nextExchangeId (runner : Runner) : IO Nat :=
   runner.state.atomically do
@@ -234,24 +252,47 @@ private partial def reaperLoop (runner : Runner) : IO Unit := do
     IO.sleep 5
     reaperLoop runner
 
+/-- Submit one runner operation and publish its single outcome to a fresh one-shot completion
+cell. The cell is first-wins and has no bounded capacity: the spawned task always completes it
+with the value or the failure, so a result can never be dropped or blocked by another cross-lane
+delivery. A task failure is recorded through a guarded cleanup token as well as the synchronous
+step, so a later throw still delivers exactly once. -/
 private def runOnRunnerAsync {α : Type} (runner : Runner)
     (action : LeanIn.Task.Async α) : LeanIn.Runtime.Pinned α := do
-  let channel ← LeanIn.Runtime.Pinned.liftIO (LeanIn.Task.Sync.Channel.new α 1)
+  let cell ← LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Slot.new : IO (LeanIn.Task.Slot (Except IO.Error α)))
+  let job : LeanIn.Task.Async Unit :=
+    ⟨fun k ctx => do
+      let fresh ← LeanIn.Task.Cancel.freshCleanup fun error => do
+        let _ ← LeanIn.Task.Slot.complete cell (.error error)
+        k () ctx
+      let runCtx := { ctx with cancel := fresh }
+      try
+        action.step (fun value ctx' => do
+          let _ ← LeanIn.Task.Slot.complete cell (.ok value)
+          k () ctx') runCtx
+      catch error =>
+        let _ ← LeanIn.Task.Slot.complete cell (.error error)
+        k () ctx⟩
   let spawned ← LeanIn.Runtime.Pinned.liftIO do
     try
-      let _ ← LeanIn.Runtime.Handle.spawn (LeanIn.Runtime.handle runner.executor) .normal do
-        let value ← action
-        let _ ← LeanIn.Task.Sync.Channel.send channel value
-        pure ()
+      let _ ← LeanIn.Runtime.Handle.spawn
+        (LeanIn.Runtime.handle runner.executor) .normal job
       pure true
     catch _ => pure false
   if !spawned then
     throw (.userError "the gateway runner executor refused streaming work")
   else
-    match ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Sync.Channel.recv channel) with
-    | .value value => pure value
-    | .closed => throw (.userError "the gateway runner channel closed")
-    | .empty => throw (.userError "the gateway runner channel reported empty")
+    match ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await cell) with
+    | .ok value => pure value
+    | .error error => throw error
+
+/-- Submit one control operation (cancellation or terminal observation recovery) on its own
+submission path. It uses a fresh one-shot completion cell and never shares or awaits a body-data
+result cell, so exhausted body-data delivery capacity cannot block or drop control progress. -/
+private def runControlOnRunnerAsync {α : Type} (runner : Runner)
+    (action : LeanIn.Task.Async α) : LeanIn.Runtime.Pinned α :=
+  runOnRunnerAsync runner action
 
 /-- Short bounded settle window used when downstream delivery stops: an upstream exchange whose clean
 end is already in flight is allowed to settle first-wins before the exchange is cancelled. -/
@@ -288,13 +329,24 @@ def recoverClaimed (runner : Runner) (entry : Handoff.Entry)
     (deliveryFor : Llm.Lifecycle.Observation → Delivery.DeliveryOutcome) :
     LeanIn.Runtime.Pinned Unit :=
   LeanIn.Runtime.Pinned.handle
-    (runOnRunnerAsync runner (recoverClaimedAsync runner entry deliveryFor))
+    (runControlOnRunnerAsync runner (recoverClaimedAsync runner entry deliveryFor))
     (fun _ => pure ())
+
+/-- Wait a bounded moment for the fixed carrier set to record its thread ids so the read-only
+carrier observation is complete when a runner or route is handed to its caller. -/
+private partial def awaitCarrierTids (carriers : LeanIn.Runtime.Carriers 256)
+    (expected : Nat) (steps : Nat) : IO Unit := do
+  if (← LeanIn.Runtime.Carriers.tids carriers).length >= expected || steps == 0 then
+    pure ()
+  else do
+    IO.sleep 1
+    awaitCarrierTids carriers expected (steps - 1)
 
 /-- Create a runner with its dedicated carrier executor and the independent handoff reaper. -/
 def new (config : GatewayConfig) : IO Runner := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let carriers ← LeanIn.Runtime.startCarriers executor 1
+  awaitCarrierTids carriers 1 200
   let clientConfig : LlmClientLeanin.ClientConfig := {
     deployments := config.deployments
     requestLimits := config.requestLimits
@@ -384,9 +436,9 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
     pure (.error .upstreamFailed)
   else do
     let exchangeId ← LeanIn.Runtime.Pinned.liftIO (nextExchangeId runner)
-    let channel ← LeanIn.Runtime.Pinned.liftIO
-      (LeanIn.Task.Sync.Channel.new
-        (Except GatewayError LlmClientLeanin.FiniteResult) 1)
+    let resultCell ← LeanIn.Runtime.Pinned.liftIO
+      (LeanIn.Task.Slot.new :
+        IO (LeanIn.Task.Slot (Except GatewayError LlmClientLeanin.FiniteResult)))
     let outcomeRef ← LeanIn.Runtime.Pinned.liftIO
       (IO.mkRef (none : Option (Except GatewayError LlmClientLeanin.FiniteResult)))
     let observationRef ← LeanIn.Runtime.Pinned.liftIO
@@ -427,8 +479,9 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
               emitRecord runner exchangeId observation .responseUnconfirmed
           | none => pure ()
           pure outcome
-        let _ ← LeanIn.Task.Sync.Channel.send channel mapped
-        pure ()
+        LeanIn.Task.Async.ofIO do
+          let _ ← LeanIn.Task.Slot.complete resultCell mapped
+          pure ()
       LeanIn.Task.Async.«finally» body fin
     let spawned ← LeanIn.Runtime.Pinned.liftIO do
       try
@@ -440,11 +493,8 @@ def exchange (runner : Runner) (input : Llm.Request.RequestInput) :
         pure false
     if !spawned then
       pure (.error .upstreamFailed)
-    else do
-      match ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Sync.Channel.recv channel) with
-      | .value result => pure result
-      | .closed => pure (.error .upstreamFailed)
-      | .empty => pure (.error .upstreamFailed)
+    else
+      LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await resultCell)
 
 /-- Open one streaming exchange handle on the runner executor, mapping pre-dispatch failures to
 closed gateway errors. -/
@@ -474,16 +524,18 @@ def next (runner : Runner) (handle : LlmClientLeanin.ExchangeHandle) :
     (runOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.next handle))
     (fun _ => pure (.error .transportFailure))
 
-/-- Await the client's single terminal observation. -/
+/-- Await the client's single terminal observation on the control path. -/
 def result (runner : Runner) (handle : LlmClientLeanin.ExchangeHandle) :
     LeanIn.Runtime.Pinned Llm.Lifecycle.Observation :=
-  runOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.result handle)
+  runControlOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.result handle)
 
-/-- First-wins cancellation of the client exchange, waiting for its one cleanup release. -/
+/-- First-wins cancellation of the client exchange on its separate control submission path,
+waiting for its one cleanup release. The upstream exchange settles cancelled at most once and its
+permit is released once by the owning handoff finalize. -/
 def cancel (runner : Runner) (handle : LlmClientLeanin.ExchangeHandle) :
     LeanIn.Runtime.Pinned Unit :=
   LeanIn.Runtime.Pinned.handle
-    (runOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.cancel handle))
+    (runControlOnRunnerAsync runner (LlmClientLeanin.ExchangeHandle.cancel handle))
     (fun _ => pure ())
 
 /-- Cancel the exchange if still live and return its single terminal observation, or `none` when

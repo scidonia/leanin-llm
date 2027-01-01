@@ -1,20 +1,38 @@
-// Loopback raw HTTP/1.1 streaming peer for the gateway sibling-isolation scenario.
+// Loopback raw HTTP/1.1 streaming peer for the gateway streaming scenarios.
 //
-// Usage: bun stream-peer.bun.js sibling <port> <fixturesDir> <syncDir>
+// Usage: bun stream-peer.bun.js <mode> <port> <fixturesDir> <syncDir>
 //
-// Opens connection B with the streaming chat request and waits until its first decoded SSE chunk
-// arrives (proving B's producer claimed its handoff and parked on the upstream body gate), then
-// opens connection A with the streaming reasoner request, resets A with RST once the stub records
-// it, releases A's upstream head so the route attempts to write A's streaming head on the reset
-// connection, and releases B's remaining body. B's complete raw response wire bytes are written to
-// <syncDir>/peer-b-capture.
+// Modes:
+//   sibling
+//     Opens connection B with the streaming chat request and waits until its first decoded SSE
+//     chunk arrives, then opens connection A with the streaming reasoner request, resets A with
+//     RST once the stub records it, releases A's upstream head, and releases B's remaining body.
+//     B's complete raw response wire bytes are written to <syncDir>/peer-b-capture.
+//   cross-lane-capacity
+//     Opens connection A (reasoner), reads only through its streaming response head, then pauses
+//     socket reads so downstream capacity stays exhausted. Waits for <syncDir>/cl-b-start, then
+//     opens connection B (chat) and waits for its first decoded chunk, signalling
+//     <syncDir>/cl-peer-b-first-chunk. Waits for <syncDir>/cl-a-close, resets A, and signals
+//     <syncDir>/cl-peer-a-closed; then waits for <syncDir>/cl-b-release and writes B's raw wire
+//     bytes to <syncDir>/cl-peer-b-capture. A's pre-close wire bytes go to cl-peer-a-capture.
+//   cancel-queued-data
+//     Opens connection A (reasoner), reads until its first decoded SSE chunk arrives, pauses
+//     socket reads so queued body data stays unconsumed, writes its wire prefix to
+//     <syncDir>/cq-peer-a-capture, and signals <syncDir>/cq-peer-a-first-chunk. Waits for
+//     <syncDir>/cq-b-start, opens connection B (chat), waits for B's first decoded chunk and
+//     signals <syncDir>/cq-peer-b-first-chunk. Waits for <syncDir>/cq-a-close, resets A, signals
+//     <syncDir>/cq-peer-a-closed, then waits for <syncDir>/cq-b-release and writes B's raw wire
+//     bytes to <syncDir>/cq-peer-b-capture.
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 
 const [mode, portText, fixturesDir, syncDir] = process.argv.slice(2);
-if (mode !== "sibling" || !portText || !fixturesDir || !syncDir) {
-  console.error("usage: bun stream-peer.bun.js sibling <port> <fixturesDir> <syncDir>");
+const modes = ["sibling", "cross-lane-capacity", "cancel-queued-data"];
+if (!modes.includes(mode) || !portText || !fixturesDir || !syncDir) {
+  console.error(
+    "usage: bun stream-peer.bun.js <sibling|cross-lane-capacity|cancel-queued-data> <port> <fixturesDir> <syncDir>",
+  );
   process.exit(2);
 }
 const port = Number(portText);
@@ -92,7 +110,35 @@ function resetAndWaitClose(sock) {
   });
 }
 
-try {
+function openTracked(body) {
+  const state = { chunks: [], error: null, ended: false };
+  const sock = connect().then((connected) => {
+    connected.on("error", (error) => {
+      state.error = error;
+    });
+    connected.on("data", (chunk) => state.chunks.push(chunk));
+    connected.on("end", () => {
+      state.ended = true;
+    });
+    connected.write(requestBytes(body));
+    return connected;
+  });
+  return { sock, state };
+}
+
+async function waitBuffer(sockPromise, state, predicate, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (state.error) throw state.error;
+    if (state.ended) throw new Error(`connection ended before ${label}`);
+    if (predicate(Buffer.concat(state.chunks))) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await Bun.sleep(5);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function runSibling() {
   const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
   const reasonerBody = fs.readFileSync(
     path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
@@ -135,6 +181,83 @@ try {
   if (bError) throw bError;
   fs.writeFileSync(path.join(syncDir, "peer-b-capture"), Buffer.concat(bChunks));
   sockB.destroy();
+}
+
+async function runCrossLaneCapacity() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const reasonerBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
+  );
+  const a = openTracked(reasonerBody);
+  const sockA = await a.sock;
+  await waitBuffer(a.sock, a.state, (buffer) => headEnd(buffer) >= 0, "A streaming head");
+  sockA.pause();
+  fs.writeFileSync(path.join(syncDir, "cl-peer-a-capture"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "cl-peer-a-paused"), "paused\n");
+
+  await waitFile(path.join(syncDir, "cl-b-start"), 10000);
+  const b = openTracked(chatBody);
+  const sockB = await b.sock;
+  await waitBuffer(
+    b.sock,
+    b.state,
+    firstChunkComplete,
+    "B first chunk",
+  );
+  fs.writeFileSync(path.join(syncDir, "cl-peer-b-first-chunk"), "ready\n");
+
+  await waitFile(path.join(syncDir, "cl-a-close"), 10000);
+  await resetAndWaitClose(sockA);
+  fs.writeFileSync(path.join(syncDir, "cl-peer-a-closed"), "closed\n");
+
+  await waitFile(path.join(syncDir, "cl-b-release"), 10000);
+  const endDeadline = Date.now() + 5000;
+  while (!b.state.ended && !b.state.error) {
+    if (Date.now() > endDeadline) throw new Error("timed out waiting for B completion");
+    await Bun.sleep(5);
+  }
+  if (b.state.error) throw b.state.error;
+  fs.writeFileSync(path.join(syncDir, "cl-peer-b-capture"), Buffer.concat(b.state.chunks));
+  sockB.destroy();
+}
+
+async function runCancelQueuedData() {
+  const chatBody = fs.readFileSync(path.join(fixturesDir, "requests", "stream_true.json"));
+  const reasonerBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "stream_true_reasoner.json"),
+  );
+  const a = openTracked(reasonerBody);
+  const sockA = await a.sock;
+  await waitBuffer(a.sock, a.state, firstChunkComplete, "A first chunk");
+  sockA.pause();
+  fs.writeFileSync(path.join(syncDir, "cq-peer-a-capture"), Buffer.concat(a.state.chunks));
+  fs.writeFileSync(path.join(syncDir, "cq-peer-a-first-chunk"), "ready\n");
+
+  await waitFile(path.join(syncDir, "cq-b-start"), 10000);
+  const b = openTracked(chatBody);
+  const sockB = await b.sock;
+  await waitBuffer(b.sock, b.state, firstChunkComplete, "B first chunk");
+  fs.writeFileSync(path.join(syncDir, "cq-peer-b-first-chunk"), "ready\n");
+
+  await waitFile(path.join(syncDir, "cq-a-close"), 10000);
+  await resetAndWaitClose(sockA);
+  fs.writeFileSync(path.join(syncDir, "cq-peer-a-closed"), "closed\n");
+
+  await waitFile(path.join(syncDir, "cq-b-release"), 10000);
+  const endDeadline = Date.now() + 5000;
+  while (!b.state.ended && !b.state.error) {
+    if (Date.now() > endDeadline) throw new Error("timed out waiting for B completion");
+    await Bun.sleep(5);
+  }
+  if (b.state.error) throw b.state.error;
+  fs.writeFileSync(path.join(syncDir, "cq-peer-b-capture"), Buffer.concat(b.state.chunks));
+  sockB.destroy();
+}
+
+try {
+  if (mode === "sibling") await runSibling();
+  else if (mode === "cross-lane-capacity") await runCrossLaneCapacity();
+  else await runCancelQueuedData();
   process.exit(0);
 } catch (error) {
   console.error(`stream-peer failed: ${error && error.stack ? error.stack : error}`);
