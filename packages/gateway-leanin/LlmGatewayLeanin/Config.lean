@@ -115,8 +115,12 @@ structure GatewayConfig where
   /-- Maximum reserved plus pending handoff entries. -/
   maxPendingHandoffs : Nat := 4
   /-- The payload-free terminal exchange observer, called once with the terminal record of each
-  streaming exchange that yields an observation, including streaming pre-commit failures. Finite
-  exchanges are not observed. -/
+  observed exchange: each streaming exchange that yields an observation, including streaming
+  pre-commit failures, and each dispatched finite attempt whether it succeeds, returns a
+  provider/upstream error or settles at its deadline. A dispatched finite record carries delivery
+  `.responseUnconfirmed` because the server cannot confirm downstream delivery. Capacity refusal,
+  spawn failure and admission, credential or other pre-dispatch refusal emit no record and make
+  no provider call. -/
   onExchange : Delivery.ExchangeObserver := fun _ => pure ()
 
 namespace GatewayConfig

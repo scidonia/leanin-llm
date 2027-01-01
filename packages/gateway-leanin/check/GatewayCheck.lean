@@ -754,6 +754,7 @@ private def deliveryOutcomeText : Delivery.DeliveryOutcome → String
   | .limitBreach _ => "limitBreach"
   | .failed => "failed"
   | .deadline => "deadline"
+  | .responseUnconfirmed => "responseUnconfirmed"
 
 private def snapshot (ctx : CheckState) : IO (Nat × Nat) := do
   pure (← ctx.lookups.get, ← stubRequestCount ctx)
@@ -3144,6 +3145,266 @@ private def scenarioOwnerExpiry (ctx : CheckState) : IO Unit := do
   expectNat ctx "owner-expiry.upstream_requests" (before.2 + 2)
     (← stubRequestCount ctx)
 
+private def waitForRecordCount (ctx : CheckState)
+    (beforeRecords : Array Delivery.GatewayExchangeRecord) (delta : Nat)
+    (attempts : Nat := 400) : IO Bool :=
+  waitForCondition
+    (do pure ((← ctx.records.get).size >= beforeRecords.size + delta)) attempts
+
+private def expectFiniteRecord (ctx : CheckState) (label : String)
+    (beforeRecords : Array Delivery.GatewayExchangeRecord)
+    (expectedOutcome : Llm.Lifecycle.AttemptOutcome) :
+    IO (Option Delivery.GatewayExchangeRecord) := do
+  let observed ← waitForRecordCount ctx beforeRecords 1
+  expect ctx (label ++ ".record_observed") observed
+  IO.sleep 120
+  let after ← ctx.records.get
+  expectNat ctx (label ++ ".record_count_delta") 1 (after.size - beforeRecords.size)
+  match after.toList.reverse with
+  | record :: _ =>
+      expect ctx (label ++ ".observation_outcome")
+        (record.observation.outcome == expectedOutcome)
+      expect ctx (label ++ ".upstream_completed")
+        (record.upstreamCompleted == (expectedOutcome == .success))
+      expect ctx (label ++ ".delivery_response_unconfirmed")
+        (record.delivery == .responseUnconfirmed)
+      pure (some record)
+  | [] =>
+      recordFailure ctx (label ++ ".record_missing")
+      pure none
+
+private def scenarioFiniteRecordSuccess (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  let before ← snapshot ctx
+  let beforeRecords ← ctx.records.get
+  let response ← sendValid ctx body
+  assertSuccess ctx "finite-record-success" response successBody
+  expectDispatched ctx "finite-record-success" before
+  checkUpstreamRequest ctx "finite-record-success" (before.2 + 1) body
+  let firstRecord ← expectFiniteRecord ctx "finite-record-success" beforeRecords .success
+  let beforeSecond ← snapshot ctx
+  let beforeRecordsSecond ← ctx.records.get
+  let secondResponse ← sendValid ctx body
+  assertSuccess ctx "finite-record-success.second" secondResponse successBody
+  expectDispatched ctx "finite-record-success.second" beforeSecond
+  checkUpstreamRequest ctx "finite-record-success.second" (beforeSecond.2 + 1) body
+  let secondRecord ← expectFiniteRecord ctx "finite-record-success.second"
+    beforeRecordsSecond .success
+  match firstRecord, secondRecord with
+  | some first, some second =>
+      expect ctx "finite-record-success.distinct_exchange_ids"
+        (first.exchangeId != second.exchangeId)
+  | _, _ => pure ()
+
+private def scenarioFiniteRecordProviderError (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "success_chat.json"
+  setScenario ctx "status-400"
+  let beforeStatus ← snapshot ctx
+  let recordsBeforeStatus ← ctx.records.get
+  let statusResponse ← sendValid ctx body
+  assertError ctx "finite-record-provider-error.status-400" statusResponse 400
+    "synthetic_provider_code" "invalid_request_error" none
+  expectDispatched ctx "finite-record-provider-error.status-400" beforeStatus
+  checkUpstreamRequest ctx "finite-record-provider-error.status-400"
+    (beforeStatus.2 + 1) body
+  let _ ← expectFiniteRecord ctx "finite-record-provider-error.status-400"
+    recordsBeforeStatus (.providerError (some 400) none)
+  setScenario ctx "provider-error"
+  let beforeProvider ← snapshot ctx
+  let recordsBeforeProvider ← ctx.records.get
+  let providerResponse ← sendValid ctx body
+  assertError ctx "finite-record-provider-error.provider-object" providerResponse 502
+    "upstream_failed" "server_error" none
+  expectDispatched ctx "finite-record-provider-error.provider-object" beforeProvider
+  checkUpstreamRequest ctx "finite-record-provider-error.provider-object"
+    (beforeProvider.2 + 1) body
+  let _ ← expectFiniteRecord ctx "finite-record-provider-error.provider-object"
+    recordsBeforeProvider (.providerError none (some "synthetic_provider_code"))
+  setScenario ctx "success"
+  let closedBody :=
+    "{\"model\":\"deepseek-closed\",\"messages\":[{\"role\":\"user\",\"content\":\"closed\"}]}".toUTF8
+  let beforeClosed ← snapshot ctx
+  let recordsBeforeClosed ← ctx.records.get
+  let closedResponse ← sendValid ctx closedBody
+  assertError ctx "finite-record-provider-error.transport" closedResponse 502
+    "upstream_failed" "server_error" none
+  expectNat ctx "finite-record-provider-error.transport.credential_lookup_count"
+    (beforeClosed.1 + 1) (← ctx.lookups.get)
+  expectNat ctx "finite-record-provider-error.transport.upstream_request_count"
+    beforeClosed.2 (← stubRequestCount ctx)
+  let _ ← expectFiniteRecord ctx "finite-record-provider-error.transport"
+    recordsBeforeClosed .transportFailure
+
+private def scenarioFiniteRecordTimeout (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  setScenario ctx "deadline"
+  let body ← bodyFixture ctx "success_chat.json"
+  let before ← snapshot ctx
+  let beforeRecords ← ctx.records.get
+  let response ← sendValid ctx body
+  assertError ctx "finite-record-timeout" response 504 "upstream_deadline_exceeded"
+    "server_error" none
+  expectDispatched ctx "finite-record-timeout" before
+  checkUpstreamRequest ctx "finite-record-timeout" (before.2 + 1) body
+  let _ ← expectFiniteRecord ctx "finite-record-timeout" beforeRecords .deadline
+
+private def scenarioFiniteRecordNoDispatch (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  setScenario ctx "slow-success"
+  removeIfExists (ctx.syncDir ++ "/capacity-release")
+  let body ← bodyFixture ctx "success_chat.json"
+  let successBody ← bodyFixture ctx "responses/success.json"
+  let before ← snapshot ctx
+  let beforeRecords ← ctx.records.get
+  let request := rawRequest ctx body (defaultHeaders ctx body)
+  let task ← IO.asTask (tcpExchangeRaw ctx.port request) _root_.Task.Priority.dedicated
+  let arrived ← waitForRequestCount ctx (before.2 + 1) 2000
+  expect ctx "finite-record-no-dispatch.capacity.in_flight_dispatched" arrived
+  let refusalResponse ← sendValid ctx body
+  assertError ctx "finite-record-no-dispatch.capacity" refusalResponse 502
+    "upstream_failed" "server_error" none
+  expectNat ctx "finite-record-no-dispatch.capacity.refusal_record_count" 0
+    ((← ctx.records.get).size - beforeRecords.size)
+  expectNat ctx "finite-record-no-dispatch.capacity.refusal_lookup_count" (before.1 + 1)
+    (← ctx.lookups.get)
+  expectNat ctx "finite-record-no-dispatch.capacity.single_upstream_request" (before.2 + 1)
+    (← stubRequestCount ctx)
+  IO.FS.writeFile (ctx.syncDir ++ "/capacity-release") "go\n"
+  let firstOutcome ← IO.wait task
+  match firstOutcome with
+  | .ok (.ok bytes) =>
+      assertSuccess ctx "finite-record-no-dispatch.capacity.first_request"
+        (parseResponse bytes) successBody
+  | .ok (.error detail) =>
+      recordFailure ctx s!"finite-record-no-dispatch.capacity.first.transport: {detail}"
+  | .error error =>
+      recordFailure ctx s!"finite-record-no-dispatch.capacity.first.task: {error}"
+  expectNat ctx "finite-record-no-dispatch.capacity.final_lookup_count" (before.1 + 1)
+    (← ctx.lookups.get)
+  expectNat ctx "finite-record-no-dispatch.capacity.final_upstream_request_count"
+    (before.2 + 1) (← stubRequestCount ctx)
+  checkUpstreamRequest ctx "finite-record-no-dispatch.capacity.first_request"
+    (before.2 + 1) body
+  let firstRecord ← expectFiniteRecord ctx "finite-record-no-dispatch.capacity.first_request"
+    beforeRecords .success
+  let expectNoRecordAfter := fun (label : String)
+      (beforeRecords : Array Delivery.GatewayExchangeRecord) => do
+    expectNat ctx (label ++ ".record_count_delta") 0
+      ((← ctx.records.get).size - beforeRecords.size)
+  setScenario ctx "success"
+  let recordsBeforeAuth ← ctx.records.get
+  let beforeAuth ← snapshot ctx
+  let responseAuth ← sendRaw ctx (rawRequest ctx body
+    (removeHeader (defaultHeaders ctx body) "Authorization"))
+  assertError ctx "finite-record-no-dispatch.missing-auth" responseAuth 401 "unauthorized"
+    "authentication_error" none
+  expectNoProvider ctx "finite-record-no-dispatch.missing-auth" beforeAuth
+  expectNoRecordAfter "finite-record-no-dispatch.missing-auth" recordsBeforeAuth
+  let recordsBeforeJson ← ctx.records.get
+  let beforeJson ← snapshot ctx
+  let malformedBody ← bodyFixture ctx "invalid_json.json"
+  let responseJson ← sendRaw ctx (rawRequest ctx malformedBody
+    (defaultHeaders ctx malformedBody))
+  assertError ctx "finite-record-no-dispatch.invalid-json" responseJson 400 "invalid_json"
+    "invalid_request_error" none
+  expectNoProvider ctx "finite-record-no-dispatch.invalid-json" beforeJson
+  expectNoRecordAfter "finite-record-no-dispatch.invalid-json" recordsBeforeJson
+  let recordsBeforeUnknown ← ctx.records.get
+  let beforeUnknown ← snapshot ctx
+  let unknownBody :=
+    "{\"model\":\"deepseek-unknown\",\"messages\":[{\"role\":\"user\",\"content\":\"unknown\"}]}".toUTF8
+  let responseUnknown ← sendRaw ctx (rawRequest ctx unknownBody
+    (defaultHeaders ctx unknownBody))
+  assertError ctx "finite-record-no-dispatch.unknown-deployment" responseUnknown 404
+    "deployment_not_found" "invalid_request_error" none
+  expectNoProvider ctx "finite-record-no-dispatch.unknown-deployment" beforeUnknown
+  expectNoRecordAfter "finite-record-no-dispatch.unknown-deployment" recordsBeforeUnknown
+  for mode in ["missing", "refused", "throw"] do
+    ctx.storeMode.set mode
+    let label := "finite-record-no-dispatch.credential-" ++ mode
+    setScenario ctx "success"
+    let recordsBeforeCred ← ctx.records.get
+    let beforeCred ← snapshot ctx
+    let responseCred ← sendValid ctx body
+    assertError ctx label responseCred 500 "provider_credential_failed" "server_error" none
+    expectNat ctx (label ++ ".credential_lookup_count") (beforeCred.1 + 1)
+      (← ctx.lookups.get)
+    expectNat ctx (label ++ ".upstream_request_count") beforeCred.2
+      (← stubRequestCount ctx)
+    expectNoRecordAfter label recordsBeforeCred
+  ctx.storeMode.set "ok"
+  setScenario ctx "success"
+  let beforeLater ← snapshot ctx
+  let recordsBeforeLater ← ctx.records.get
+  let laterResponse ← sendValid ctx body
+  assertSuccess ctx "finite-record-no-dispatch.later" laterResponse successBody
+  expectDispatched ctx "finite-record-no-dispatch.later" beforeLater
+  checkUpstreamRequest ctx "finite-record-no-dispatch.later" (beforeLater.2 + 1) body
+  let laterRecord ← expectFiniteRecord ctx "finite-record-no-dispatch.later"
+    recordsBeforeLater .success
+  match firstRecord, laterRecord with
+  | some first, some later =>
+      expect ctx "finite-record-no-dispatch.distinct_exchange_ids"
+        (first.exchangeId != later.exchangeId)
+  | _, _ => pure ()
+
+private def scenarioFiniteRecordMixed (ctx : CheckState) : IO Unit := do
+  ctx.storeMode.set "ok"
+  let finiteBody ← bodyFixture ctx "success_chat.json"
+  let finiteSuccess ← bodyFixture ctx "responses/success.json"
+  let streamBody ← bodyFixture ctx "stream_true.json"
+  let streamFixture ← bodyFixture ctx "responses/stream_success.sse"
+  let beforeRecords ← ctx.records.get
+  setScenario ctx "success"
+  let beforeFinite ← snapshot ctx
+  let finiteResponse ← sendValid ctx finiteBody
+  assertSuccess ctx "finite-record-mixed.finite-success" finiteResponse finiteSuccess
+  expectDispatched ctx "finite-record-mixed.finite-success" beforeFinite
+  checkUpstreamRequest ctx "finite-record-mixed.finite-success"
+    (beforeFinite.2 + 1) finiteBody
+  setScenario ctx "stream-success"
+  let beforeStream ← snapshot ctx
+  let streamResponse ← sendStreamRaw ctx
+    (rawRequest ctx streamBody (defaultHeaders ctx streamBody))
+  assertStreamSuccess ctx "finite-record-mixed.stream-success" streamResponse streamFixture
+    (expectedRequestId? := some "synthetic-request-id-stream")
+  expectDispatched ctx "finite-record-mixed.stream-success" beforeStream
+  checkUpstreamRequest ctx "finite-record-mixed.stream-success"
+    (beforeStream.2 + 1) streamBody "text/event-stream"
+  setScenario ctx "status-400"
+  let beforeError ← snapshot ctx
+  let errorResponse ← sendValid ctx finiteBody
+  assertError ctx "finite-record-mixed.finite-error" errorResponse 400
+    "synthetic_provider_code" "invalid_request_error" none
+  expectDispatched ctx "finite-record-mixed.finite-error" beforeError
+  checkUpstreamRequest ctx "finite-record-mixed.finite-error"
+    (beforeError.2 + 1) finiteBody
+  let observed ← waitForRecordCount ctx beforeRecords 3
+  expect ctx "finite-record-mixed.records_observed" observed
+  IO.sleep 120
+  let afterRecords ← ctx.records.get
+  expectNat ctx "finite-record-mixed.record_count_delta" 3
+    (afterRecords.size - beforeRecords.size)
+  match afterRecords.toList.drop beforeRecords.size with
+  | [first, second, third] =>
+      expect ctx "finite-record-mixed.finite_success_outcome"
+        (first.observation.outcome == .success && first.upstreamCompleted &&
+          first.delivery == .responseUnconfirmed)
+      expect ctx "finite-record-mixed.stream_success_outcome"
+        (second.observation.outcome == .success && second.upstreamCompleted &&
+          second.delivery == .delivered)
+      expect ctx "finite-record-mixed.finite_error_outcome"
+        (third.observation.outcome == .providerError (some 400) none &&
+          !third.upstreamCompleted && third.delivery == .responseUnconfirmed)
+      let ids := [first.exchangeId, second.exchangeId, third.exchangeId]
+      expect ctx "finite-record-mixed.distinct_exchange_ids"
+        (ids.all fun id => (ids.filter (fun other => other == id)).length == 1)
+  | _ => recordFailure ctx "finite-record-mixed.record_shape"
+
 private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   emit "scenario" name
   match name with
@@ -3255,6 +3516,11 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "stream-delivery-distinction" => scenarioStreamDeliveryDistinction ctx
   | "stream-deadline-races" => scenarioStreamDeadlineRaces ctx
   | "owner-expiry" => scenarioOwnerExpiry ctx
+  | "finite-record-success" => scenarioFiniteRecordSuccess ctx
+  | "finite-record-provider-error" => scenarioFiniteRecordProviderError ctx
+  | "finite-record-timeout" => scenarioFiniteRecordTimeout ctx
+  | "finite-record-no-dispatch" => scenarioFiniteRecordNoDispatch ctx
+  | "finite-record-mixed" => scenarioFiniteRecordMixed ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
 private def individualScenarios : List String := [
@@ -3287,7 +3553,9 @@ private def individualScenarios : List String := [
   "stream-sibling-isolation", "stream-late-claim",
   "stream-pending-limit", "stream-observation-pending-limit",
   "stream-observation-eof-unverified", "stream-response-bound", "stream-early-close",
-  "stream-delivery-distinction", "stream-deadline-races", "owner-expiry"
+  "stream-delivery-distinction", "stream-deadline-races", "owner-expiry",
+  "finite-record-success", "finite-record-provider-error", "finite-record-timeout",
+  "finite-record-no-dispatch", "finite-record-mixed"
 ]
 
 private def addUnique (items : List String) (item : String) : List String :=
@@ -3325,6 +3593,8 @@ private def expandScenario (name : String) : List String :=
       "stream-observation-pending-limit", "stream-observation-eof-unverified",
       "stream-response-bound", "stream-early-close", "stream-delivery-distinction",
       "stream-deadline-races", "owner-expiry"]
+  | "finite" => ["finite-record-success", "finite-record-provider-error",
+      "finite-record-timeout", "finite-record-no-dispatch", "finite-record-mixed"]
   | "all" => individualScenarios
   | other => [other]
 
