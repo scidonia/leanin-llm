@@ -354,6 +354,44 @@ unsafe def run : IO Unit := do
           s!"found {reprStr names}"
         ok := false
 
+  -- No exporter, collector or HTTP package dependency in the lakefile requirements or manifest.
+  let forbiddenDependencyTokens : List String :=
+    ["exporter", "collector", "http", "otlp", "grpc", "curl"]
+  let stripUrlSchemes (text : String) : String :=
+    ((text.toLower.replace "https://" "").replace "http://" "")
+  let dependencyTextForbidden (text : String) : Bool :=
+    let normalized := stripUrlSchemes text
+    forbiddenDependencyTokens.any fun token => containsSubstr normalized token
+  let positiveDependencyTexts : List String := [
+    "require http from \"https://example.invalid/transport\"",
+    "require exporter from \"https://example.invalid/otel-exporter\"",
+    "{\"name\": \"collector\", \"url\": \"https://example.invalid/collector\"}"
+  ]
+  let negativeDependencyTexts : List String := [
+    "require «leanin-otel-api» from git \"https://github.com/scidonia/leanin-otel.git\"@\"v0.4.0\" / \"packages/api\"",
+    "require «leanin-llm» from \"../..\"",
+    "{\"name\": \"«leanin-otel-api»\", \"url\": \"https://github.com/scidonia/leanin-otel.git\"}"
+  ]
+  if positiveDependencyTexts.all dependencyTextForbidden
+      && !negativeDependencyTexts.any dependencyTextForbidden then
+    pass "the dependency detector fires on exporter/collector/HTTP packages and not on the pinned leanin requirements"
+  else do
+    fail "the dependency detector fires on exporter/collector/HTTP packages and not on the pinned leanin requirements"
+      s!"positive={positiveDependencyTexts.map dependencyTextForbidden}, negative={negativeDependencyTexts.map dependencyTextForbidden}"
+    ok := false
+
+  let lakefileRequireLines :=
+    (lakefileText.splitOn "\n").filter fun line =>
+      (line.trimAscii.toString).startsWith "require "
+  let lakefileDependencyText := String.intercalate "\n" lakefileRequireLines
+  if !dependencyTextForbidden lakefileDependencyText
+      && !dependencyTextForbidden manifestText then
+    pass "the package lakefile and manifest depend on no exporter, collector or HTTP package"
+  else do
+    fail "the package lakefile and manifest depend on no exporter, collector or HTTP package"
+      s!"lakefile={dependencyTextForbidden lakefileDependencyText}, manifest={dependencyTextForbidden manifestText}"
+    ok := false
+
   -- Root, client and gateway isolation scan.
   let areas : List (String × System.FilePath × System.FilePath × System.FilePath × System.FilePath) := [
     ("root Llm", "../../Llm", "../../Llm.lean", "../../lakefile.lean", "../../lake-manifest.json"),

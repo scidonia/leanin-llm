@@ -12,7 +12,7 @@ The recording tracer uses `Otel.Span.start` and a mutex-captured `SpanData` expo
 deterministic span ids and trace ids with no collector I/O.
 
 Scenarios: config, spans, http-spans, terminal-usage, terminal-labels, terminal-privacy,
-terminal-truncation.
+terminal-truncation, queue-pressure, containment, inference-path.
 -/
 
 namespace OtelCheck
@@ -117,6 +117,11 @@ private def attrsInt? (attributes : Otel.Attributes) (key : String) : Option Int
 private def makeConfig (httpSpansEnabled : Bool) : IO LlmOtel.Config := do
   match LlmOtel.Config.create httpSpansEnabled
       [("dep-a", "label-a"), ("dep-b", "label-b")] 4 with
+  | .ok config => pure config
+  | .error message => throw (IO.userError message)
+
+private def makeConfigCapacity (capacity : Nat) : IO LlmOtel.Config := do
+  match LlmOtel.Config.create false [("dep-a", "label-a"), ("dep-b", "label-b")] capacity with
   | .ok config => pure config
   | .error message => throw (IO.userError message)
 
@@ -443,6 +448,8 @@ private def checkSpans : IO Bool := do
 
 private structure RecordingLogState where
   records : List Otel.LogRecord := []
+  flushCalls : Nat := 0
+  shutdownCalls : Nat := 0
 
 private structure CounterRecord where
   name : String
@@ -473,6 +480,13 @@ private def recordingLogger (state : Std.Mutex RecordingLogState) : IO Otel.Logg
       pure (Except.ok () : Except Otel.SinkError Unit))
     (fun _ => pure ())
     (Otel.Clock.fixed 0)
+  let sink := { sink with
+    flush := state.atomically do
+      let st ← get
+      set { st with flushCalls := st.flushCalls + 1 }
+    shutdown := state.atomically do
+      let st ← get
+      set { st with shutdownCalls := st.shutdownCalls + 1 } }
   pure { Otel.Logger.noop with sinks := [sink] }
 
 private def recordingMeter (state : Std.Mutex RecordingMeterState) : Otel.Meter :=
@@ -506,6 +520,122 @@ private def capturedLogs (state : Std.Mutex RecordingLogState) :
 private def capturedCounters (state : Std.Mutex RecordingMeterState) :
     IO (List CounterRecord) :=
   state.atomically do pure (← get).counters
+
+private structure GateState where
+  entered : Nat := 0
+  released : Bool := false
+
+private structure Gate where
+  state : Std.Mutex GateState
+  cond : Std.Condvar
+
+private def newGate : IO Gate := do
+  let state ← Std.Mutex.new ({} : GateState)
+  let cond ← Std.Condvar.new
+  pure { state := state, cond := cond }
+
+/-- Signal entry and block until the gate is released. Every caller increments the entry count
+before waiting, so a scenario can observe that the worker reached a particular consumer point
+while inference hooks remain free. -/
+private def Gate.enter (gate : Gate) : IO Unit := do
+  gate.state.atomically do
+    let st ← get
+    set { st with entered := st.entered + 1 }
+  gate.cond.notifyAll
+  let mut waiting := true
+  while waiting do
+    waiting ← gate.state.atomically do
+      let st ← get
+      if st.released then
+        pure false
+      else
+        gate.cond.wait gate.state.mutex
+        pure true
+
+private def Gate.release (gate : Gate) : IO Unit := do
+  gate.state.atomically do
+    let st ← get
+    set { st with released := true }
+  gate.cond.notifyAll
+
+private def Gate.waitEntered (gate : Gate) (target : Nat) : IO Unit := do
+  let mut waiting := true
+  while waiting do
+    waiting ← gate.state.atomically do
+      let st ← get
+      if st.entered >= target then
+        pure false
+      else
+        gate.cond.wait gate.state.mutex
+        pure true
+
+private def Gate.enteredCount (gate : Gate) : IO Nat :=
+  gate.state.atomically do pure (← get).entered
+
+private structure WriterState where
+  calls : Nat := 0
+  records : List Otel.LogRecord := []
+
+private def recordingDirectLogger (state : Std.Mutex WriterState) : IO Otel.Logger := do
+  let sink ← Otel.LogSink.create "recording-direct-log" 0 true Otel.SinkDelivery.direct
+    (fun records => do
+      state.atomically do
+        let st ← get
+        set { st with calls := st.calls + 1, records := st.records ++ records }
+      pure (Except.ok () : Except Otel.SinkError Unit))
+    (fun _ => pure ())
+    (Otel.Clock.fixed 0)
+  pure { Otel.Logger.noop with sinks := [sink] }
+
+private def gatedRecordingMeter (state : Std.Mutex RecordingMeterState) (gate : Gate) :
+    Otel.Meter :=
+  { scope := {}
+    counter := fun name _options =>
+      pure ({ record := fun value attributes => do
+        gate.enter
+        state.atomically do
+          let st ← get
+          set { st with counters := st.counters ++
+            [({ name := name, value := value, attributes := attributes } : CounterRecord)] } } :
+        Otel.Counter)
+    upDownCounter := fun _ _ => pure Otel.UpDownCounter.inert
+    gauge := fun _ _ => pure Otel.Gauge.inert
+    histogram := fun _ _ => pure Otel.Histogram.inert }
+
+private def throwingRecordingMeter (canary : String) : Otel.Meter :=
+  { scope := {}
+    counter := fun _name _options => do
+      let counter : Otel.Counter :=
+        { record := fun _value _attributes => do
+            throw (IO.userError canary) }
+      pure counter
+    upDownCounter := fun _ _ => pure Otel.UpDownCounter.inert
+    gauge := fun _ _ => pure Otel.Gauge.inert
+    histogram := fun _ _ => pure Otel.Histogram.inert }
+
+private def throwingTracer (canary : String) : Otel.Tracer :=
+  { isInert := false
+    startSpanImpl := fun _ _ _ _ _ => throw (IO.userError canary) }
+
+private def throwingSpanTracer (canary : String) : Otel.Tracer :=
+  { isInert := false
+    startSpanImpl := fun _ _ _ _ _ =>
+      pure
+        { context :=
+            { traceId := { hi := 9, lo := 9 }, spanId := ⟨9⟩, flags := 1, traceState := "" }
+          isRecording := true
+          recordAttribute := fun _ _ => throw (IO.userError canary)
+          recordAttributes := fun _ => throw (IO.userError canary)
+          recordEvent := fun _ _ => throw (IO.userError canary)
+          recordLink := fun _ _ => throw (IO.userError canary)
+          updateName := fun _ => throw (IO.userError canary)
+          setStatus := fun _ => throw (IO.userError canary)
+          recordException := fun _ _ _ _ => throw (IO.userError canary)
+          endSpan := throw (IO.userError canary) } }
+
+private def throwingLogger (canary : String) : Otel.Logger :=
+  { Otel.Logger.noop with
+      resolve := some ((throw (IO.userError canary)) : IO (Option Otel.LoggerTarget)) }
 
 private def buildObservation (requestedModel : String) (deploymentId : Option String)
     (observedModel : Option String) (usageRole : UsageRole) (outcome : AttemptOutcome)
@@ -1177,6 +1307,559 @@ private def checkTerminalPrivacy : IO Bool := do
     s!"spans={allSpans.length}, logs={allLogs.length}, statusBodies={statusBodiesOk}"
   okRef.get
 
+private def checkQueuePressure : IO Bool := do
+  let okRef ← IO.mkRef true
+  let pass (label : String) : IO Unit :=
+    IO.println s!"PASS queue-pressure: {label}"
+  let fail (label detail : String) : IO Unit := do
+    IO.println s!"FAIL queue-pressure: {label}: {detail}"
+    okRef.set false
+  let expect (label : String) (condition : Bool) (detail : String) : IO Unit := do
+    if condition then pass label else fail label detail
+
+  let config ← makeConfigCapacity 2
+  let capacity := config.queueCapacity
+  let attempts := 6
+  let gate ← newGate
+  let tracerState ← Std.Mutex.new ({} : RecordingState)
+  let logState ← Std.Mutex.new ({} : RecordingLogState)
+  let meterState ← Std.Mutex.new ({} : RecordingMeterState)
+  let logger ← recordingLogger logState
+  let telemetry : Otel.Telemetry :=
+    { tracer := recordingTracer tracerState
+      logger := logger
+      meter := gatedRecordingMeter meterState gate }
+  let adapter ← LlmOtel.Adapter.create config telemetry
+  let hooks := LlmOtel.Adapter.hooks adapter
+  let usage : UsageReport := { availability := .complete, input := .known 1 }
+  let observation :=
+    buildObservation "requested-model" (some "dep-a") none .owner .success usage 1 false 10
+  let driveExchange : IO Bool := do
+    try
+      let ingress ← hooks.ingressStart (ingressFacts .client)
+      let attempt ← hooks.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      hooks.attemptEnd attempt observation
+      hooks.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      pure true
+    catch _ =>
+      pure false
+
+  let firstOk ← driveExchange
+  gate.waitEntered 1
+  let enteredBefore := ← gate.enteredCount
+  let mut hooksOk := firstOk
+  for _ in List.range (attempts - 1) do
+    if !(← driveExchange) then
+      hooksOk := false
+  let statsDuring ← LlmOtel.Adapter.stats adapter
+  let spansDuring ← capturedSpans tracerState
+  let spansDuringOk :=
+    spansDuring.length == attempts * 2
+      && spansDuring.all fun span => span.status.code == .ok
+  expect "while the worker is blocked every hook returns and all ingress/attempt spans end normally"
+    (hooksOk && enteredBefore == 1 && spansDuringOk)
+    s!"hooksOk={hooksOk}, entered={enteredBefore}, spans={spansDuring.length}, spansOk={spansDuringOk}"
+  let duringOk :=
+    statsDuring.accepted == capacity
+      && statsDuring.pendingRecords + statsDuring.inFlightRecords <= capacity
+      && statsDuring.pendingRecords + statsDuring.inFlightRecords == capacity
+      && statsDuring.overflowDrops == attempts - capacity
+      && statsDuring.failedRecords == 0
+      && statsDuring.failedBatches == 0
+      && statsDuring.shutdownDrops == 0
+  expect "queue pressure counts accepted at capacity, overflow drops as attempts minus capacity and no failed records"
+    duringOk s!"stats={reprStr statsDuring}"
+
+  gate.release
+  LlmOtel.Adapter.flush adapter
+  let statsAfterFlush ← LlmOtel.Adapter.stats adapter
+  let logsAfterFlush ← capturedLogs logState
+  let countersAfterFlush ← capturedCounters meterState
+  let flushCallsAfterFlush ← logState.atomically do pure (← get).flushCalls
+  let shutdownCallsAfterFlush ← logState.atomically do pure (← get).shutdownCalls
+  let flushOk :=
+    statsAfterFlush.exportedRecords == capacity
+      && statsAfterFlush.pendingRecords == 0
+      && statsAfterFlush.inFlightRecords == 0
+      && statsAfterFlush.overflowDrops == attempts - capacity
+      && statsAfterFlush.failedRecords == 0
+      && logsAfterFlush.length == capacity
+      && countersAfterFlush.length == capacity
+  expect "flush drains accepted tasks with exportedRecords at capacity and no pending records"
+    flushOk
+    s!"stats={reprStr statsAfterFlush}, logs={logsAfterFlush.length}, counters={countersAfterFlush.length}"
+
+  LlmOtel.Adapter.shutdown adapter
+  let statsShutdown ← LlmOtel.Adapter.stats adapter
+  let flushCallsShutdown ← logState.atomically do pure (← get).flushCalls
+  let shutdownCallsShutdown ← logState.atomically do pure (← get).shutdownCalls
+  expect "adapter shutdown drains and stops one worker without flushing or shutting down telemetry handles"
+    (statsShutdown.stopped && statsShutdown.shutdownRequested
+      && statsShutdown.workerStops == 1
+      && flushCallsAfterFlush == 0 && shutdownCallsAfterFlush == 0
+      && flushCallsShutdown == 0 && shutdownCallsShutdown == 0)
+    s!"stats={reprStr statsShutdown}, flushCalls={flushCallsShutdown}, shutdownCalls={shutdownCallsShutdown}"
+
+  let postShutdownOk ← driveExchange
+  let statsAfterDrop ← LlmOtel.Adapter.stats adapter
+  let spansAfterDrop ← capturedSpans tracerState
+  let dropOk :=
+    postShutdownOk
+      && statsAfterDrop.shutdownDrops == 1
+      && statsAfterDrop.accepted == capacity
+      && statsAfterDrop.exportedRecords == capacity
+      && spansAfterDrop.length == (attempts + 1) * 2
+      && spansAfterDrop.all fun span => span.status.code == .ok
+  expect "an attempt after shutdown returns normally, ends spans and counts a shutdown drop"
+    dropOk
+    s!"hookOk={postShutdownOk}, stats={reprStr statsAfterDrop}, spans={spansAfterDrop.length}"
+
+  LlmOtel.Adapter.shutdown adapter
+  let statsSecondShutdown ← LlmOtel.Adapter.stats adapter
+  expect "a second adapter shutdown is idempotent and stops no second worker"
+    (statsSecondShutdown == statsAfterDrop && statsSecondShutdown.workerStops == 1
+      && statsSecondShutdown.stopped)
+    s!"stats={reprStr statsSecondShutdown}"
+
+  Otel.Logger.log logger .info (Otel.Value.string "direct-after-adapter-shutdown") []
+  let logsAfterDirect ← capturedLogs logState
+  expect "the application-owned logger remains usable after adapter shutdown"
+    (logsAfterDirect.length == capacity + 1)
+    s!"logs={logsAfterDirect.length}"
+
+  let errorCanary := "CANARY_QUEUE_CONSUMER_EXCEPTION"
+  let errorTracerState ← Std.Mutex.new ({} : RecordingState)
+  let errorLogState ← Std.Mutex.new ({} : RecordingLogState)
+  let errorLogger ← recordingLogger errorLogState
+  let errorTelemetry : Otel.Telemetry :=
+    { tracer := recordingTracer errorTracerState
+      logger := errorLogger
+      meter := throwingRecordingMeter errorCanary }
+  let errorAdapter ← LlmOtel.Adapter.create (← makeConfigCapacity 4) errorTelemetry
+  let errorHooks := LlmOtel.Adapter.hooks errorAdapter
+  let errorHookOk ← try
+      let ingress ← errorHooks.ingressStart (ingressFacts .client)
+      let attempt ← errorHooks.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      errorHooks.attemptEnd attempt observation
+      errorHooks.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      pure true
+    catch _ =>
+      pure false
+  LlmOtel.Adapter.flush errorAdapter
+  let errorStats ← LlmOtel.Adapter.stats errorAdapter
+  let errorSpans ← capturedSpans errorTracerState
+  let errorLogs ← capturedLogs errorLogState
+  let errorOk :=
+    errorHookOk
+      && errorStats.accepted == 1
+      && errorStats.failedBatches == 1
+      && errorStats.failedRecords == 1
+      && errorStats.exportedRecords == 0
+      && errorStats.pendingRecords == 0
+      && errorStats.inFlightRecords == 0
+      && errorSpans.length == 2
+      && errorLogs.isEmpty
+  expect "a throwing counter record is contained by the worker with failed batch and record accounting"
+    errorOk
+    s!"hookOk={errorHookOk}, stats={reprStr errorStats}, spans={errorSpans.length}, logs={errorLogs.length}"
+  let errorControlSpan : Otel.SpanData :=
+    { ctx := Otel.SpanContext.invalid
+      name := "control-span"
+      startUnixNano := 0
+      endUnixNano := 0
+      attributes := [("control.attr", Otel.Value.string errorCanary)]
+      status := { code := .error, message := errorCanary } }
+  let errorControlLog : Otel.LogRecord :=
+    { timeUnixNano := 0
+      observedTimeUnixNano := 0
+      severityNumber := 0
+      severityText := "ERROR"
+      body := Otel.Value.string errorCanary
+      attributes := [("control.attr", Otel.Value.string errorCanary)] }
+  expect "the worker exception text is absent from captured spans and logs"
+    (spansContain [errorControlSpan] errorCanary
+      && logsContain [errorControlLog] errorCanary
+      && !spansContain errorSpans errorCanary && !logsContain errorLogs errorCanary)
+    "the worker exception text appeared in an exported record"
+  LlmOtel.Adapter.shutdown errorAdapter
+  okRef.get
+
+private def checkContainment : IO Bool := do
+  let okRef ← IO.mkRef true
+  let pass (label : String) : IO Unit :=
+    IO.println s!"PASS containment: {label}"
+  let fail (label detail : String) : IO Unit := do
+    IO.println s!"FAIL containment: {label}: {detail}"
+    okRef.set false
+  let expect (label : String) (condition : Bool) (detail : String) : IO Unit := do
+    if condition then pass label else fail label detail
+
+  let config ← makeConfig false
+  let configOne ← makeConfigCapacity 1
+  let usage : UsageReport := { availability := .complete, input := .known 1 }
+  let observation :=
+    buildObservation "requested-model" (some "dep-a") none .owner .success usage 1 false 10
+  let tracerCanary := "CANARY_TRACER_EXCEPTION"
+  let spanCanary := "CANARY_SPAN_EXCEPTION"
+  let loggerCanary := "CANARY_LOGGER_EXCEPTION"
+  let meterCanary := "CANARY_METER_EXCEPTION"
+  let canaries := [tracerCanary, spanCanary, loggerCanary, meterCanary]
+
+  -- Throwing tracer start: start hooks return default handles and end hooks return normally.
+  let tracerStateA ← Std.Mutex.new ({} : RecordingState)
+  let logStateA ← Std.Mutex.new ({} : RecordingLogState)
+  let meterStateA ← Std.Mutex.new ({} : RecordingMeterState)
+  let loggerA ← recordingLogger logStateA
+  let adapterA ← LlmOtel.Adapter.create config
+    { tracer := throwingTracer tracerCanary
+      logger := loggerA
+      meter := recordingMeter meterStateA }
+  let hooksA := LlmOtel.Adapter.hooks adapterA
+  let (ingressA, attemptA, hooksAOk) ← try
+      let ingress ← hooksA.ingressStart (ingressFacts .client)
+      let attempt ← hooksA.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      hooksA.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      hooksA.attemptEnd attempt observation
+      pure (ingress, attempt, true)
+    catch _ =>
+      pure (IngressHandle.none, AttemptHandle.none, false)
+  let unknownAOk ← try
+      hooksA.ingressEnd (IngressHandle.ofToken 999999) { outcome := .failed }
+      hooksA.ingressEnd IngressHandle.none { outcome := .failed }
+      hooksA.attemptEnd (AttemptHandle.ofToken 999999) observation
+      hooksA.attemptEnd AttemptHandle.none observation
+      pure true
+    catch _ =>
+      pure false
+  let spansA ← capturedSpans tracerStateA
+  let logsA ← capturedLogs logStateA
+  let countersA ← capturedCounters meterStateA
+  expect "a throwing tracer start returns default handles and end hooks return normally"
+    (hooksAOk && unknownAOk && ingressA == IngressHandle.none
+      && attemptA == AttemptHandle.none && spansA.isEmpty && logsA.isEmpty
+      && countersA.isEmpty)
+    s!"hooksOk={hooksAOk}, unknownOk={unknownAOk}, spans={spansA.length}, logs={logsA.length}, counters={countersA.length}"
+  LlmOtel.Adapter.shutdown adapterA
+
+  -- Throwing span recording/end methods on valid handles: end hooks still return normally.
+  let tracerStateB ← Std.Mutex.new ({} : RecordingState)
+  let logStateB ← Std.Mutex.new ({} : RecordingLogState)
+  let meterStateB ← Std.Mutex.new ({} : RecordingMeterState)
+  let loggerB ← recordingLogger logStateB
+  let adapterB ← LlmOtel.Adapter.create config
+    { tracer := throwingSpanTracer spanCanary
+      logger := loggerB
+      meter := recordingMeter meterStateB }
+  let hooksB := LlmOtel.Adapter.hooks adapterB
+  let (ingressB, attemptB, hooksBOk) ← try
+      let ingress ← hooksB.ingressStart (ingressFacts .client)
+      let attempt ← hooksB.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      hooksB.attemptEnd attempt observation
+      hooksB.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      pure (ingress, attempt, true)
+    catch _ =>
+      pure (IngressHandle.none, AttemptHandle.none, false)
+  LlmOtel.Adapter.flush adapterB
+  let spansB ← capturedSpans tracerStateB
+  let logsB ← capturedLogs logStateB
+  let countersB ← capturedCounters meterStateB
+  expect "valid handle end callbacks contain throwing span recording and end methods"
+    (hooksBOk && IngressHandle.token? ingressB != none
+      && AttemptHandle.token? attemptB != none && spansB.isEmpty
+      && logsB.length == 1 && countersB.length == 1)
+    s!"hooksOk={hooksBOk}, spans={spansB.length}, logs={logsB.length}, counters={countersB.length}"
+  LlmOtel.Adapter.shutdown adapterB
+
+  -- Throwing logger resolver on the worker.
+  let tracerStateC ← Std.Mutex.new ({} : RecordingState)
+  let meterStateC ← Std.Mutex.new ({} : RecordingMeterState)
+  let adapterC ← LlmOtel.Adapter.create config
+    { tracer := recordingTracer tracerStateC
+      logger := throwingLogger loggerCanary
+      meter := recordingMeter meterStateC }
+  let hooksC := LlmOtel.Adapter.hooks adapterC
+  let hooksCOk ← try
+      let ingress ← hooksC.ingressStart (ingressFacts .client)
+      let attempt ← hooksC.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      hooksC.attemptEnd attempt observation
+      hooksC.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      pure true
+    catch _ =>
+      pure false
+  LlmOtel.Adapter.flush adapterC
+  let statsC ← LlmOtel.Adapter.stats adapterC
+  let spansC ← capturedSpans tracerStateC
+  let countersC ← capturedCounters meterStateC
+  let loggerOk :=
+    hooksCOk
+      && statsC.accepted == 1
+      && statsC.failedBatches == 1
+      && statsC.failedRecords == 1
+      && statsC.exportedRecords == 0
+      && spansC.length == 2
+      && countersC.length == 1
+  expect "a throwing logger resolver is contained by the worker with failed batch accounting"
+    loggerOk
+    s!"hookOk={hooksCOk}, stats={reprStr statsC}, spans={spansC.length}, counters={countersC.length}"
+  LlmOtel.Adapter.shutdown adapterC
+
+  -- Throwing meter counter record on the worker.
+  let tracerStateD ← Std.Mutex.new ({} : RecordingState)
+  let logStateD ← Std.Mutex.new ({} : RecordingLogState)
+  let loggerD ← recordingLogger logStateD
+  let adapterD ← LlmOtel.Adapter.create config
+    { tracer := recordingTracer tracerStateD
+      logger := loggerD
+      meter := throwingRecordingMeter meterCanary }
+  let hooksD := LlmOtel.Adapter.hooks adapterD
+  let hooksDOk ← try
+      let ingress ← hooksD.ingressStart (ingressFacts .client)
+      let attempt ← hooksD.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      hooksD.attemptEnd attempt observation
+      hooksD.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      pure true
+    catch _ =>
+      pure false
+  LlmOtel.Adapter.flush adapterD
+  let statsD ← LlmOtel.Adapter.stats adapterD
+  let spansD ← capturedSpans tracerStateD
+  let logsD ← capturedLogs logStateD
+  let meterOk :=
+    hooksDOk
+      && statsD.accepted == 1
+      && statsD.failedBatches == 1
+      && statsD.failedRecords == 1
+      && statsD.exportedRecords == 0
+      && spansD.length == 2
+      && logsD.isEmpty
+  expect "a throwing meter counter record is contained by the worker with failed batch accounting"
+    meterOk
+    s!"hookOk={hooksDOk}, stats={reprStr statsD}, spans={spansD.length}, logs={logsD.length}"
+  LlmOtel.Adapter.shutdown adapterD
+
+  -- Enqueue failure paths: overflow and shutdown drops return normally and end spans.
+  let gateE ← newGate
+  let tracerStateE ← Std.Mutex.new ({} : RecordingState)
+  let logStateE ← Std.Mutex.new ({} : RecordingLogState)
+  let meterStateE ← Std.Mutex.new ({} : RecordingMeterState)
+  let loggerE ← recordingLogger logStateE
+  let adapterE ← LlmOtel.Adapter.create configOne
+    { tracer := recordingTracer tracerStateE
+      logger := loggerE
+      meter := gatedRecordingMeter meterStateE gateE }
+  let hooksE := LlmOtel.Adapter.hooks adapterE
+  let driveE : IO Bool := do
+    try
+      let ingress ← hooksE.ingressStart (ingressFacts .client)
+      let attempt ← hooksE.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      hooksE.attemptEnd attempt observation
+      hooksE.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      pure true
+    catch _ =>
+      pure false
+  let firstEOk ← driveE
+  gateE.waitEntered 1
+  let secondEOk ← driveE
+  let statsE1 ← LlmOtel.Adapter.stats adapterE
+  let spansE1 ← capturedSpans tracerStateE
+  expect "attempt-end hooks return normally on an overflow drop and still end their spans"
+    (firstEOk && secondEOk && statsE1.accepted == 1 && statsE1.overflowDrops == 1
+      && statsE1.failedRecords == 0 && statsE1.shutdownDrops == 0
+      && spansE1.length == 4
+      && spansE1.all fun span => span.status.code == .ok)
+    s!"firstOk={firstEOk}, secondOk={secondEOk}, stats={reprStr statsE1}, spans={spansE1.length}"
+  gateE.release
+  LlmOtel.Adapter.flush adapterE
+  let statsE2 ← LlmOtel.Adapter.stats adapterE
+  expect "flush after overflow drains the one accepted task"
+    (statsE2.exportedRecords == 1 && statsE2.pendingRecords == 0
+      && statsE2.inFlightRecords == 0 && statsE2.failedRecords == 0)
+    s!"stats={reprStr statsE2}"
+  LlmOtel.Adapter.shutdown adapterE
+  let thirdEOk ← driveE
+  let statsE3 ← LlmOtel.Adapter.stats adapterE
+  let spansE ← capturedSpans tracerStateE
+  let logsE ← capturedLogs logStateE
+  let countersE ← capturedCounters meterStateE
+  expect "attempt-end hooks return normally on a shutdown drop and still end their spans"
+    (thirdEOk && statsE3.shutdownDrops == 1 && statsE3.accepted == 1
+      && statsE3.exportedRecords == 1 && spansE.length == 6
+      && spansE.all fun span => span.status.code == .ok)
+    s!"thirdOk={thirdEOk}, stats={reprStr statsE3}, spans={spansE.length}"
+
+  -- A later healthy adapter still emits spans, counters and logs.
+  let healthyRun ← runTerminalExchange config
+    (attemptFacts (some "dep-a") .chatCompletions .stream .owner none)
+    (buildObservation "requested-model" (some "dep-a") none .owner .success usage 1 false 10)
+  expect "a later healthy adapter exchange still emits spans, logs and counters"
+    (healthyRun.spans.length == 2 && healthyRun.logs.length == 1
+      && healthyRun.counters.length == 1 && healthyRun.stats.accepted == 1
+      && healthyRun.stats.exportedRecords == 1)
+    s!"spans={healthyRun.spans.length}, logs={healthyRun.logs.length}, counters={healthyRun.counters.length}, stats={reprStr healthyRun.stats}"
+
+  let allSpans :=
+    spansA ++ spansB ++ spansC ++ spansD ++ spansE ++ healthyRun.spans
+  let allLogs :=
+    logsA ++ logsB ++ logsD ++ logsE ++ healthyRun.logs
+  let allCounters :=
+    countersA ++ countersB ++ countersC ++ countersE ++ healthyRun.counters
+
+  let controlSpan : Otel.SpanData :=
+    { ctx := Otel.SpanContext.invalid
+      name := "control-span"
+      startUnixNano := 0
+      endUnixNano := 0
+      attributes := [("control.attr", Otel.Value.string tracerCanary)]
+      status := { code := .error, message := spanCanary } }
+  let controlLog : Otel.LogRecord :=
+    { timeUnixNano := 0
+      observedTimeUnixNano := 0
+      severityNumber := 0
+      severityText := "INFO"
+      body := Otel.Value.string loggerCanary
+      attributes := [("control.attr", Otel.Value.string meterCanary)] }
+  let controlCounter : CounterRecord :=
+    { name := "control.counter"
+      value := .int 1
+      attributes := [("control.attr", Otel.Value.string loggerCanary)] }
+  expect "the exception-text detector finds each canary in span, status, log, attribute and counter controls"
+    (spansContain [controlSpan] tracerCanary && spansContain [controlSpan] spanCanary
+      && logsContain [controlLog] loggerCanary && logsContain [controlLog] meterCanary
+      && countersContain [controlCounter] loggerCanary)
+    "a synthetic exception-text control was not detected"
+
+  let allCanariesAbsent :=
+    canaries.all fun canary =>
+      !spansContain allSpans canary
+        && !logsContain allLogs canary
+        && !countersContain allCounters canary
+  expect "no exception text from throwing tracer, span, logger or meter appears in any captured record"
+    allCanariesAbsent
+    s!"present={canaries.filter fun canary =>
+      spansContain allSpans canary || logsContain allLogs canary
+        || countersContain allCounters canary}"
+  okRef.get
+
+private def stripUrlSchemes (text : String) : String :=
+  ((text.toLower.replace "https://" "").replace "http://" "")
+
+private def dependencyTextForbidden (tokens : List String) (text : String) : Bool :=
+  let normalized := stripUrlSchemes text
+  tokens.any fun token => containsCanary normalized token
+
+private def checkInferencePath : IO Bool := do
+  let okRef ← IO.mkRef true
+  let pass (label : String) : IO Unit :=
+    IO.println s!"PASS inference-path: {label}"
+  let fail (label detail : String) : IO Unit := do
+    IO.println s!"FAIL inference-path: {label}: {detail}"
+    okRef.set false
+  let expect (label : String) (condition : Bool) (detail : String) : IO Unit := do
+    if condition then pass label else fail label detail
+
+  let config ← makeConfig false
+  let gate ← newGate
+  let tracerState ← Std.Mutex.new ({} : RecordingState)
+  let meterState ← Std.Mutex.new ({} : RecordingMeterState)
+  let writerState ← Std.Mutex.new ({} : WriterState)
+  let logger ← recordingDirectLogger writerState
+  let adapter ← LlmOtel.Adapter.create config
+    { tracer := recordingTracer tracerState
+      logger := logger
+      meter := gatedRecordingMeter meterState gate }
+  let hooks := LlmOtel.Adapter.hooks adapter
+  let usage : UsageReport := { availability := .complete, input := .known 7 }
+  let observation :=
+    buildObservation "requested-model" (some "dep-a") none .owner .success usage 2 false 90
+  let hooksOk ← try
+      let ingress ← hooks.ingressStart (ingressFacts .client)
+      let attempt ← hooks.attemptStart
+        (attemptFacts (some "dep-a") .chatCompletions .stream .owner (some ingress))
+      hooks.attemptEnd attempt observation
+      hooks.ingressEnd ingress { outcome := .completed, mode := some .stream }
+      pure true
+    catch _ =>
+      pure false
+  gate.waitEntered 1
+  let gateEntered ← gate.enteredCount
+  let writerCallsBlocked ← writerState.atomically do pure (← get).calls
+  let spansBlocked ← capturedSpans tracerState
+  expect "inference hooks complete and no collector or sink writer is entered while the worker is blocked"
+    (hooksOk && gateEntered == 1 && writerCallsBlocked == 0
+      && spansBlocked.length == 2
+      && spansBlocked.all fun span => span.status.code == .ok)
+    s!"hooksOk={hooksOk}, gateEntered={gateEntered}, writerCalls={writerCallsBlocked}, spans={spansBlocked.length}"
+  gate.release
+  LlmOtel.Adapter.flush adapter
+  let writerCallsAfter ← writerState.atomically do pure (← get).calls
+  let writerRecords ← writerState.atomically do pure (← get).records
+  let countersAfter ← capturedCounters meterState
+  let statsAfter ← LlmOtel.Adapter.stats adapter
+  let writerLogOk :=
+    match writerRecords with
+    | [record] => logBodyString record == some LlmOtel.terminalLogBody
+    | _ => false
+  expect "after release and flush the worker writes exactly one log record through the sink writer"
+    (writerCallsAfter == 1 && writerLogOk && countersAfter.length == 1
+      && statsAfter.accepted == 1 && statsAfter.exportedRecords == 1
+      && statsAfter.failedRecords == 0)
+    s!"writerCalls={writerCallsAfter}, logOk={writerLogOk}, counters={countersAfter.length}, stats={reprStr statsAfter}"
+
+  let lakefilePath ← do
+    if ← System.FilePath.pathExists "lakefile.lean" then
+      pure "lakefile.lean"
+    else
+      pure "packages/otel-leanin/lakefile.lean"
+  let manifestPath ← do
+    if ← System.FilePath.pathExists "lake-manifest.json" then
+      pure "lake-manifest.json"
+    else
+      pure "packages/otel-leanin/lake-manifest.json"
+  let lakefileText ← IO.FS.readFile lakefilePath
+  let manifestText ← IO.FS.readFile manifestPath
+  let forbiddenTokens := ["exporter", "collector", "http", "otlp", "grpc", "curl"]
+  let requireLines :=
+    (lakefileText.splitOn "\n").filter fun line =>
+      (line.trimAscii.toString).startsWith "require "
+  let extractRequireName (line : String) : Option String :=
+    let tokens := ((line.trimAscii.toString).splitOn " ").filter fun token => token != ""
+    match tokens with
+    | "require" :: name :: _ =>
+        some (((name.replace "«" "").replace "»" ""))
+    | _ => none
+  let requireNames := requireLines.filterMap extractRequireName
+  let allowedRequireNames := ["leanin-llm", "leanin-otel-api", "leanin"]
+  let requireSetOk :=
+    requireNames.length == 3
+      && allowedRequireNames.all fun name => requireNames.contains name
+  let lakefileDependencyText := String.intercalate "\n" requireLines
+  let forbiddenAbsent :=
+    !dependencyTextForbidden forbiddenTokens lakefileDependencyText
+      && !dependencyTextForbidden forbiddenTokens manifestText
+  expect "the package lakefile and manifest dependency set contains no exporter, collector or HTTP package"
+    (requireSetOk && forbiddenAbsent)
+    s!"requireNames={reprStr requireNames}, forbiddenAbsent={forbiddenAbsent}"
+
+  let positiveDependencyText :=
+    "require http from \"https://example.invalid/collector-exporter\""
+  let negativeDependencyText :=
+    "require «leanin-otel-api» from git \"https://github.com/scidonia/leanin-otel.git\"@\"v0.4.0\" / \"packages/api\""
+  let dependencyDetectorOk :=
+    dependencyTextForbidden forbiddenTokens positiveDependencyText
+      && !dependencyTextForbidden forbiddenTokens negativeDependencyText
+  expect "the dependency token detector fires on an HTTP/exporter package and not on the pinned OTel API requirement"
+    dependencyDetectorOk
+    s!"positive={dependencyTextForbidden forbiddenTokens positiveDependencyText}, negative={dependencyTextForbidden forbiddenTokens negativeDependencyText}"
+  LlmOtel.Adapter.shutdown adapter
+  okRef.get
+
 private def runScenario (scenario : String) : IO Bool := do
   match scenario with
   | "config" => checkConfig
@@ -1186,13 +1869,17 @@ private def runScenario (scenario : String) : IO Bool := do
   | "terminal-labels" => checkTerminalLabels
   | "terminal-privacy" => checkTerminalPrivacy
   | "terminal-truncation" => checkTerminalTruncation
+  | "queue-pressure" => checkQueuePressure
+  | "containment" => checkContainment
+  | "inference-path" => checkInferencePath
   | _ =>
       IO.println s!"FAIL {scenario}: unknown scenario"
       pure false
 
 private def allScenarios : List String :=
   ["config", "spans", "http-spans", "terminal-usage", "terminal-labels",
-    "terminal-privacy", "terminal-truncation"]
+    "terminal-privacy", "terminal-truncation", "queue-pressure", "containment",
+    "inference-path"]
 
 unsafe def main (args : List String) : IO UInt32 := do
   let _ := surfaceControl

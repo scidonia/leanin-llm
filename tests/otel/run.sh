@@ -15,6 +15,12 @@
 #   terminal-labels   run the configured model-label and raw-model omission scenario
 #   terminal-privacy  run the privacy canary absence and affirmative-control scenario
 #   terminal-truncation  run the truncation and limit-breach terminal-facts scenario
+#   queue-pressure    run the bounded queue capacity overflow, shutdown drop, flush, idempotent
+#                     shutdown and contained worker-error accounting scenario
+#   containment       run the throwing tracer, span, logger, meter and enqueue-drop containment
+#                     scenario
+#   inference-path    run the no sink-writer-on-inference-path and no exporter/collector/HTTP
+#                     dependency scenario
 #   closure     build the package targets by name, run `otel-import-closure-check`, and run the
 #               existing client and gateway closure checks for core/client/gateway isolation.
 set -euo pipefail
@@ -30,7 +36,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-all_scenarios=(config spans http-spans terminal-usage terminal-labels terminal-privacy terminal-truncation closure)
+all_scenarios=(config spans http-spans terminal-usage terminal-labels terminal-privacy terminal-truncation queue-pressure containment inference-path closure)
 if [[ $# -eq 0 ]]; then
   scenarios=("${all_scenarios[@]}")
 else
@@ -41,7 +47,7 @@ needs_check=no
 needs_closure=no
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
-    config|spans|http-spans|terminal-usage|terminal-labels|terminal-privacy|terminal-truncation) needs_check=yes ;;
+    config|spans|http-spans|terminal-usage|terminal-labels|terminal-privacy|terminal-truncation|queue-pressure|containment|inference-path) needs_check=yes ;;
     closure) needs_closure=yes ;;
     *)
       printf 'FAIL %s: unknown scenario\n' "$scenario" >&2
@@ -60,7 +66,7 @@ fi
 
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
-    config|spans|http-spans|terminal-usage|terminal-labels|terminal-privacy|terminal-truncation)
+    config|spans|http-spans|terminal-usage|terminal-labels|terminal-privacy|terminal-truncation|queue-pressure|containment|inference-path)
       if ! (cd "$pkg_dir" && lake exe otel-check "$scenario") >"$tmp_dir/$scenario.out" 2>"$tmp_dir/$scenario.err"; then
         cat "$tmp_dir/$scenario.out" || true
         cat "$tmp_dir/$scenario.err" >&2 || true
