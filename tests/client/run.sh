@@ -5,9 +5,11 @@
 #   nix develop "path:$PWD" -c bash tests/client/run.sh [scenario ...]
 #
 # With no arguments it runs every scenario plus the compiler-resolved import closure check.
-# Scenarios: finite, stream-pair, tls-trusted, api-version, tls-unknown-ca, tls-wrong-host,
-# cancel-opening, cancel-pending-head, early-scope-exit, deadline-race, one-post, cleanup-once,
-# credential-refusal, finite-limit, refused-admission, closure.
+# Scenarios: finite, finite-no-usage, finite-tool-call-no-text, finite-error-object,
+# finite-malformed-empty, finite-malformed-invalid, finite-non-200-error, stream-pair, tls-trusted,
+# api-version, tls-unknown-ca, tls-wrong-host, cancel-opening, cancel-pending-head,
+# early-scope-exit, deadline-race, one-post, cleanup-once, credential-refusal, finite-limit,
+# refused-admission, closure.
 set -euo pipefail
 export LC_ALL=C
 
@@ -28,7 +30,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-all_scenarios=(finite stream-pair tls-trusted api-version tls-unknown-ca tls-wrong-host
+all_scenarios=(finite finite-no-usage finite-tool-call-no-text finite-error-object
+  finite-malformed-empty finite-malformed-invalid finite-non-200-error
+  stream-pair tls-trusted api-version tls-unknown-ca tls-wrong-host
   cancel-opening cancel-pending-head early-scope-exit deadline-race one-post cleanup-once
   credential-refusal finite-limit refused-admission closure)
 if [[ $# -eq 0 ]]; then
@@ -41,7 +45,9 @@ needs_check=no
 needs_closure=no
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
-    finite|stream-pair|tls-trusted|api-version|tls-unknown-ca|tls-wrong-host|cancel-opening|\
+    finite|finite-no-usage|finite-tool-call-no-text|finite-error-object|\
+      finite-malformed-empty|finite-malformed-invalid|finite-non-200-error|\
+      stream-pair|tls-trusted|api-version|tls-unknown-ca|tls-wrong-host|cancel-opening|\
       cancel-pending-head|early-scope-exit|deadline-race|one-post|cleanup-once|\
       credential-refusal|finite-limit|refused-admission) needs_check=yes ;;
     closure) needs_closure=yes ;;
@@ -129,6 +135,38 @@ check_request() {
   if ! cmp -s "$sync/request-${number}.body" "$fixture"; then
     failures+=("request_${number}_body differs from $fixture")
   fi
+}
+
+check_finite_classification() {
+  local report="$1" sync="$2" port="$3" status="$4" outcome="$5" model="$6" fixture="$7"
+  local marker="$8"
+  check_eq "$report" "head_status" "$status"
+  check_eq "$report" "body_match" "true"
+  check_eq "$report" "observation_outcome" "$outcome"
+  check_eq "$report" "usage_availability" "unknown"
+  check_eq "$report" "usage_input" "missing"
+  check_eq "$report" "usage_output" "missing"
+  check_eq "$report" "usage_total" "missing"
+  check_eq "$report" "usage_cache_read" "missing"
+  check_eq "$report" "usage_reasoning" "missing"
+  check_eq "$report" "observed_model" "$model"
+  check_eq "$report" "sse_events" "0"
+  check_eq "$report" "trailing_usage" "false"
+  check_eq "$report" "response_bytes" "$(stat -c%s "$fixture")"
+  check_eq "$report" "terminal_observations" "1"
+  check_eq "$report" "result_calls" "2"
+  check_eq "$report" "cleanup_count" "1"
+  check_eq "$report" "credential_lookup_count" "1"
+  check_eq "$report" "request_count" "1"
+  check_eq "$report" "tls_handshake_failures" "0"
+  if [[ -n "$marker" ]]; then
+    check_eq "$report" "error_text_${marker}_absent" "true"
+    check_eq "$report" "control_${marker}_detector" "true"
+    check_eq "$report" "prose_markers_absent" "true"
+    check_eq "$report" "prose_marker_controls" "true"
+  fi
+  check_request "$report" "$sync" "$port" 1 "application/json" \
+    "$fixtures_dir/requests/finite.json"
 }
 
 wait_stub() {
@@ -233,6 +271,31 @@ run_scenario() {
       check_eq "$report" "tls_handshake_failures" "0"
       check_request "$report" "$sync" "$port" 1 "application/json" \
         "$fixtures_dir/requests/finite.json"
+      ;;
+    finite-no-usage)
+      check_finite_classification "$report" "$sync" "$port" "200" "success" \
+        "deepseek-chat" "$fixtures_dir/responses/finite_no_usage.json" "response_marker"
+      ;;
+    finite-tool-call-no-text)
+      check_finite_classification "$report" "$sync" "$port" "200" "success" \
+        "deepseek-chat" "$fixtures_dir/responses/finite_tool_call.json" "response_marker"
+      ;;
+    finite-error-object)
+      check_finite_classification "$report" "$sync" "$port" "200" \
+        "providerError:none:synthetic_finite_error" "none" \
+        "$fixtures_dir/responses/finite_error_object.json" "provider_message"
+      ;;
+    finite-malformed-empty)
+      check_finite_classification "$report" "$sync" "$port" "200" "malformedStream" \
+        "none" "$fixtures_dir/responses/finite_empty_object.json" ""
+      ;;
+    finite-malformed-invalid)
+      check_finite_classification "$report" "$sync" "$port" "200" "malformedStream" \
+        "none" "$fixtures_dir/responses/finite_invalid.json" ""
+      ;;
+    finite-non-200-error)
+      check_finite_classification "$report" "$sync" "$port" "503" "providerError:503" \
+        "none" "$fixtures_dir/responses/finite_error_object.json" "provider_message"
       ;;
     stream-pair)
       check_eq "$report" "first_finite_outcome" "success"

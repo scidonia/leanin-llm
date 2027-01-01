@@ -20,6 +20,16 @@ const fixturesDir = path.join(import.meta.dir, "fixtures");
 const finiteResponse = fs.readFileSync(path.join(fixturesDir, "responses", "finite.json"));
 const streamResponse = fs.readFileSync(path.join(fixturesDir, "responses", "stream_usage.sse"));
 const errorResponse = fs.readFileSync(path.join(fixturesDir, "responses", "error.json"));
+const finiteNoUsageResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_no_usage.json"));
+const finiteToolCallResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_tool_call.json"));
+const finiteErrorObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_error_object.json"));
+const finiteEmptyObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_empty_object.json"));
+const finiteInvalidResponse =
+  fs.readFileSync(path.join(fixturesDir, "responses", "finite_invalid.json"));
 
 const state = {
   scenario,
@@ -199,6 +209,30 @@ function handleRequest(socket, request) {
     } else {
       sendStream(socket).catch(() => socket.destroy());
     }
+    return;
+  }
+  if (scenario === "finite-no-usage") {
+    sendSimple(socket, 200, "application/json", finiteNoUsageResponse);
+    return;
+  }
+  if (scenario === "finite-tool-call-no-text") {
+    sendSimple(socket, 200, "application/json", finiteToolCallResponse);
+    return;
+  }
+  if (scenario === "finite-error-object") {
+    sendSimple(socket, 200, "application/json", finiteErrorObjectResponse);
+    return;
+  }
+  if (scenario === "finite-malformed-empty") {
+    sendSimple(socket, 200, "application/json", finiteEmptyObjectResponse);
+    return;
+  }
+  if (scenario === "finite-malformed-invalid") {
+    sendSimple(socket, 200, "application/json", finiteInvalidResponse);
+    return;
+  }
+  if (scenario === "finite-non-200-error") {
+    sendSimple(socket, 503, "application/json", finiteErrorObjectResponse);
     return;
   }
   if (scenario === "one-post") {

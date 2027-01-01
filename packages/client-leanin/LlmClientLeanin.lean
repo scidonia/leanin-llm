@@ -8,7 +8,6 @@ import LeanIn.Runtime.Clock
 import LlmClientLeanin.Error
 import LlmClientLeanin.Config
 import LlmClientLeanin.Wire
-import LlmClientLeanin.FiniteObserve
 import LlmClientLeanin.Exchange
 import LlmClientLeanin.Client
 
@@ -20,6 +19,6 @@ A direct LeanIn client for DeepSeek finite and streaming exchanges, carried over
 
 The public vocabulary is re-exported here: `CredentialError`, `ExchangeError`, `ResponseHead`,
 `ExchangeOptions`, `FiniteResult`, `ClientConfig`, `Client`, `ExchangeHandle`, `Wire`,
-`FiniteObserve`, and the `Client.openExchange`/`runFinite`/`withExchange` and
+and the `Client.openExchange`/`runFinite`/`withExchange` and
 `ExchangeHandle.head`/`next`/`cancel`/`result`/`cleanupCount` entry points.
 -/

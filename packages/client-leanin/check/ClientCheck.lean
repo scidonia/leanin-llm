@@ -158,6 +158,11 @@ structure CheckInput where
   finiteResponse : ByteArray
   streamResponse : ByteArray
   errorResponse : ByteArray
+  finiteNoUsageResponse : ByteArray
+  finiteToolCallResponse : ByteArray
+  finiteErrorObjectResponse : ByteArray
+  finiteEmptyObjectResponse : ByteArray
+  finiteInvalidResponse : ByteArray
   lookups : IO.Ref Nat
 
 def baseMarkerEntries (port : Nat) (input : CheckInput) :
@@ -297,6 +302,108 @@ def runFiniteScenario (client : Client 256) (input : CheckInput)
       quiet failures "terminal_observations=1" (distinctObservations first second == 1)
       quiet failures "cleanup_count=1" (cleanup == 1)
       quiet failures "credential_lookup_count=1" ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
+
+def finiteClassificationBody (input : CheckInput) : ByteArray :=
+  match input.scenario with
+  | "finite-no-usage" => input.finiteNoUsageResponse
+  | "finite-tool-call-no-text" => input.finiteToolCallResponse
+  | "finite-error-object" => input.finiteErrorObjectResponse
+  | "finite-malformed-empty" => input.finiteEmptyObjectResponse
+  | "finite-malformed-invalid" => input.finiteInvalidResponse
+  | "finite-non-200-error" => input.finiteErrorObjectResponse
+  | _ => input.finiteResponse
+
+def finiteClassificationExpectedOutcome (scenario : String) : String :=
+  match scenario with
+  | "finite-no-usage" => "success"
+  | "finite-tool-call-no-text" => "success"
+  | "finite-error-object" => "providerError:none:synthetic_finite_error"
+  | "finite-malformed-empty" => "malformedStream"
+  | "finite-malformed-invalid" => "malformedStream"
+  | "finite-non-200-error" => "providerError:503"
+  | _ => "success"
+
+def finiteClassificationExpectedStatus (scenario : String) : Nat :=
+  if scenario == "finite-non-200-error" then 503 else 200
+
+def finiteClassificationExpectedModel (scenario : String) : Option String :=
+  match scenario with
+  | "finite-no-usage" | "finite-tool-call-no-text" => some "deepseek-chat"
+  | _ => none
+
+def finiteClassificationMarker? (scenario : String) : Option (String × String) :=
+  match scenario with
+  | "finite-no-usage" =>
+      some ("response_marker", "Synthetic finite no-usage answer.")
+  | "finite-tool-call-no-text" =>
+      some ("response_marker", "call_synthetic_finite_1")
+  | "finite-error-object" | "finite-non-200-error" =>
+      some ("provider_message", "Synthetic finite provider error prose.")
+  | _ => none
+
+def runFiniteClassificationScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let expectedBody := finiteClassificationBody input
+  let expectedOutcome := finiteClassificationExpectedOutcome input.scenario
+  let expectedStatus := finiteClassificationExpectedStatus input.scenario
+  let expectedModel := finiteClassificationExpectedModel input.scenario
+  match ← inspect client (requestInput input.finiteRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"{input.scenario} exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == expectedBody))
+      emit "observation_outcome" (outcomeText first.outcome)
+      emit "usage_availability" (availabilityText first.usage.availability)
+      emit "usage_input" (countText first.usage.input)
+      emit "usage_output" (countText first.usage.output)
+      emit "usage_total" (countText first.usage.totalReported)
+      emit "usage_cache_read" (countText first.usage.cacheRead)
+      emit "usage_reasoning" (countText first.usage.reasoning)
+      emit "observed_model" (observationModel first)
+      emit "sse_events" (toString first.sseEvents)
+      emit "trailing_usage" (toString first.trailingUsage)
+      emit "response_bytes" (toString first.responseBytes)
+      emit "terminal_observations" (toString (distinctObservations first second))
+      emit "result_calls" "2"
+      emit "cleanup_count" (toString cleanup)
+      emit "credential_lookup_count" (toString (← LeanIn.Task.Async.ofIO input.lookups.get))
+      quiet failures s!"{input.scenario} head_status={expectedStatus}"
+        (head.status == expectedStatus)
+      quiet failures s!"{input.scenario} body_match" (body == expectedBody)
+      quiet failures s!"{input.scenario} observation_outcome={expectedOutcome}"
+        (outcomeText first.outcome == expectedOutcome)
+      quiet failures s!"{input.scenario} usage_availability=unknown"
+        (first.usage.availability == .unknown)
+      quiet failures s!"{input.scenario} usage input missing"
+        (first.usage.input == .missing)
+      quiet failures s!"{input.scenario} usage output missing"
+        (first.usage.output == .missing)
+      quiet failures s!"{input.scenario} usage total missing"
+        (first.usage.totalReported == .missing)
+      quiet failures s!"{input.scenario} usage cacheRead missing"
+        (first.usage.cacheRead == .missing)
+      quiet failures s!"{input.scenario} usage reasoning missing"
+        (first.usage.reasoning == .missing)
+      quiet failures s!"{input.scenario} observed_model"
+        (first.observedModel == expectedModel)
+      quiet failures s!"{input.scenario} sse_events=0" (first.sseEvents == 0)
+      quiet failures s!"{input.scenario} trailing_usage=false" (!first.trailingUsage)
+      quiet failures s!"{input.scenario} response_bytes=body.size"
+        (first.responseBytes == expectedBody.size)
+      quiet failures s!"{input.scenario} terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures s!"{input.scenario} cleanup_count=1" (cleanup == 1)
+      quiet failures s!"{input.scenario} credential_lookup_count=1"
+        ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
+      match finiteClassificationMarker? input.scenario with
+      | some (label, marker) =>
+          let raw := (String.fromUTF8? expectedBody).getD ""
+          let rendered :=
+            outcomeText first.outcome ++ "\n" ++ reprStr first ++ "\n" ++ reprStr second
+          emitMarkerChecks failures rendered [(label, marker, raw)]
+      | none => pure ()
 
 def runStreamPairScenario (client : Client 256) (input : CheckInput)
     (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
@@ -880,6 +987,9 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         emit "scenario" input.scenario
         match input.scenario with
         | "finite" => Scenario.runFiniteScenario client input failures
+        | "finite-no-usage" | "finite-tool-call-no-text" | "finite-error-object" |
+            "finite-malformed-empty" | "finite-malformed-invalid" | "finite-non-200-error" =>
+            Scenario.runFiniteClassificationScenario client input failures
         | "stream-pair" => Scenario.runStreamPairScenario client input failures
         | "tls-trusted" => Scenario.runTrustedOrApiVersionScenario client input failures
         | "api-version" => Scenario.runTrustedOrApiVersionScenario client input failures
@@ -925,6 +1035,16 @@ def main (args : List String) : IO UInt32 := do
             let streamRequest ← readBytes (fixturesDir ++ "/requests/stream.json")
             let streamResponse ← readBytes (fixturesDir ++ "/responses/stream_usage.sse")
             let errorResponse ← readBytes (fixturesDir ++ "/responses/error.json")
+            let finiteNoUsageResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_no_usage.json")
+            let finiteToolCallResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_tool_call.json")
+            let finiteErrorObjectResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_error_object.json")
+            let finiteEmptyObjectResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_empty_object.json")
+            let finiteInvalidResponse ← readBytes
+              (fixturesDir ++ "/responses/finite_invalid.json")
             let lookups ← IO.mkRef (0 : Nat)
             runScenario {
               scenario := scenario
@@ -937,6 +1057,11 @@ def main (args : List String) : IO UInt32 := do
               finiteResponse := finiteResponse
               streamResponse := streamResponse
               errorResponse := errorResponse
+              finiteNoUsageResponse := finiteNoUsageResponse
+              finiteToolCallResponse := finiteToolCallResponse
+              finiteErrorObjectResponse := finiteErrorObjectResponse
+              finiteEmptyObjectResponse := finiteEmptyObjectResponse
+              finiteInvalidResponse := finiteInvalidResponse
               lookups := lookups }
           catch error =>
             IO.eprintln s!"fixture read failed: {error}"
