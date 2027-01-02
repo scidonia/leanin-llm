@@ -1,5 +1,5 @@
 /-
-  Behavior check for the loopback DeepSeek gateway route (`gateway-check`).
+  Behavior check for the loopback DeepSeek and OpenAI Chat gateway routes (`gateway-check`).
 
   The executable starts the public `LlmGatewayLeanin.Route.start` route on `127.0.0.1:0`
   against a scripted loopback HTTPS upstream stub (started by `tests/gateway/run.sh` with

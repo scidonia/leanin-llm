@@ -11,10 +11,11 @@ import LlmGatewayLeanin.Headers
 /-!
 # `LlmGatewayLeanin.Policy`
 
-Pure gateway decisions over the parsed request head and the buffered native body: route identity,
-ingress header policy, static bearer authentication, core admission and explicit deployment
-planning. No function here reads a body byte, resolves a provider credential or performs an
-exchange; every refusal is a closed gateway error with no payload, URL, header value or secret.
+Pure gateway decisions over the parsed request head and the buffered native body: route identity
+and provider selection, ingress header policy, static bearer authentication, provider-dispatched
+core admission and explicit deployment planning. No function here reads a body byte, resolves a
+provider credential or performs an exchange; every refusal is a closed gateway error with no
+payload, URL, header value or secret.
 -/
 
 namespace LlmGatewayLeanin
@@ -37,9 +38,9 @@ def verifyBearer (bearer : StaticBearer) (headers : Array Http.Header) :
       else throw .unauthorized
   | _ => throw .unauthorized
 
-/-- Check the route boundary in order: HTTP/1.1, `POST`, exact target, ingress headers and
-Content-Type, then the static bearer. This runs before any body pull and returns the provider
-selected by the exact ingress target. -/
+/-- Check the route boundary in order: HTTP/1.1, `POST`, exact target of the DeepSeek or OpenAI
+Chat Completions ingress route, ingress headers and Content-Type, then the static bearer. This
+runs before any body pull and returns the provider selected by the exact ingress target. -/
 def checkHead (config : GatewayConfig) (head : Http.H1.RequestHead) :
     Except GatewayError Llm.Deployment.ProviderId := do
   if head.version != Http.Version.http11 then

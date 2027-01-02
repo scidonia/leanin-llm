@@ -18,9 +18,9 @@ import LlmGatewayLeanin.Handoff
 
 The bounded exchange runner over the direct LeanIn client. It owns one dedicated carrier
 executor, a bounded FIFO permit pool (`maxInFlight`), one `LlmClientLeanin.Client` built from the
-immutable deployment registry, gateway request limits and credential lookup, and the per-exchange
-handoff owner. A permit is reserved before a job is submitted; a full or stopped runner refuses
-before any credential lookup or provider call.
+immutable deployment registry, gateway request limits and the provider-selected DeepSeek and
+OpenAI credential lookups, and the per-exchange handoff owner. A permit is reserved before a job
+is submitted; a full or stopped runner refuses before any credential lookup or provider call.
 
 The finite path opens exactly one client exchange under the absolute exchange deadline, awaits its
 head, drains the bounded body and reads its single terminal observation, then publishes its single
@@ -41,8 +41,9 @@ exposed separately on the record's `observation`. Exchange failures map to the c
 gateway rows: credential-store failures to `provider_credential_failed`, deadlines to
 `upstream_deadline_exceeded`, and every other failure to `upstream_failed`. A finite provider error
 at a safe 4xx/5xx status other than 401/403 preserves only that status and a bounded safe
-provider code-or-type, upstream 401/403 map to the gateway-side `upstream_credential_failed` row,
-and every other non-success finite outcome stays `upstream_failed`.
+provider code-or-type extracted through the planned or observed provider's classification,
+upstream 401/403 map to the gateway-side `upstream_credential_failed` row, and every other
+non-success finite outcome stays `upstream_failed`.
 -/
 
 namespace LlmGatewayLeanin

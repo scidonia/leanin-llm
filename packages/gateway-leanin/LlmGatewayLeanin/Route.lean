@@ -19,10 +19,13 @@ import LlmGatewayLeanin.Exchange
 /-!
 # `LlmGatewayLeanin.Route`
 
-The pinned loopback HTTP/1.1 route `POST /deepseek/v1/chat/completions`. The handler checks the
-HTTP version, method, exact target, ingress headers and static bearer before pulling any body
-byte; it then accumulates the body within the configured bound, admits and plans the native
-request through the pure core, and serves the planned mode.
+The pinned loopback HTTP/1.1 routes `POST /deepseek/v1/chat/completions` and
+`POST /openai/v1/chat/completions`, each selecting its provider from the exact ingress target.
+The handler checks the HTTP version, method, exact target, ingress headers and static bearer
+before pulling any body byte; it then accumulates the body within the configured bound, admits
+and plans the native request through provider-dispatched core admission and planning, and serves
+the planned mode. Non-200 provider status errors extract a bounded safe code-or-type through the
+DeepSeek or OpenAI classification selected by the planned or observed provider.
 
 A finite plan performs one bounded finite exchange through the direct client and returns a finite
 response plan. A streaming plan starts its absolute exchange budget before permit queueing,

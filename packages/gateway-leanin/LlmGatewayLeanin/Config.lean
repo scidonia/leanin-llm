@@ -12,9 +12,13 @@ import LlmGatewayLeanin.Delivery
 # `LlmGatewayLeanin.Config`
 
 The immutable gateway configuration: the static ingress bearer verifier, the validated deployment
-registry, the request and exchange bounds, and the provider credential lookup. Duplicate
-deployment keys are refused at construction by the core registry, before any route is started.
-The bearer secret is held in an opaque value and never projected into a `Repr`, error or response.
+registry, the request and exchange bounds, and the provider-selected credential lookups. The
+route constants name the DeepSeek and OpenAI Chat Completions ingress paths; each provider
+resolves its credential only from its own store (`credentialStore` for DeepSeek, defaulted
+`openAICredentialStore` for OpenAI), and a refusing or throwing store maps to a closed refusal.
+Duplicate deployment keys are refused at construction by the core registry, before any route is
+started. The bearer secret is held in an opaque value and never projected into a `Repr`, error or
+response.
 -/
 
 namespace LlmGatewayLeanin
@@ -72,8 +76,8 @@ def verifyHeaderValue (bearer : StaticBearer) (headerValue : String) : Bool :=
 
 end StaticBearer
 
-/-- The immutable gateway configuration. Every field is a pure value except the provider
-credential lookup function, which runs only at exchange dispatch. -/
+/-- The immutable gateway configuration. Every field is a pure value except the provider-selected
+credential lookup functions, which run only at exchange dispatch. -/
 structure GatewayConfig where
   /-- The validated deployment registry; built once and immutable for the server's lifetime. -/
   deployments : Llm.Deployment.DeploymentRegistry
@@ -89,8 +93,8 @@ structure GatewayConfig where
   exchangeDeadlineMs : Nat := 30000
   /-- Per-read deadline for connection reads, in milliseconds. -/
   readDeadlineMs : Nat := 30000
-  /-- The provider credential lookup, consulted only at dispatch after authentication, admission,
-  deployment selection and permit reservation. -/
+  /-- The DeepSeek provider credential lookup, consulted only at dispatch after authentication,
+  admission, deployment selection and permit reservation. -/
   credentialStore : Llm.Deployment.CredentialRef →
     IO (Except LlmClientLeanin.CredentialError Llm.DeepSeek.Credential)
   /-- The caller's runtime hooks. -/
