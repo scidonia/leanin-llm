@@ -1,11 +1,12 @@
 import Llm.Anthropic.Inspect
+import Llm.Anthropic.Plan
 import Llm.Request
 
 /-!
 # `Llm.Anthropic`
 
-The Anthropic provider entry point: request inspection and admission. Provider planning, finite
-classification and observation are added alongside as their modules land.
+The Anthropic provider entry point: request inspection, admission and exchange planning. Provider
+finite classification and observation are added alongside as their modules land.
 -/
 
 namespace Llm.Anthropic

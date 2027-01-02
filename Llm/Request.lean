@@ -248,43 +248,82 @@ private def isAuthorizationHeaderValue (value : String) : Bool :=
 /-- Build a fresh opaque provider-prepared upstream request for a planned exchange. The request
 uses method `POST`, the plan's canonical origin, the provider-owned path by provider and
 operation (`/chat/completions` for DeepSeek Chat Completions, `/v1/chat/completions` for OpenAI
-Chat Completions, `/v1/responses` for OpenAI Responses) and no query, with exactly the ordered
-five-header allowlist `Host`, `Authorization`, `Content-Type: application/json`, `Content-Length`
-and the mode-appropriate `Accept`, and carries the plan's sealed admitted body bytes unchanged.
-`authorizationValue` must be exactly `"Bearer " ++ secret` for a nonempty visible-ASCII `33..126`
-secret, and must also satisfy the header value bound; refusals name no value. A supported
-provider with any other operation is refused with `.unsupportedParameter (some "operation")`; a
-plan for any other provider is refused with `.unsupportedParameter (some "provider")`. -/
-def buildPreparedUpstream (plan : ExchangePlan) (authorizationValue : String) :
+Chat Completions, `/v1/responses` for OpenAI Responses, `/v1/messages` for Anthropic Messages)
+and no query, with an ordered allowlist naming only provider-policy headers and carrying the
+plan's sealed admitted body bytes unchanged.
+
+For DeepSeek and OpenAI, `credentialHeaderValue` must be exactly `"Bearer " ++ secret` for a
+nonempty visible-ASCII `33..126` secret and must also satisfy the header value bound; the
+allowlist is `Host`, `Authorization`, `Content-Type: application/json`, `Content-Length` and the
+mode-appropriate `Accept`. For Anthropic, `credentialHeaderValue` is the raw API key value for a
+nonempty visible-ASCII `33..126` value and must also satisfy the header value bound; the
+allowlist is `Host`, `x-api-key`, `anthropic-version`, `anthropic-beta` when the deployment
+configures a beta version, `Content-Type: application/json`, `Content-Length` and the
+mode-appropriate `Accept`, and no `Authorization` header is emitted. Refusals name no value. A
+supported provider with any other operation is refused with `.unsupportedParameter
+(some "operation")`; a plan for any other provider is refused with `.unsupportedParameter
+(some "provider")`. -/
+def buildPreparedUpstream (plan : ExchangePlan) (credentialHeaderValue : String) :
     Except Error UpstreamRequest := do
-  if !isAuthorizationHeaderValue authorizationValue then
-    throw { code := .invalidCredential, param := none }
-  if !isValidHeaderValue authorizationValue then
-    throw { code := .invalidHeaderValue, param := some "Authorization" }
   let planSummaryValue := planSummary plan
-  let path ←
-    match planSummaryValue.provider.value, planSummaryValue.operation with
-    | "deepseek", .chatCompletions => pure "/chat/completions"
-    | "openai", .chatCompletions => pure "/v1/chat/completions"
-    | "openai", .responses => pure "/v1/responses"
-    | "deepseek", _ => throw { code := .unsupportedParameter, param := some "operation" }
-    | "openai", _ => throw { code := .unsupportedParameter, param := some "operation" }
-    | _, _ => throw { code := .unsupportedParameter, param := some "provider" }
   let accept :=
     match planMode plan with
     | .stream => "text/event-stream"
     | .finite => "application/json"
-  let headers : List (String × String) := [
-    ("Host", originAuthority (planOrigin plan)),
-    ("Authorization", authorizationValue),
-    ("Content-Type", "application/json"),
-    ("Content-Length", toString (planBodyBytesCount plan)),
-    ("Accept", accept)
-  ]
-  let planImpl := exchangePlanImpl plan
-  let requestImpl := validatedRequestImpl planImpl.requestValue
-  pure (mkUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
-    path none headers requestImpl.bodyValue)
+  if planSummaryValue.provider.value == "anthropic" then
+    if credentialHeaderValue.isEmpty
+        || !credentialHeaderValue.toList.all isVisibleCredentialChar then
+      throw { code := .invalidCredential, param := none }
+    if !isValidHeaderValue credentialHeaderValue then
+      throw { code := .invalidHeaderValue, param := some "x-api-key" }
+    match planSummaryValue.operation with
+    | .messages => pure ()
+    | _ => throw { code := .unsupportedParameter, param := some "operation" }
+    let version ←
+      match planApiVersion plan with
+      | some version => pure version
+      | none => throw { code := .invalidApiVersion, param := some "apiVersion" }
+    let betaHeaders : List (String × String) :=
+      match planBetaVersion plan with
+      | some beta => [("anthropic-beta", beta)]
+      | none => []
+    let headers : List (String × String) := [
+      ("Host", originAuthority (planOrigin plan)),
+      ("x-api-key", credentialHeaderValue),
+      ("anthropic-version", version)
+    ] ++ betaHeaders ++ [
+      ("Content-Type", "application/json"),
+      ("Content-Length", toString (planBodyBytesCount plan)),
+      ("Accept", accept)
+    ]
+    let planImpl := exchangePlanImpl plan
+    let requestImpl := validatedRequestImpl planImpl.requestValue
+    pure (mkUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
+      "/v1/messages" none headers requestImpl.bodyValue)
+  else
+    if !isAuthorizationHeaderValue credentialHeaderValue then
+      throw { code := .invalidCredential, param := none }
+    if !isValidHeaderValue credentialHeaderValue then
+      throw { code := .invalidHeaderValue, param := some "Authorization" }
+    let path ←
+      match planSummaryValue.provider.value, planSummaryValue.operation with
+      | "deepseek", .chatCompletions => pure "/chat/completions"
+      | "openai", .chatCompletions => pure "/v1/chat/completions"
+      | "openai", .responses => pure "/v1/responses"
+      | "deepseek", _ => throw { code := .unsupportedParameter, param := some "operation" }
+      | "openai", _ => throw { code := .unsupportedParameter, param := some "operation" }
+      | _, _ => throw { code := .unsupportedParameter, param := some "provider" }
+    let headers : List (String × String) := [
+      ("Host", originAuthority (planOrigin plan)),
+      ("Authorization", credentialHeaderValue),
+      ("Content-Type", "application/json"),
+      ("Content-Length", toString (planBodyBytesCount plan)),
+      ("Accept", accept)
+    ]
+    let planImpl := exchangePlanImpl plan
+    let requestImpl := validatedRequestImpl planImpl.requestValue
+    pure (mkUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
+      path none headers requestImpl.bodyValue)
 
 private structure GenericUpstreamRequestImpl where
   methodValue : String
@@ -363,21 +402,25 @@ def assembleUpstream (plan : ExchangePlan) (path : String) (query : Option Strin
   pure (mkGenericUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
     path query headers requestImpl.bodyValue)
 
-/-- Plan a provider exchange: require the DeepSeek or OpenAI provider and the operation pair
-`(deepseek, chatCompletions)`, `(openai, chatCompletions)` or `(openai, responses)`, look up the
-deployment by `(provider, operation, requestedModel)`, refuse a missing deployment or a rewritten
-upstream model, and resolve an absent `upstreamModel` to `requestedModel`. No credential is
-touched by planning and no body bytes leave the module. -/
+/-- Plan a provider exchange: require the DeepSeek, OpenAI or Anthropic provider and the operation
+pair `(deepseek, chatCompletions)`, `(openai, chatCompletions)`, `(openai, responses)` or
+`(anthropic, messages)`, look up the deployment by `(provider, operation, requestedModel)`, refuse
+a missing deployment or a rewritten upstream model, and resolve an absent `upstreamModel` to
+`requestedModel`. An Anthropic deployment must carry an `apiVersion`, else planning is refused
+with `.invalidApiVersion (some "apiVersion")`. No credential is touched by planning and no body
+bytes leave the module. -/
 def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
     Except Error ExchangePlan := do
   let requestSummary := summary request
   if requestSummary.provider != ProviderId.deepSeek
-      && requestSummary.provider != ProviderId.openAI then
+      && requestSummary.provider != ProviderId.openAI
+      && requestSummary.provider != ProviderId.anthropic then
     throw { code := .unsupportedParameter, param := some "provider" }
   match requestSummary.provider.value, requestSummary.operation with
   | "deepseek", .chatCompletions => pure ()
   | "openai", .chatCompletions => pure ()
   | "openai", .responses => pure ()
+  | "anthropic", .messages => pure ()
   | _, _ => throw { code := .unsupportedParameter, param := some "operation" }
   match DeploymentRegistry.lookup registry requestSummary.provider
       requestSummary.operation requestSummary.requestedModel with
@@ -389,6 +432,10 @@ def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
         | some candidate =>
             if candidate == requestSummary.requestedModel then pure candidate
             else throw { code := .modelRewriteUnsupported }
+      if requestSummary.provider == ProviderId.anthropic then
+        match deployment.apiVersion with
+        | some _ => pure ()
+        | none => throw { code := .invalidApiVersion, param := some "apiVersion" }
       pure (mkExchangePlan request deployment resolved)
 
 private def admitDeepSeek (limits : RequestLimits) (input : RequestInput) :

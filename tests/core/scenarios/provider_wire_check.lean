@@ -311,6 +311,7 @@ partial def listLeanFiles (dir : System.FilePath) (pre : String) : IO (List Stri
 def expectedLlmFiles : List String := [
   "Anthropic.lean",
   "Anthropic/Inspect.lean",
+  "Anthropic/Plan.lean",
   "DeepSeek.lean",
   "DeepSeek/Finite.lean",
   "DeepSeek/Inspect.lean",

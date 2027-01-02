@@ -7,6 +7,7 @@ import Llm.Deployment
 import Llm.Request
 import Llm.Anthropic
 import Llm.Anthropic.Inspect
+import Llm.Anthropic.Plan
 import Llm.Lifecycle
 import Llm.DeepSeek
 import Llm.DeepSeek.Plan
