@@ -227,7 +227,7 @@ def expectedContractNames : List String :=
   ++ ["C10a.lean", "C11a.lean", "C12a.lean", "C12b.lean", "C13a.lean",
       "C14a.lean", "C14b.lean", "C15a.lean", "C16a.lean",
       "C16b.lean", "C16c.lean", "C16d.lean", "C17a.lean", "C17b.lean",
-      "C18a.lean"]
+      "C18a.lean", "C18b.lean"]
 
 def expectedScenarioNames : List String := [
   "json_check.lean",
