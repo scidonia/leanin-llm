@@ -415,7 +415,7 @@ def main : IO Unit := do
   -- Credential validation and raw x-api-key projection.
   let credential ← expectOk "anthropic credential"
     (Llm.Anthropic.Credential.ofSecret rawKey)
-  ensure (Llm.Anthropic.Credential.apiKeyHeaderValue credential == rawKey)
+  ensure (Llm.Anthropic.Credential.authorizationHeaderValue credential == rawKey)
     "anthropic credential projection"
   for badSecret in ["", "has space", "tab\tkey", "line\nkey", "café"] do
     expectRefusal ("anthropic credential rejected " ++ reprStr badSecret)

@@ -47,9 +47,9 @@ def ofSecret (secret : String) : Except Error Credential :=
   if isValidCredentialSecret secret then .ok (mkCredential secret)
   else .error { code := .invalidCredential }
 
-/-- The raw `x-api-key` header value for a credential, without a `Bearer` prefix. The only
-projection of a credential. -/
-def apiKeyHeaderValue (credential : Credential) : String := by
+/-- The provider credential header value for a credential: for Anthropic Messages the raw
+`x-api-key` value, without a `Bearer ` prefix. The only projection of a credential. -/
+def authorizationHeaderValue (credential : Credential) : String := by
   unfold Credential at credential
   have impl : CredentialImpl := credential
   exact impl.secretValue
@@ -121,6 +121,6 @@ def buildUpstreamRequest (plan : ExchangePlan) (credential : Credential) :
   let secret := credentialSecret credential
   if !isValidCredentialSecret secret then
     throw { code := .invalidCredential }
-  Llm.Request.buildPreparedUpstream plan (Credential.apiKeyHeaderValue credential)
+  Llm.Request.buildPreparedUpstream plan (Credential.authorizationHeaderValue credential)
 
 end Llm.Anthropic
