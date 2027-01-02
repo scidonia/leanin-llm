@@ -11,6 +11,7 @@ import Llm.DeepSeek.Plan
 import Llm.OpenAI
 import Llm.OpenAI.Responses.Inspect
 import Llm.OpenAI.Responses.Finite
+import Llm.OpenAI.Responses.Observe
 
 /-!
 # `Llm`
