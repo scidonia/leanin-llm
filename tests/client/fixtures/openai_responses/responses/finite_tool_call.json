@@ -1,0 +1,1 @@
+{"id":"resp_syn_openai_responses_tool_1","object":"response","status":"completed","model":"gpt-synthetic-responses","output":[{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_synthetic_responses_1"}]}
