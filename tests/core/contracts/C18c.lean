@@ -245,7 +245,92 @@ def main : IO Unit := do
       && zeroResult.snapshot.usage.reasoning == .known 0)
     s!"zero usage: known zero counts differ: {repr zeroResult.snapshot.usage}"
 
-  -- 7. 200 malformed shapes: malformed JSON, array root, empty body and invalid output shapes.
+  -- 7. Malformed and non-natural usage count lexemes stay missing while usage availability is
+  -- complete.
+  let malformedUsage : UsageReport := {
+    availability := .complete
+    input := .missing
+    output := .missing
+    totalReported := .missing
+    cacheRead := .missing
+    cacheWrite := .missing
+    reasoning := .missing
+    nativeExtras := []
+  }
+  let malformedCountBody :=
+    "{\"model\":\"" ++ modelName ++
+    "\",\"status\":\"completed\"," ++ validOutput ++
+    ",\"usage\":{\"input_tokens\":-1,\"output_tokens\":1.5,\"total_tokens\":1e2,\"input_tokens_details\":{\"cached_tokens\":\"7\"},\"output_tokens_details\":{\"reasoning_tokens\":true}}}"
+  ensure (containsSubstr malformedCountBody "\"input_tokens\":-1")
+    "malformed usage body control: raw body lacks negative input_tokens lexeme"
+  ensure (containsSubstr malformedCountBody "\"output_tokens\":1.5")
+    "malformed usage body control: raw body lacks fractional output_tokens lexeme"
+  ensure (containsSubstr malformedCountBody "\"total_tokens\":1e2")
+    "malformed usage body control: raw body lacks exponent total_tokens lexeme"
+  ensure (containsSubstr malformedCountBody "\"cached_tokens\":\"7\"")
+    "malformed usage body control: raw body lacks string cached_tokens lexeme"
+  ensure (containsSubstr malformedCountBody "\"reasoning_tokens\":true")
+    "malformed usage body control: raw body lacks boolean reasoning_tokens lexeme"
+  let malformedCountResult := Llm.OpenAI.Responses.classifyFinite 200 malformedCountBody.toUTF8
+  ensure (malformedCountResult.outcome == .success)
+    s!"malformed usage counts: outcome {repr malformedCountResult.outcome}, expected success"
+  checkOkSnapshot "malformed usage counts" malformedCountBody malformedCountResult
+    (some modelName) (some "completed") malformedUsage 1 false none none
+  ensure (malformedCountResult.snapshot.usage.input == .missing
+      && malformedCountResult.snapshot.usage.input != .known 0
+      && malformedCountResult.snapshot.usage.output == .missing
+      && malformedCountResult.snapshot.usage.output != .known 0
+      && malformedCountResult.snapshot.usage.totalReported == .missing
+      && malformedCountResult.snapshot.usage.totalReported != .known 0
+      && malformedCountResult.snapshot.usage.cacheRead == .missing
+      && malformedCountResult.snapshot.usage.cacheRead != .known 0
+      && malformedCountResult.snapshot.usage.reasoning == .missing
+      && malformedCountResult.snapshot.usage.reasoning != .known 0)
+    s!"malformed usage counts: counts not missing: {repr malformedCountResult.snapshot.usage}"
+  expectParseOk "malformed usage counts" malformedCountBody malformedCountResult.snapshot
+
+  let mixedUsage : UsageReport := {
+    availability := .complete
+    input := .known 12
+    output := .missing
+    totalReported := .missing
+    cacheRead := .missing
+    cacheWrite := .missing
+    reasoning := .missing
+    nativeExtras := []
+  }
+  let mixedUsageBody :=
+    "{\"model\":\"" ++ modelName ++
+    "\",\"status\":\"completed\"," ++ validOutput ++
+    ",\"usage\":{\"input_tokens\":12,\"output_tokens\":-1,\"total_tokens\":\"7\",\"input_tokens_details\":{\"cached_tokens\":1.5},\"output_tokens_details\":{\"reasoning_tokens\":1e2}}}"
+  ensure (containsSubstr mixedUsageBody "\"input_tokens\":12")
+    "mixed usage body control: raw body lacks valid input_tokens lexeme"
+  ensure (containsSubstr mixedUsageBody "\"output_tokens\":-1")
+    "mixed usage body control: raw body lacks negative output_tokens lexeme"
+  ensure (containsSubstr mixedUsageBody "\"total_tokens\":\"7\"")
+    "mixed usage body control: raw body lacks string total_tokens lexeme"
+  ensure (containsSubstr mixedUsageBody "\"cached_tokens\":1.5")
+    "mixed usage body control: raw body lacks fractional cached_tokens lexeme"
+  ensure (containsSubstr mixedUsageBody "\"reasoning_tokens\":1e2")
+    "mixed usage body control: raw body lacks exponent reasoning_tokens lexeme"
+  let mixedUsageResult := Llm.OpenAI.Responses.classifyFinite 200 mixedUsageBody.toUTF8
+  ensure (mixedUsageResult.outcome == .success)
+    s!"mixed usage counts: outcome {repr mixedUsageResult.outcome}, expected success"
+  checkOkSnapshot "mixed usage counts" mixedUsageBody mixedUsageResult
+    (some modelName) (some "completed") mixedUsage 1 false none none
+  ensure (mixedUsageResult.snapshot.usage.input == .known 12
+      && mixedUsageResult.snapshot.usage.output == .missing
+      && mixedUsageResult.snapshot.usage.output != .known 0
+      && mixedUsageResult.snapshot.usage.totalReported == .missing
+      && mixedUsageResult.snapshot.usage.totalReported != .known 0
+      && mixedUsageResult.snapshot.usage.cacheRead == .missing
+      && mixedUsageResult.snapshot.usage.cacheRead != .known 0
+      && mixedUsageResult.snapshot.usage.reasoning == .missing
+      && mixedUsageResult.snapshot.usage.reasoning != .known 0)
+    s!"mixed usage counts: usage fields differ: {repr mixedUsageResult.snapshot.usage}"
+  expectParseOk "mixed usage counts" mixedUsageBody mixedUsageResult.snapshot
+
+  -- 8. 200 malformed shapes: malformed JSON, array root, empty body and invalid output shapes.
   let malformedBody := "{\"model\":\"" ++ modelName ++ "\",\"output\":["
   ensure (containsSubstr malformedBody "\"output\":[")
     "malformed JSON body control: raw body lacks truncated output"
