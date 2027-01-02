@@ -119,7 +119,7 @@ def containsOpenAIToken (text : String) : Bool :=
   ((lowercaseAscii text).splitOn "openai").length > 1
 
 def scanPackagesForOpenAI (root : System.FilePath) : IO (List String) := do
-  let groups := ["client-leanin", "gateway-leanin"]
+  let groups := ["gateway-leanin"]
   let rec scanFiles (dir : System.FilePath) (group : String) (files : List String)
       (acc : List String) : IO (List String) := do
     match files with
@@ -319,13 +319,14 @@ def main : IO Unit := do
     (Llm.OpenAI.buildUpstreamRequest deepseekPlan openaiCredential)
     .unsupportedParameter (some "provider")
 
-  -- 5. No OpenAI provider route exists in the client or gateway package sources.
+  -- 5. No OpenAI provider route exists in the gateway package sources (the direct
+  -- client dispatches DeepSeek and OpenAI Chat Completions).
   ensure (containsOpenAIToken "Provider OpenAi Route")
     "package route detector control: did not match synthetic OpenAi token"
   ensure (!containsOpenAIToken "Provider DeepSeek Route")
     "package route detector control: false-positive on synthetic DeepSeek token"
   let hits ← scanPackagesForOpenAI root
   ensure (hits.isEmpty)
-    s!"packages source files contain an OpenAI token: {repr hits}"
+    s!"gateway package source files contain an OpenAI token: {repr hits}"
 
   IO.println "openai_chat_check: PASS"

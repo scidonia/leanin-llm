@@ -1,13 +1,13 @@
 import Http.Value
 import Http.Client.Config
-import Llm.DeepSeek.Plan
 import Llm.Request
 import LlmClientLeanin.Error
 
 /-!
 # `LlmClientLeanin.Wire`
 
-Pure conversion of the core's assembled `Llm.DeepSeek.UpstreamRequest` to an `Http.Request`. The
+Pure conversion of the core's assembled provider-prepared `Llm.Request.UpstreamRequest` to an
+`Http.Request`. The
 origin is checked against the planned deployment's canonical origin, the URL is parsed from
 `origin ++ path ++ ("?" ++ query)`, the allowlisted header list becomes `Http.Header` values in
 the emitted order, and the admitted body bytes are carried unchanged. No header, path, query or
@@ -20,7 +20,7 @@ open Llm
 
 /-- The request target text assembled from the core's upstream request: origin, path and optional
 query. -/
-def urlText (upstream : Llm.DeepSeek.UpstreamRequest) : String :=
+def urlText (upstream : Llm.Request.UpstreamRequest) : String :=
   Llm.Request.origin upstream ++ Llm.Request.path upstream ++
     (match Llm.Request.query upstream with
      | some query => "?" ++ query
@@ -30,7 +30,7 @@ def urlText (upstream : Llm.DeepSeek.UpstreamRequest) : String :=
 deployment origin and its method to be `POST`. Returns the closed `.protocolFailure` refusal when
 the URL, origin, method or a header cannot be represented. -/
 def requestFromUpstream (deploymentOrigin : String)
-    (upstream : Llm.DeepSeek.UpstreamRequest) :
+    (upstream : Llm.Request.UpstreamRequest) :
     Except ExchangeError Http.Request := do
   if Llm.Request.origin upstream != deploymentOrigin then
     throw .protocolFailure

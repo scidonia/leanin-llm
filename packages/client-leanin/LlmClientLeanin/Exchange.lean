@@ -15,7 +15,9 @@ import TransportLeanin.Config
 import TransportLeanin.Error
 import TransportLeanin.Client.Error
 import Llm.DeepSeek
+import Llm.OpenAI
 import Llm.Lifecycle
+import Llm.Snapshot
 import LlmClientLeanin.Error
 import LlmClientLeanin.Config
 
@@ -26,8 +28,8 @@ The opaque per-exchange handle over a short-lived `TransportLeanin.Client.Standa
 owns its own fresh standalone and `TransportLeanin.Controls`, a mutex-guarded first-wins attempt
 lifecycle, a single cached terminal observation and at most one cleanup release of the upstream
 stream and standalone. The head is separately awaitable from opening, body chunks are returned
-unchanged in order and folded once through the core SSE observer in stream mode, and a complete
-finite body is classified by the pure core's `Llm.DeepSeek.classifyFinite`.
+unchanged in order and folded once through the provider-tagged core SSE observer in stream
+mode, and a complete finite body is classified by the pure core's provider `classifyFinite`.
 
 Stream cap semantics: `StreamLimits.maxPendingEventBytes` is a hard exchange limit that stays
 active after optional observation stops. When a chunk crosses it, the observer progress API gives
@@ -50,6 +52,47 @@ open Llm.Lifecycle
 open Llm.Deployment
 open Llm.Limits
 
+/-- The private provider-tagged observer state carried by one exchange. Only provider-specific
+observer folds, snapshots and classifications are dispatched through it; the exchange lifecycle,
+limits, cleanup and observation machinery stays shared. -/
+private inductive ProviderObserver where
+  | deepSeek (state : Llm.DeepSeek.ObserveState)
+  | openAI (state : Llm.OpenAI.ObserveState)
+
+private def providerObserverStart (provider : ProviderId) : ProviderObserver :=
+  if provider == ProviderId.deepSeek then
+    .deepSeek Llm.DeepSeek.observeStart
+  else
+    .openAI Llm.OpenAI.observeStart
+
+private def providerObserverEnd (observer : ProviderObserver) :
+    Llm.Snapshot.ObserveSnapshot :=
+  match observer with
+  | .deepSeek state => Llm.DeepSeek.observeEnd state
+  | .openAI state => Llm.OpenAI.observeEnd state
+
+private def providerMalformedSnapshot (observer : ProviderObserver) (bytes : ByteArray) :
+    Llm.Snapshot.ObserveSnapshot :=
+  match observer with
+  | .deepSeek _ => Llm.DeepSeek.malformedSnapshot bytes
+  | .openAI _ => Llm.OpenAI.malformedSnapshot bytes
+
+private def providerClassifyFinite (observer : ProviderObserver) (status : Nat)
+    (body : ByteArray) : AttemptOutcome × Llm.Snapshot.ObserveSnapshot :=
+  match observer with
+  | .deepSeek _ =>
+      let result := Llm.DeepSeek.classifyFinite status body
+      (result.outcome, result.snapshot)
+  | .openAI _ =>
+      let result := Llm.OpenAI.classifyFinite status body
+      (result.outcome, result.snapshot)
+
+private def providerClassifyCleanEnd (observer : ProviderObserver)
+    (snapshot : Llm.Snapshot.ObserveSnapshot) : AttemptOutcome :=
+  match observer with
+  | .deepSeek _ => Llm.DeepSeek.classifyCleanEnd snapshot
+  | .openAI _ => Llm.OpenAI.classifyCleanEnd snapshot
+
 private def joinAwait {α : Type} (cell : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
   ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
 
@@ -69,7 +112,7 @@ private structure ExchangeState where
   headStatus : Option Nat := none
   headSeen : Bool := false
   ended : Bool := false
-  observer : Llm.DeepSeek.ObserveState := Llm.DeepSeek.observeStart
+  observer : ProviderObserver := .deepSeek Llm.DeepSeek.observeStart
   finiteBody : ByteArray := ByteArray.empty
   bodyBytes : Nat := 0
   stream? : Option TransportLeanin.Client.StreamHandle := none
@@ -194,7 +237,7 @@ private def awaitTerminalError (handle : ExchangeHandle) : LeanIn.Task.Async Exc
 report whether this call fixed it. Every late finish leaves the state unchanged. -/
 private def claimFinish (handle : ExchangeHandle) (requested : AttemptOutcome)
     (exchangeError? : Option ExchangeError := none)
-    (snapshotOverride : Option Llm.DeepSeek.ObserveSnapshot := none) :
+    (snapshotOverride : Option Llm.Snapshot.ObserveSnapshot := none) :
     LeanIn.Task.Async (Option (Observation × Option ExchangeError)) := do
   let impl := exchangeHandleImpl handle
   LeanIn.Task.Async.ofIO (impl.state.atomically do
@@ -209,9 +252,9 @@ private def claimFinish (handle : ExchangeHandle) (requested : AttemptOutcome)
         | none =>
             match state.mode with
             | .finite =>
-                { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
+                { (providerMalformedSnapshot state.observer ByteArray.empty) with
                   observedBytes := state.bodyBytes }
-            | .stream => Llm.DeepSeek.observeEnd state.observer
+            | .stream => providerObserverEnd state.observer
       let observation :=
         Llm.Lifecycle.Observation.ofAttempt state.summary (some state.deploymentId)
           state.usageRole result.outcome snapshot none
@@ -297,7 +340,7 @@ private def cleanupExchange (handle : ExchangeHandle) : LeanIn.Task.Async Unit :
 
 private def settleExchange (handle : ExchangeHandle) (outcome : AttemptOutcome)
     (exchangeError? : Option ExchangeError := none)
-    (snapshotOverride : Option Llm.DeepSeek.ObserveSnapshot := none) :
+    (snapshotOverride : Option Llm.Snapshot.ObserveSnapshot := none) :
     LeanIn.Task.Async Unit := do
   let settled? ← claimFinish handle outcome exchangeError? snapshotOverride
   match settled? with
@@ -396,11 +439,11 @@ private partial def nextEnd (handle : ExchangeHandle)
         | some body =>
             match state.headStatus with
             | some status =>
-                let result := Llm.DeepSeek.classifyFinite status body
-                settleExchange handle result.outcome none (some result.snapshot)
+                let (outcome, snapshot) := providerClassifyFinite state.observer status body
+                settleExchange handle outcome none (some snapshot)
             | none =>
                 let snapshot :=
-                  { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
+                  { (providerMalformedSnapshot state.observer ByteArray.empty) with
                     observedBytes := body.size }
                 settleExchange handle .truncated none (some snapshot)
             pure (.ok none)
@@ -411,7 +454,7 @@ private partial def nextEnd (handle : ExchangeHandle)
             pure (none : Option Llm.DeepSeek.ObserveSnapshot)
           else
             set { current with ended := true }
-            pure (some (Llm.DeepSeek.observeEnd current.observer)))
+            pure (some (providerObserverEnd current.observer)))
         match snapshot? with
         | none =>
             let final ← awaitTerminalError handle
@@ -419,11 +462,11 @@ private partial def nextEnd (handle : ExchangeHandle)
         | some snapshot =>
             match state.headStatus with
             | some 200 =>
-                settleExchange handle (Llm.DeepSeek.classifyCleanEnd snapshot) none
+                settleExchange handle (providerClassifyCleanEnd state.observer snapshot) none
                   (some snapshot)
             | some status =>
                 let fallback :=
-                  { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
+                  { (providerMalformedSnapshot state.observer ByteArray.empty) with
                     observedBytes := state.bodyBytes }
                 settleExchange handle
                   (AttemptOutcome.providerError (some status) none) none (some fallback)
@@ -446,11 +489,21 @@ private def handleDataChunk (handle : ExchangeHandle) (bytes : ByteArray) :
       else
         let progress? :=
           if current.mode == .stream && current.headStatus == some 200 then
-            some (Llm.DeepSeek.observeChunkProgress current.streamLimits current.observer bytes)
+            match current.observer with
+            | .deepSeek observerState =>
+                let progress :=
+                  Llm.DeepSeek.observeChunkProgress current.streamLimits observerState bytes
+                some (ProviderObserver.deepSeek progress.state, progress.acceptedBytes,
+                  progress.breach)
+            | .openAI observerState =>
+                let progress :=
+                  Llm.OpenAI.observeChunkProgress current.streamLimits observerState bytes
+                some (ProviderObserver.openAI progress.state, progress.acceptedBytes,
+                  progress.breach)
           else none
         let observer :=
           match progress? with
-          | some progress => progress.state
+          | some (nextObserver, _, _) => nextObserver
           | none => current.observer
         let finiteBody :=
           if isFinite then current.finiteBody ++ bytes else current.finiteBody
@@ -459,18 +512,19 @@ private def handleDataChunk (handle : ExchangeHandle) (bytes : ByteArray) :
           finiteBody := finiteBody
           bodyBytes := current.bodyBytes + bytes.size }
         match progress? with
-        | some progress =>
-            match progress.breach with
+        | some (_, acceptedBytes, breach) =>
+            match breach with
             | some breach@(.pendingEventBytes _ _) =>
-                pure (.prefixBreach breach progress.acceptedBytes)
+                pure (.prefixBreach breach acceptedBytes)
             | _ => pure (.deliver)
         | none => pure (.deliver))
   match decision with
   | .terminal error => pure (.error error)
   | .breach limit =>
       let observed := limit + 1
+      let observer ← LeanIn.Task.Async.ofIO (impl.state.atomically do pure (← get).observer)
       let snapshot :=
-        { (Llm.DeepSeek.malformedSnapshot ByteArray.empty) with
+        { (providerMalformedSnapshot observer ByteArray.empty) with
           observedBytes := observed }
       let error := ExchangeError.bodyTooLarge observed
       settleExchange handle (.limitBreach (.responseBytes observed limit))
@@ -649,7 +703,8 @@ def start {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : ClientC
     mode := mode
     finiteMax := config.finiteMaxResponseBytes
     streamLimits := config.streamLimits
-    maxResponseBytes := config.maxResponseBytes } : ExchangeState))
+    maxResponseBytes := config.maxResponseBytes
+    observer := providerObserverStart summary.provider } : ExchangeState))
   let handle := mkExchangeHandle {
     openCell := openCell
     settleCell := settleCell

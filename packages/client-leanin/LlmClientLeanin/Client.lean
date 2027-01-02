@@ -3,6 +3,7 @@ import Http.Value
 import LeanIn.Runtime.Basic
 import LeanIn.Task.Basic
 import Llm.DeepSeek
+import Llm.OpenAI
 import Llm.Deployment
 import Llm.Request
 import LlmClientLeanin.Error
@@ -15,10 +16,12 @@ import LlmClientLeanin.Exchange
 
 The owner-bound client value and its exchange entry points. A client holds only the caller's
 executor and the trusted `ClientConfig`; no connection, credential or mutable exchange state is
-shared between exchanges. `openExchange` admits, plans, looks up the credential exactly once at
-dispatch, builds a fresh upstream request, converts it with `Wire` and starts one exchange with
-its own fresh standalone and controls. `runFinite` reads a bounded finite response to its one
-terminal observation, and `withExchange` brackets a streaming exchange with cancellation.
+shared between exchanges. `openExchange` admits the request through the core provider dispatch,
+plans with the admitted request's provider, looks up the provider-selected credential exactly
+once at dispatch, builds a fresh provider-prepared upstream request, converts it with `Wire` and
+starts one exchange with its own fresh standalone and controls. `runFinite` reads a bounded
+finite response to its one terminal observation, and `withExchange` brackets a streaming exchange
+with cancellation.
 -/
 
 namespace LlmClientLeanin
@@ -45,43 +48,89 @@ def new {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : ClientCon
     Client cap :=
   mkClient { executor := executor, config := config }
 
-/-- Open one exchange: admit, plan, look up the credential once at dispatch, build a fresh
-upstream request, convert it to `Http.Request` and start one exchange with fresh per-exchange
-controls. -/
+private def openDeepSeek {cap : Nat} (impl : ClientImpl cap)
+    (admitted : Llm.Request.ValidatedRequest) (options : ExchangeOptions) :
+    LeanIn.Task.Async (Except ExchangeError ExchangeHandle) := do
+  let config := impl.config
+  match Llm.DeepSeek.plan config.deployments admitted with
+  | .error error => pure (.error (.refused error))
+  | .ok plan =>
+      let credentialResult ← LeanIn.Task.Async.ofIO
+        (config.credentialStore (Llm.DeepSeek.credentialRef plan))
+      match credentialResult with
+      | .error error => pure (.error (.credential error))
+      | .ok credential =>
+          match Llm.DeepSeek.buildUpstreamRequest plan credential with
+          | .error error => pure (.error (.refused error))
+          | .ok upstream =>
+              let deploymentOrigin :=
+                Llm.Deployment.Origin.render (Llm.DeepSeek.origin plan)
+              match Wire.requestFromUpstream deploymentOrigin upstream with
+              | .error error => pure (.error error)
+              | .ok request =>
+                  match Http.Client.Origin.ofUrl? request.url with
+                  | none => pure (.error .protocolFailure)
+                  | some origin =>
+                      let summary := Llm.DeepSeek.summary plan
+                      let deploymentId := Llm.DeepSeek.deploymentId plan
+                      let usageRole := Llm.DeepSeek.usageRole plan
+                      let mode := Llm.DeepSeek.mode plan
+                      let handle ← Exchange.start impl.executor config summary
+                        deploymentId usageRole mode origin request options
+                      pure (.ok handle)
+
+private def openOpenAI {cap : Nat} (impl : ClientImpl cap)
+    (admitted : Llm.Request.ValidatedRequest) (options : ExchangeOptions) :
+    LeanIn.Task.Async (Except ExchangeError ExchangeHandle) := do
+  let config := impl.config
+  match Llm.OpenAI.plan config.deployments admitted with
+  | .error error => pure (.error (.refused error))
+  | .ok plan =>
+      let credentialResult ← LeanIn.Task.Async.ofIO
+        (config.openAICredentialStore (Llm.OpenAI.credentialRef plan))
+      match credentialResult with
+      | .error error => pure (.error (.credential error))
+      | .ok credential =>
+          match Llm.OpenAI.buildUpstreamRequest plan credential with
+          | .error error => pure (.error (.refused error))
+          | .ok upstream =>
+              let deploymentOrigin :=
+                Llm.Deployment.Origin.render (Llm.OpenAI.origin plan)
+              match Wire.requestFromUpstream deploymentOrigin upstream with
+              | .error error => pure (.error error)
+              | .ok request =>
+                  match Http.Client.Origin.ofUrl? request.url with
+                  | none => pure (.error .protocolFailure)
+                  | some origin =>
+                      let summary := Llm.OpenAI.summary plan
+                      let deploymentId := Llm.OpenAI.deploymentId plan
+                      let usageRole := Llm.OpenAI.usageRole plan
+                      let mode := Llm.OpenAI.mode plan
+                      let handle ← Exchange.start impl.executor config summary
+                        deploymentId usageRole mode origin request options
+                      pure (.ok handle)
+
+/-- Open one exchange: admit the request, dispatch on the admitted provider, plan, look up the
+provider-selected credential once at dispatch, build a fresh prepared upstream request, convert
+it to `Http.Request` and start one exchange with fresh per-exchange controls. An unknown provider
+is refused at admission before any credential lookup. -/
 def openExchange {cap : Nat} (client : Client cap) (input : Llm.Request.RequestInput)
     (options : ExchangeOptions := {}) :
     LeanIn.Task.Async (Except ExchangeError ExchangeHandle) := do
   let impl := clientImpl client
   let config := impl.config
-  match Llm.DeepSeek.admit config.requestLimits input with
+  match Llm.Request.admit config.requestLimits input with
   | .error error => pure (.error (.refused error))
   | .ok admitted =>
-      match Llm.DeepSeek.plan config.deployments admitted with
-      | .error error => pure (.error (.refused error))
-      | .ok plan =>
-          let credentialResult ← LeanIn.Task.Async.ofIO
-            (config.credentialStore (Llm.DeepSeek.credentialRef plan))
-          match credentialResult with
-          | .error error => pure (.error (.credential error))
-          | .ok credential =>
-              match Llm.DeepSeek.buildUpstreamRequest plan credential with
-              | .error error => pure (.error (.refused error))
-              | .ok upstream =>
-                  let deploymentOrigin :=
-                    Llm.Deployment.Origin.render (Llm.DeepSeek.origin plan)
-                  match Wire.requestFromUpstream deploymentOrigin upstream with
-                  | .error error => pure (.error error)
-                  | .ok request =>
-                      match Http.Client.Origin.ofUrl? request.url with
-                      | none => pure (.error .protocolFailure)
-                      | some origin =>
-                          let summary := Llm.DeepSeek.summary plan
-                          let deploymentId := Llm.DeepSeek.deploymentId plan
-                          let usageRole := Llm.DeepSeek.usageRole plan
-                          let mode := Llm.DeepSeek.mode plan
-                          let handle ← Exchange.start impl.executor config summary
-                            deploymentId usageRole mode origin request options
-                          pure (.ok handle)
+      let provider := (Llm.Request.summary admitted).provider
+      if provider == Llm.Deployment.ProviderId.deepSeek then
+        openDeepSeek impl admitted options
+      else if provider == Llm.Deployment.ProviderId.openAI then
+        openOpenAI impl admitted options
+      else
+        pure (.error (.refused
+          ({ code := Llm.Error.ErrorCode.unsupportedParameter, param := some "provider" } :
+            Llm.Error.Error)))
 
 private partial def drainFinite (handle : ExchangeHandle) (acc : ByteArray) :
     LeanIn.Task.Async (Except ExchangeError ByteArray) := do
