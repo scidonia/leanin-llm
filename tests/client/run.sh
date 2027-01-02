@@ -12,7 +12,8 @@
 # openai-tls-unknown-ca, openai-tls-wrong-host, openai-cancel-opening,
 # openai-cancel-pending-head, openai-early-scope-exit, openai-deadline-race,
 # openai-one-post, openai-cleanup-once, openai-credential-refusal,
-# openai-refused-admission, openai-planning-refusal, unknown-provider-refusal,
+# openai-refused-admission, openai-planning-refusal, openai-responses-refusal,
+# unknown-provider-refusal,
 # finite, finite-no-usage,
 # finite-tool-call-no-text, finite-error-object,
 # finite-malformed-empty, finite-malformed-invalid, finite-non-200-error,
@@ -55,7 +56,8 @@ all_scenarios=(openai-finite openai-stream openai-finite-no-usage
   openai-stream-tool-usage openai-stream-error openai-tls-unknown-ca openai-tls-wrong-host
   openai-cancel-opening openai-cancel-pending-head openai-early-scope-exit
   openai-deadline-race openai-one-post openai-cleanup-once openai-credential-refusal
-  openai-refused-admission openai-planning-refusal unknown-provider-refusal
+  openai-refused-admission openai-planning-refusal openai-responses-refusal
+  unknown-provider-refusal
   finite finite-no-usage finite-tool-call-no-text
   finite-error-object
   finite-malformed-empty finite-malformed-invalid finite-non-200-error
@@ -81,7 +83,8 @@ for scenario in "${scenarios[@]}"; do
       openai-tls-wrong-host|openai-cancel-opening|openai-cancel-pending-head|\
       openai-early-scope-exit|openai-deadline-race|openai-one-post|openai-cleanup-once|\
       openai-credential-refusal|openai-refused-admission|openai-planning-refusal|\
-      unknown-provider-refusal|finite|finite-no-usage|finite-tool-call-no-text|\
+      openai-responses-refusal|unknown-provider-refusal|finite|finite-no-usage|\
+      finite-tool-call-no-text|\
       finite-error-object|\
       finite-malformed-empty|finite-malformed-invalid|finite-non-200-error|\
       stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
@@ -760,6 +763,37 @@ run_scenario() {
       check_eq "$report" "control_response_payload_detector" "true"
       check_eq "$report" "control_provider_prose_detector" "true"
       check_eq "$report" "control_unknown_model_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      ;;
+    openai-responses-refusal)
+      check_eq "$report" "credential_lookup_count_before_open" "0"
+      check_eq "$report" "deepseek_credential_lookup_count_before_open" "0"
+      check_eq "$report" "open_result" "error:refused:unsupported_parameter"
+      check_eq "$report" "refused_error_code" "unsupported_parameter"
+      check_eq "$report" "refused_error_param" "operation"
+      check_eq "$report" "handle_count" "0"
+      check_eq "$report" "cleanup_count" "0"
+      check_eq "$report" "result_calls" "0"
+      check_eq "$report" "credential_lookup_count" "0"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "connection_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "error_text_responses_request_body_absent" "true"
+      check_eq "$report" "error_text_responses_model_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "control_responses_request_body_detector" "true"
+      check_eq "$report" "control_responses_model_detector" "true"
       check_eq "$report" "prose_markers_absent" "true"
       check_eq "$report" "prose_marker_controls" "true"
       ;;

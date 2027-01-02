@@ -110,27 +110,35 @@ private def openOpenAI {cap : Nat} (impl : ClientImpl cap)
                         deploymentId usageRole mode origin request options
                       pure (.ok handle)
 
-/-- Open one exchange: admit the request, dispatch on the admitted provider, plan, look up the
-provider-selected credential once at dispatch, build a fresh prepared upstream request, convert
-it to `Http.Request` and start one exchange with fresh per-exchange controls. An unknown provider
-is refused at admission before any credential lookup. -/
+/-- Open one exchange: the direct client supports DeepSeek and OpenAI Chat Completions. An OpenAI
+Responses request is refused with the closed unsupported-operation refusal before admission,
+planning, credential lookup or any upstream request. Otherwise admit the request, dispatch on
+the admitted provider, plan, look up the provider-selected credential once at dispatch, build a
+fresh prepared upstream request, convert it to `Http.Request` and start one exchange with fresh
+per-exchange controls. An unknown provider is refused at admission before any credential
+lookup. -/
 def openExchange {cap : Nat} (client : Client cap) (input : Llm.Request.RequestInput)
     (options : ExchangeOptions := {}) :
     LeanIn.Task.Async (Except ExchangeError ExchangeHandle) := do
   let impl := clientImpl client
   let config := impl.config
-  match Llm.Request.admit config.requestLimits input with
-  | .error error => pure (.error (.refused error))
-  | .ok admitted =>
-      let provider := (Llm.Request.summary admitted).provider
-      if provider == Llm.Deployment.ProviderId.deepSeek then
-        openDeepSeek impl admitted options
-      else if provider == Llm.Deployment.ProviderId.openAI then
-        openOpenAI impl admitted options
-      else
-        pure (.error (.refused
-          ({ code := Llm.Error.ErrorCode.unsupportedParameter, param := some "provider" } :
-            Llm.Error.Error)))
+  if input.provider == Llm.Deployment.ProviderId.openAI && input.operation == .responses then
+    pure (.error (.refused
+      ({ code := Llm.Error.ErrorCode.unsupportedParameter, param := some "operation" } :
+        Llm.Error.Error)))
+  else
+    match Llm.Request.admit config.requestLimits input with
+    | .error error => pure (.error (.refused error))
+    | .ok admitted =>
+        let provider := (Llm.Request.summary admitted).provider
+        if provider == Llm.Deployment.ProviderId.deepSeek then
+          openDeepSeek impl admitted options
+        else if provider == Llm.Deployment.ProviderId.openAI then
+          openOpenAI impl admitted options
+        else
+          pure (.error (.refused
+            ({ code := Llm.Error.ErrorCode.unsupportedParameter, param := some "provider" } :
+              Llm.Error.Error)))
 
 private partial def drainFinite (handle : ExchangeHandle) (acc : ByteArray) :
     LeanIn.Task.Async (Except ExchangeError ByteArray) := do

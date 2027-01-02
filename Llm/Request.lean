@@ -4,6 +4,7 @@ import Llm.Json
 import Llm.Deployment
 import Llm.DeepSeek.Inspect
 import Llm.OpenAI.Inspect
+import Llm.OpenAI.Responses.Inspect
 
 /-!
 # `Llm.Request`
@@ -11,7 +12,8 @@ import Llm.OpenAI.Inspect
 Provider-dispatched request admission and the opaque validated request. A caller supplies only a
 provider, an operation, native body bytes and optional native headers; there is no field for a
 host, URL, origin, path, query, authority or caller credential, so a caller target cannot be
-expressed. Admission preserves the input bytes unchanged and exposes only a payload-free summary.
+expressed. Admission accepts DeepSeek and OpenAI Chat Completions requests and OpenAI Responses
+requests, preserves the input bytes unchanged and exposes only a payload-free summary.
 -/
 
 namespace Llm.Request
@@ -238,25 +240,30 @@ private def isAuthorizationHeaderValue (value : String) : Bool :=
   | _ => false
 
 /-- Build a fresh opaque provider-prepared upstream request for a planned exchange. The request
-uses method `POST`, the plan's canonical origin, the provider-owned path (`/chat/completions` for
-DeepSeek, `/v1/chat/completions` for OpenAI) and no query, with exactly the ordered five-header
-allowlist `Host`, `Authorization`, `Content-Type: application/json`, `Content-Length` and the
-mode-appropriate `Accept`, and carries the plan's sealed admitted body bytes unchanged.
+uses method `POST`, the plan's canonical origin, the provider-owned path by provider and
+operation (`/chat/completions` for DeepSeek Chat Completions, `/v1/chat/completions` for OpenAI
+Chat Completions, `/v1/responses` for OpenAI Responses) and no query, with exactly the ordered
+five-header allowlist `Host`, `Authorization`, `Content-Type: application/json`, `Content-Length`
+and the mode-appropriate `Accept`, and carries the plan's sealed admitted body bytes unchanged.
 `authorizationValue` must be exactly `"Bearer " ++ secret` for a nonempty visible-ASCII `33..126`
-secret, and must also satisfy the header value bound; refusals name no value. A plan for any other
-provider is refused with `.unsupportedParameter (some "provider")`. -/
+secret, and must also satisfy the header value bound; refusals name no value. A supported
+provider with any other operation is refused with `.unsupportedParameter (some "operation")`; a
+plan for any other provider is refused with `.unsupportedParameter (some "provider")`. -/
 def buildPreparedUpstream (plan : ExchangePlan) (authorizationValue : String) :
     Except Error UpstreamRequest := do
   if !isAuthorizationHeaderValue authorizationValue then
     throw { code := .invalidCredential, param := none }
   if !isValidHeaderValue authorizationValue then
     throw { code := .invalidHeaderValue, param := some "Authorization" }
-  let providerName := (planSummary plan).provider.value
+  let planSummaryValue := planSummary plan
   let path ←
-    match providerName with
-    | "deepseek" => pure "/chat/completions"
-    | "openai" => pure "/v1/chat/completions"
-    | _ => throw { code := .unsupportedParameter, param := some "provider" }
+    match planSummaryValue.provider.value, planSummaryValue.operation with
+    | "deepseek", .chatCompletions => pure "/chat/completions"
+    | "openai", .chatCompletions => pure "/v1/chat/completions"
+    | "openai", .responses => pure "/v1/responses"
+    | "deepseek", _ => throw { code := .unsupportedParameter, param := some "operation" }
+    | "openai", _ => throw { code := .unsupportedParameter, param := some "operation" }
+    | _, _ => throw { code := .unsupportedParameter, param := some "provider" }
   let accept :=
     match planMode plan with
     | .stream => "text/event-stream"
@@ -350,19 +357,22 @@ def assembleUpstream (plan : ExchangePlan) (path : String) (query : Option Strin
   pure (mkGenericUpstreamRequest "POST" (Origin.render planImpl.deploymentValue.origin)
     path query headers requestImpl.bodyValue)
 
-/-- Plan a provider exchange: require the DeepSeek or OpenAI provider and the Chat Completions
-operation, look up the deployment by `(provider, operation, requestedModel)`, refuse a missing
-deployment or a rewritten upstream model, and resolve an absent `upstreamModel` to
-`requestedModel`. No credential is touched by planning and no body bytes leave the module. -/
+/-- Plan a provider exchange: require the DeepSeek or OpenAI provider and the operation pair
+`(deepseek, chatCompletions)`, `(openai, chatCompletions)` or `(openai, responses)`, look up the
+deployment by `(provider, operation, requestedModel)`, refuse a missing deployment or a rewritten
+upstream model, and resolve an absent `upstreamModel` to `requestedModel`. No credential is
+touched by planning and no body bytes leave the module. -/
 def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
     Except Error ExchangePlan := do
   let requestSummary := summary request
   if requestSummary.provider != ProviderId.deepSeek
       && requestSummary.provider != ProviderId.openAI then
     throw { code := .unsupportedParameter, param := some "provider" }
-  match requestSummary.operation with
-  | .chatCompletions => pure ()
-  | _ => throw { code := .unsupportedParameter, param := some "operation" }
+  match requestSummary.provider.value, requestSummary.operation with
+  | "deepseek", .chatCompletions => pure ()
+  | "openai", .chatCompletions => pure ()
+  | "openai", .responses => pure ()
+  | _, _ => throw { code := .unsupportedParameter, param := some "operation" }
   match DeploymentRegistry.lookup registry requestSummary.provider
       requestSummary.operation requestSummary.requestedModel with
   | none => throw { code := .deploymentNotFound }
@@ -400,26 +410,36 @@ private def admitOpenAI (limits : RequestLimits) (input : RequestInput) :
     Except Error ValidatedRequest := do
   match input.operation with
   | .chatCompletions => pure ()
+  | .responses => pure ()
   | _ => throw { code := .unsupportedParameter, param := some "operation" }
   match input.nativeHeaders with
   | [] => pure ()
   | _ :: _ => throw { code := .unsupportedHeader }
   if limits.exceedsBodyBytes input.body.size then
     throw { code := .requestTooLarge }
-  let inspected ← Llm.OpenAI.Inspect.inspectBody limits input.body
+  let inspected ←
+    match input.operation with
+    | .chatCompletions =>
+        let chat ← Llm.OpenAI.Inspect.inspectBody limits input.body
+        pure (chat.model, chat.mode)
+    | .responses =>
+        let responses ← Llm.OpenAI.Responses.Inspect.inspectBody limits input.body
+        pure (responses.model, responses.mode)
+    | _ => throw { code := .unsupportedParameter, param := some "operation" }
   let summaryValue : RequestSummary := {
     provider := input.provider
     operation := input.operation
-    requestedModel := inspected.model
-    mode := inspected.mode
+    requestedModel := inspected.1
+    mode := inspected.2
     bodyBytesCount := input.body.size
     nativeHeaderCount := input.nativeHeaders.length
   }
   pure (mkValidatedRequest summaryValue input.body)
 
-/-- Admit a native request under the request limits, dispatching by provider. Unknown providers,
-unsupported operations, caller native headers and over-limit bodies are refused before any JSON
-is parsed. -/
+/-- Admit a native request under the request limits, dispatching by provider and operation.
+DeepSeek accepts `.chatCompletions`; OpenAI accepts `.chatCompletions` and `.responses`. Unknown
+providers, unsupported operations, caller native headers and over-limit bodies are refused before
+any JSON is parsed. -/
 def admit (limits : RequestLimits) (input : RequestInput) : Except Error ValidatedRequest :=
   match input.provider.value with
   | "deepseek" => admitDeepSeek limits input

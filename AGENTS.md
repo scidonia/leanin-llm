@@ -26,10 +26,14 @@
   modules, observation, pricing inputs, errors and lifecycle transitions). It implements DeepSeek
   and OpenAI Chat Completions (OpenAI Chat request admission, deployment planning,
   provider-prepared upstream request, finite-response classification and streaming
-  observation); OpenAI Responses, Anthropic Messages and Azure remain counterexample-only, the
-  direct client supports DeepSeek and OpenAI Chat Completions through provider dispatch, and the
-  gateway serves DeepSeek and OpenAI Chat Completions while adding no other provider route. It
-  imports no LeanIn, HTTP transport, server or telemetry package.
+  observation), and OpenAI Responses request admission, deployment planning, provider-prepared
+  upstream request (`/v1/responses`) and finite-response classification
+  (`Llm.OpenAI.Responses.Finite`); OpenAI Responses streaming observation and the gateway remain
+  unimplemented for Responses, while the direct client supports DeepSeek and OpenAI Chat
+  Completions and refuses OpenAI Responses requests before admission, planning, credential lookup
+  or any upstream request; Anthropic Messages and Azure remain counterexample-only. The gateway
+  serves DeepSeek and OpenAI Chat Completions while adding no other provider route. It imports no
+  LeanIn, HTTP transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/client-leanin` is the direct LeanIn client package
   (`LlmClientLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`; it dispatches
@@ -37,8 +41,11 @@
   on the core's admission, deployment planning, provider-prepared upstream request, finite
   classification and streaming observation, looks up each provider's credential from its
   provider-selected store once at dispatch (`ClientConfig.credentialStore` for DeepSeek, defaulted
-  `ClientConfig.openAICredentialStore` for OpenAI), refuses unknown providers at admission, and
-  keeps no HTTP-server, gateway or telemetry dependency. `packages/gateway-leanin` is the loopback
+  `ClientConfig.openAICredentialStore` for OpenAI), refuses OpenAI Responses requests with the
+  closed unsupported-operation refusal (`unsupported_parameter`, parameter `operation`) before
+  admission, planning, credential lookup or any upstream request, implements no OpenAI Responses
+  exchange, observation or classification, refuses unknown providers at admission, and keeps no
+  HTTP-server, gateway or telemetry dependency. `packages/gateway-leanin` is the loopback
   HTTP/1.1 gateway package (`LlmGatewayLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean`
   `v0.37.0` `http-server-leanin` with no OpenTelemetry requirement. It serves finite and
   streaming (`"stream": true`, native SSE over server-owned chunked framing) DeepSeek and OpenAI
@@ -60,13 +67,14 @@
   holds the direct-client checks driven by `tests/client/run.sh` against the scripted Bun
   loopback TLS stub `tests/client/stub.bun.js`, with synthetic DeepSeek fixtures under
   `tests/client/fixtures/` and synthetic OpenAI Chat fixtures under
-  `tests/client/fixtures/openai/`; scenarios cover DeepSeek and OpenAI Chat Completions finite
-  and streaming exchanges, observations, TLS trust and refusal, cancellation/deadline/cleanup,
-  one upstream POST and credential, admission, planning and unknown-provider refusals, with
-  optional scenario names and a default run including the compiler-resolved import-closure
-  check; pinned client behavior contracts live under `tests/client/contracts/` (`CL1`..`CL22`),
-  including `CL20` OpenAI Chat dispatch and prepared upstream, `CL21` OpenAI credential boundary
-  and `CL22` OpenAI terminal observation boundary. `tests/gateway`
+  `tests/client/fixtures/openai/`, including `openai/requests/responses.json`; scenarios cover
+  DeepSeek and OpenAI Chat Completions finite and streaming exchanges, observations, TLS trust
+  and refusal, cancellation/deadline/cleanup, one upstream POST and credential, admission,
+  planning, unknown-provider and OpenAI Responses refusals, with optional scenario names and a
+  default run including the compiler-resolved import-closure check; pinned client behavior
+  contracts live under `tests/client/contracts/` (`CL1`..`CL23`), including `CL20` OpenAI Chat
+  dispatch and prepared upstream, `CL21` OpenAI credential boundary, `CL22` OpenAI terminal
+  observation boundary and `CL23` direct-client OpenAI Responses refusal. `tests/gateway`
   holds the gateway checks, their synthetic fixtures, the scripted Bun HTTPS upstream stub
   `tests/gateway/upstream-stub.bun.js` and the raw concurrent streaming peer
   `tests/gateway/stream-peer.bun.js`; `tests/gateway/run.sh` generates ephemeral loopback TLS
@@ -178,24 +186,31 @@
   exercised by `tests/core/scenarios/openai_stream_check.lean` and pinned by contracts `C17a`
   and `C17b`, and the whole provider fixture corpus is pinned for inventory, encoding and
   privacy by `C15a`. They implement no provider route or protocol beyond the
-  pure-core surfaces; the pure core and gateway implement DeepSeek and OpenAI Chat Completions
-  while OpenAI Responses, Anthropic Messages and Azure remain counterexample-only and absent from
-  the gateway.
+  pure-core surfaces; the pure core implements DeepSeek and OpenAI Chat Completions, with OpenAI
+  Chat Completions streaming observation, and also implements OpenAI Responses request
+  admission, deployment planning and finite-response classification, while OpenAI Responses
+  streaming observation, Anthropic Messages and Azure remain counterexample-only; the direct
+  client refuses OpenAI Responses requests and no Responses client exchange, streaming
+  observation or gateway route is implemented. The `openai_responses/` group (`request.json`,
+  `options.txt`, `stream_named_events.sse`) is used for pure-core Responses admission and
+  planning, while its named-event stream remains a shared-scanner counterexample for
+  unimplemented Responses streaming observation.
 - Client fixtures are synthetic request and response data under `tests/client/fixtures`:
   DeepSeek request bodies under `requests/` (`finite.json`, `stream.json`) and response bytes
   under `responses/` (finite, no-usage, tool-call, error-object, malformed and streaming SSE
   fixtures), and OpenAI Chat request bodies under `openai/requests/` (`finite.json`,
-  `stream.json`, `routing_override.json`, `unknown_model.json`) with response bytes under
-  `openai/responses/` (`finite.json`, `finite_no_usage.json`, `finite_tool_call.json`,
-  `finite_error_object.json`, `finite_empty_object.json`, `finite_invalid.json`, `error.json`,
+  `stream.json`, `routing_override.json`, `unknown_model.json`, `responses.json`) with response
+  bytes under `openai/responses/` (`finite.json`, `finite_no_usage.json`,
+  `finite_tool_call.json`, `finite_error_object.json`, `finite_empty_object.json`,
+  `finite_invalid.json`, `error.json`,
   `stream_usage.sse`, `stream_tool_usage.sse`, `stream_error.sse`), using synthetic model names
   (`deepseek-chat`, `gpt-synthetic-chat`), synthetic credentials and payloads. Runtime TLS
   certificates, stub sync state, request records and recorded request bodies are created in a
   temporary directory outside the repository and removed on exit; never commit generated
   certificates, stub state or real provider responses. Pinned client behavior contracts live
-  under `tests/client/contracts/` (`CL1`..`CL22`), including `CL20` OpenAI Chat dispatch and
-  prepared upstream, `CL21` OpenAI credential boundary and `CL22` OpenAI terminal observation
-  boundary.
+  under `tests/client/contracts/` (`CL1`..`CL23`), including `CL20` OpenAI Chat dispatch and
+  prepared upstream, `CL21` OpenAI credential boundary, `CL22` OpenAI terminal observation
+  boundary and `CL23` direct-client OpenAI Responses refusal.
 - Gateway fixtures are synthetic request and response data under `tests/gateway/fixtures`: finite
   JSON responses, streaming request bodies (`stream_true.json`, `stream_true_reasoner.json`) and
   synthetic SSE response streams under `tests/gateway/fixtures/responses`
