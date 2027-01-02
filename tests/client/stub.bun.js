@@ -30,6 +30,10 @@ const finiteEmptyObjectResponse =
   fs.readFileSync(path.join(fixturesDir, "responses", "finite_empty_object.json"));
 const finiteInvalidResponse =
   fs.readFileSync(path.join(fixturesDir, "responses", "finite_invalid.json"));
+const openaiFiniteResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "finite.json"));
+const openaiStreamResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "stream_usage.sse"));
 
 const pendingLimit = 160;
 const streamUsageEvent =
@@ -196,7 +200,7 @@ function sendHeadAndChunk(socket) {
   writeReports();
 }
 
-async function sendStream(socket) {
+async function sendStream(socket, response = streamResponse) {
   const head =
     "HTTP/1.1 200 OK\r\n" +
     "Content-Type: text/event-stream\r\n" +
@@ -205,11 +209,11 @@ async function sendStream(socket) {
   writeSocket(socket, head);
   state.head_sent = true;
   writeReports();
-  const length = streamResponse.length;
+  const length = response.length;
   const utf8Needle = Buffer.from("✓", "utf8");
-  let firstSplit = streamResponse.indexOf(utf8Needle);
+  let firstSplit = response.indexOf(utf8Needle);
   firstSplit = firstSplit >= 0 ? firstSplit + 1 : Math.floor(length / 2);
-  let secondSplit = streamResponse.indexOf("\n\n");
+  let secondSplit = response.indexOf("\n\n");
   secondSplit = secondSplit >= 0 ? secondSplit + 1 : Math.floor((firstSplit + length) / 2);
   if (!(firstSplit > 0 && firstSplit < length)) firstSplit = Math.min(1, length);
   if (!(secondSplit > firstSplit && secondSplit <= length)) {
@@ -220,7 +224,7 @@ async function sendStream(socket) {
     const start = cuts[i];
     const end = cuts[i + 1];
     if (end > start) {
-      writeSocket(socket, chunkFrame(streamResponse.subarray(start, end)));
+      writeSocket(socket, chunkFrame(response.subarray(start, end)));
       await Bun.sleep(5);
     }
   }
@@ -245,6 +249,14 @@ function handleRequest(socket, request) {
   state.requests.push(record);
   writeReports();
 
+  if (scenario === "openai-finite") {
+    sendSimple(socket, 200, "application/json", openaiFiniteResponse);
+    return;
+  }
+  if (scenario === "openai-stream") {
+    sendStream(socket, openaiStreamResponse).catch(() => socket.destroy());
+    return;
+  }
   if (scenario === "stream-pair") {
     if (number === 1) {
       sendSimple(socket, 200, "application/json", finiteResponse);

@@ -5,7 +5,8 @@
 #   nix develop "path:$PWD" -c bash tests/client/run.sh [scenario ...]
 #
 # With no arguments it runs every scenario plus the compiler-resolved import closure check.
-# Scenarios: finite, finite-no-usage, finite-tool-call-no-text, finite-error-object,
+# Scenarios: openai-finite, openai-stream, finite, finite-no-usage,
+# finite-tool-call-no-text, finite-error-object,
 # finite-malformed-empty, finite-malformed-invalid, finite-non-200-error,
 # stream-pending-limit-exact-plus-one, stream-pending-limit-crossing-chunk,
 # stream-observation-pending-limit, stream-observation-cap, stream-pair, tls-trusted,
@@ -40,7 +41,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-all_scenarios=(finite finite-no-usage finite-tool-call-no-text finite-error-object
+all_scenarios=(openai-finite openai-stream finite finite-no-usage finite-tool-call-no-text
+  finite-error-object
   finite-malformed-empty finite-malformed-invalid finite-non-200-error
   stream-pending-limit-exact-plus-one stream-pending-limit-crossing-chunk
   stream-observation-pending-limit stream-observation-cap
@@ -57,7 +59,8 @@ needs_check=no
 needs_closure=no
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
-    finite|finite-no-usage|finite-tool-call-no-text|finite-error-object|\
+    openai-finite|openai-stream|finite|finite-no-usage|finite-tool-call-no-text|\
+      finite-error-object|\
       finite-malformed-empty|finite-malformed-invalid|finite-non-200-error|\
       stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
       stream-observation-pending-limit|stream-observation-cap|\
@@ -140,6 +143,27 @@ check_request() {
   check_eq "$report" "request_${number}_header_count" "5"
   check_eq "$report" "request_${number}_authorization_count" "1"
   check_eq "$report" "request_${number}_authorization" "Bearer sk-synthetic-client-test"
+  check_eq "$report" "request_${number}_accept" "$accept"
+  check_eq "$report" "request_${number}_host" "127.0.0.1:${port}"
+  local fixture_size
+  fixture_size="$(stat -c%s "$fixture")"
+  check_eq "$report" "request_${number}_content_length" "$fixture_size"
+  check_eq "$report" "request_${number}_body_size" "$fixture_size"
+  if ! cmp -s "$sync/request-${number}.body" "$fixture"; then
+    failures+=("request_${number}_body differs from $fixture")
+  fi
+}
+
+check_openai_request() {
+  local report="$1" sync="$2" port="$3" number="$4" accept="$5" fixture="$6"
+  check_eq "$report" "request_${number}_method" "POST"
+  check_eq "$report" "request_${number}_path" "/v1/chat/completions"
+  check_eq "$report" "request_${number}_header_names" \
+    "Host,Authorization,Content-Type,Accept,Content-Length"
+  check_eq "$report" "request_${number}_header_count" "5"
+  check_eq "$report" "request_${number}_authorization_count" "1"
+  check_eq "$report" "request_${number}_authorization" \
+    "Bearer sk-synthetic-openai-client-test"
   check_eq "$report" "request_${number}_accept" "$accept"
   check_eq "$report" "request_${number}_host" "127.0.0.1:${port}"
   local fixture_size
@@ -265,6 +289,60 @@ run_scenario() {
   check_eq "$report" "scenario" "$scenario"
 
   case "$scenario" in
+    openai-finite)
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" "success"
+      check_eq "$report" "usage_availability" "complete"
+      check_eq "$report" "usage_input" "9"
+      check_eq "$report" "usage_output" "4"
+      check_eq "$report" "usage_total" "13"
+      check_eq "$report" "usage_cache_read" "2"
+      check_eq "$report" "usage_reasoning" "1"
+      check_eq "$report" "observed_model" "gpt-synthetic-chat"
+      check_eq "$report" "sse_events" "0"
+      check_eq "$report" "trailing_usage" "false"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/finite.json")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      ;;
+    openai-stream)
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" "success"
+      check_eq "$report" "usage_availability" "complete"
+      check_eq "$report" "usage_input" "12"
+      check_eq "$report" "usage_output" "6"
+      check_eq "$report" "usage_total" "18"
+      check_eq "$report" "usage_cache_read" "missing"
+      check_eq "$report" "usage_reasoning" "missing"
+      check_eq "$report" "observed_model" "gpt-synthetic-chat"
+      check_eq "$report" "sse_events" "3"
+      check_eq "$report" "trailing_usage" "true"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/stream_usage.sse")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_openai_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/openai/requests/stream.json"
+      ;;
     finite)
       check_eq "$report" "head_status" "200"
       check_eq "$report" "body_match" "true"

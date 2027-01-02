@@ -1,5 +1,6 @@
 /-
-  Behavior check for the direct LeanIn DeepSeek client (`client-check`).
+  Behavior check for the direct LeanIn client (`client-check`), covering DeepSeek and OpenAI
+  Chat Completions exchanges.
 
   A LeanIn program with no HTTP server drives the public `LlmClientLeanin.Client` and
   `ExchangeHandle` boundary against a scripted loopback TLS stub. It constructs a synthetic
@@ -15,6 +16,7 @@ import Llm
 import Llm.Deployment
 import Llm.DeepSeek
 import Llm.DeepSeek.Plan
+import Llm.OpenAI
 import Llm.Lifecycle
 import Llm.Limits
 import Http.Client.Config
@@ -188,6 +190,23 @@ def requestInput (body : ByteArray) : Llm.Request.RequestInput :=
     nativeHeaders := []
   }
 
+def openAIRequestInput (body : ByteArray) : Llm.Request.RequestInput :=
+  {
+    provider := Llm.Deployment.ProviderId.openAI
+    operation := .chatCompletions
+    body := body
+    nativeHeaders := []
+  }
+
+def makeOpenAIStore (lookups : IO.Ref Nat) :
+    Llm.Deployment.CredentialRef → IO (Except CredentialError Llm.OpenAI.Credential) :=
+  fun _ => do
+    let current ← lookups.get
+    lookups.set (current + 1)
+    match Llm.OpenAI.Credential.ofSecret "sk-synthetic-openai-client-test" with
+    | .ok credential => pure (.ok credential)
+    | .error _ => pure (.error .refused)
+
 def makeStore (scenario : String) (lookups : IO.Ref Nat) :
     Llm.Deployment.CredentialRef → IO (Except CredentialError Llm.DeepSeek.Credential) :=
   fun _ => do
@@ -217,7 +236,12 @@ structure CheckInput where
   finiteErrorObjectResponse : ByteArray
   finiteEmptyObjectResponse : ByteArray
   finiteInvalidResponse : ByteArray
+  openAIFiniteRequest : ByteArray
+  openAIStreamRequest : ByteArray
+  openAIFiniteResponse : ByteArray
+  openAIStreamResponse : ByteArray
   lookups : IO.Ref Nat
+  openAILookups : IO.Ref Nat
 
 def baseMarkerEntries (port : Nat) (input : CheckInput) :
     List (String × String × String) :=
@@ -246,7 +270,19 @@ def makeRegistry (port : Nat) : Except Llm.Error.Error Llm.Deployment.Deployment
     apiVersion := some "v-syn-2026-01"
     credentialRef := credentialRef
     usageRole := .owner }
-  Llm.Deployment.DeploymentRegistry.ofList [deployment]
+  let openaiId ← Llm.Deployment.DeploymentId.ofString "openai-synthetic"
+  let openaiCredentialRef ← Llm.Deployment.CredentialRef.ofString "synthetic-openai-client"
+  let openaiDeployment : Llm.Deployment.Deployment := {
+    id := openaiId
+    provider := Llm.Deployment.ProviderId.openAI
+    operation := .chatCompletions
+    requestedModel := "gpt-synthetic-chat"
+    upstreamModel := none
+    origin := origin
+    apiVersion := none
+    credentialRef := openaiCredentialRef
+    usageRole := .owner }
+  Llm.Deployment.DeploymentRegistry.ofList [deployment, openaiDeployment]
 
 namespace Scenario
 
@@ -1474,6 +1510,126 @@ def runStreamObservationCapScenario (client : Client 256) (input : CheckInput)
       quiet failures "stream-observation-cap credential_lookup_count=1"
         ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
 
+def runOpenAIFiniteScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  match ← inspect client (openAIRequestInput input.openAIFiniteRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"openai-finite exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == input.openAIFiniteResponse))
+      emit "observation_provider" first.provider.value
+      emit "requested_model" first.requestedModel
+      emit "observation_outcome" (outcomeText first.outcome)
+      emit "usage_availability" (availabilityText first.usage.availability)
+      emit "usage_input" (countText first.usage.input)
+      emit "usage_output" (countText first.usage.output)
+      emit "usage_total" (countText first.usage.totalReported)
+      emit "usage_cache_read" (countText first.usage.cacheRead)
+      emit "usage_reasoning" (countText first.usage.reasoning)
+      emit "observed_model" (observationModel first)
+      emit "sse_events" (toString first.sseEvents)
+      emit "trailing_usage" (toString first.trailingUsage)
+      emit "response_bytes" (toString first.responseBytes)
+      emit "terminal_observations" (toString (distinctObservations first second))
+      emit "result_calls" "2"
+      emit "cleanup_count" (toString cleanup)
+      emit "credential_lookup_count" (toString lookups)
+      emit "deepseek_credential_lookup_count" (toString deepSeekLookups)
+      quiet failures "openai-finite head_status=200" (head.status == 200)
+      quiet failures "openai-finite body_match" (body == input.openAIFiniteResponse)
+      quiet failures "openai-finite observation_provider=openai"
+        (first.provider == Llm.Deployment.ProviderId.openAI)
+      quiet failures "openai-finite requested_model=gpt-synthetic-chat"
+        (first.requestedModel == "gpt-synthetic-chat")
+      quiet failures "openai-finite observation_outcome=success"
+        (first.outcome == .success)
+      quiet failures "openai-finite usage_availability=complete"
+        (first.usage.availability == .complete)
+      quiet failures "openai-finite usage_input=9" (first.usage.input == .known 9)
+      quiet failures "openai-finite usage_output=4" (first.usage.output == .known 4)
+      quiet failures "openai-finite usage_total=13"
+        (first.usage.totalReported == .known 13)
+      quiet failures "openai-finite usage_cache_read=2"
+        (first.usage.cacheRead == .known 2)
+      quiet failures "openai-finite usage_reasoning=1"
+        (first.usage.reasoning == .known 1)
+      quiet failures "openai-finite observed_model=gpt-synthetic-chat"
+        (first.observedModel == some "gpt-synthetic-chat")
+      quiet failures "openai-finite sse_events=0" (first.sseEvents == 0)
+      quiet failures "openai-finite trailing_usage=false" (!first.trailingUsage)
+      quiet failures "openai-finite response_bytes matches fixture"
+        (first.responseBytes == input.openAIFiniteResponse.size)
+      quiet failures "openai-finite terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures "openai-finite cleanup_count=1" (cleanup == 1)
+      quiet failures "openai-finite credential_lookup_count=1" (lookups == 1)
+      quiet failures "openai-finite deepseek_credential_lookup_count=0"
+        (deepSeekLookups == 0)
+
+def runOpenAIStreamScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  match ← inspect client (openAIRequestInput input.openAIStreamRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"openai-stream exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == input.openAIStreamResponse))
+      emit "observation_provider" first.provider.value
+      emit "requested_model" first.requestedModel
+      emit "observation_outcome" (outcomeText first.outcome)
+      emit "usage_availability" (availabilityText first.usage.availability)
+      emit "usage_input" (countText first.usage.input)
+      emit "usage_output" (countText first.usage.output)
+      emit "usage_total" (countText first.usage.totalReported)
+      emit "usage_cache_read" (countText first.usage.cacheRead)
+      emit "usage_reasoning" (countText first.usage.reasoning)
+      emit "observed_model" (observationModel first)
+      emit "sse_events" (toString first.sseEvents)
+      emit "trailing_usage" (toString first.trailingUsage)
+      emit "response_bytes" (toString first.responseBytes)
+      emit "terminal_observations" (toString (distinctObservations first second))
+      emit "result_calls" "2"
+      emit "cleanup_count" (toString cleanup)
+      emit "credential_lookup_count" (toString lookups)
+      emit "deepseek_credential_lookup_count" (toString deepSeekLookups)
+      quiet failures "openai-stream head_status=200" (head.status == 200)
+      quiet failures "openai-stream body_match" (body == input.openAIStreamResponse)
+      quiet failures "openai-stream observation_provider=openai"
+        (first.provider == Llm.Deployment.ProviderId.openAI)
+      quiet failures "openai-stream requested_model=gpt-synthetic-chat"
+        (first.requestedModel == "gpt-synthetic-chat")
+      quiet failures "openai-stream observation_outcome=success"
+        (first.outcome == .success)
+      quiet failures "openai-stream usage_availability=complete"
+        (first.usage.availability == .complete)
+      quiet failures "openai-stream usage_input=12" (first.usage.input == .known 12)
+      quiet failures "openai-stream usage_output=6" (first.usage.output == .known 6)
+      quiet failures "openai-stream usage_total=18"
+        (first.usage.totalReported == .known 18)
+      quiet failures "openai-stream usage_cache_read=missing"
+        (first.usage.cacheRead == .missing)
+      quiet failures "openai-stream usage_reasoning=missing"
+        (first.usage.reasoning == .missing)
+      quiet failures "openai-stream observed_model=gpt-synthetic-chat"
+        (first.observedModel == some "gpt-synthetic-chat")
+      quiet failures "openai-stream sse_events=3" (first.sseEvents == 3)
+      quiet failures "openai-stream trailing_usage=true" first.trailingUsage
+      quiet failures "openai-stream response_bytes matches fixture"
+        (first.responseBytes == input.openAIStreamResponse.size)
+      quiet failures "openai-stream terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures "openai-stream cleanup_count=1" (cleanup == 1)
+      quiet failures "openai-stream credential_lookup_count=1" (lookups == 1)
+      quiet failures "openai-stream deepseek_credential_lookup_count=0"
+        (deepSeekLookups == 0)
+
 end Scenario
 
 def readBytes (path : String) : IO ByteArray :=
@@ -1501,6 +1657,7 @@ def runScenario (input : CheckInput) : IO UInt32 := do
           if input.scenario == "finite-limit" then 32 else 1048576
         maxResponseBytes := 1048576
         credentialStore := makeStore input.scenario input.lookups
+        openAICredentialStore := makeOpenAIStore input.openAILookups
         hooks := hooks
         clock := clock
         caFile := some input.caFile
@@ -1527,6 +1684,8 @@ def runScenario (input : CheckInput) : IO UInt32 := do
       let driver : LeanIn.Task.Async Unit := do
         emit "scenario" input.scenario
         match input.scenario with
+        | "openai-finite" => Scenario.runOpenAIFiniteScenario client input failures
+        | "openai-stream" => Scenario.runOpenAIStreamScenario client input failures
         | "finite" => Scenario.runFiniteScenario client input failures
         | "finite-no-usage" | "finite-tool-call-no-text" | "finite-error-object" |
             "finite-malformed-empty" | "finite-malformed-invalid" | "finite-non-200-error" =>
@@ -1596,7 +1755,16 @@ def main (args : List String) : IO UInt32 := do
               (fixturesDir ++ "/responses/finite_empty_object.json")
             let finiteInvalidResponse ← readBytes
               (fixturesDir ++ "/responses/finite_invalid.json")
+            let openAIFiniteRequest ← readBytes
+              (fixturesDir ++ "/openai/requests/finite.json")
+            let openAIStreamRequest ← readBytes
+              (fixturesDir ++ "/openai/requests/stream.json")
+            let openAIFiniteResponse ← readBytes
+              (fixturesDir ++ "/openai/responses/finite.json")
+            let openAIStreamResponse ← readBytes
+              (fixturesDir ++ "/openai/responses/stream_usage.sse")
             let lookups ← IO.mkRef (0 : Nat)
+            let openAILookups ← IO.mkRef (0 : Nat)
             runScenario {
               scenario := scenario
               port := port
@@ -1613,7 +1781,12 @@ def main (args : List String) : IO UInt32 := do
               finiteErrorObjectResponse := finiteErrorObjectResponse
               finiteEmptyObjectResponse := finiteEmptyObjectResponse
               finiteInvalidResponse := finiteInvalidResponse
-              lookups := lookups }
+              openAIFiniteRequest := openAIFiniteRequest
+              openAIStreamRequest := openAIStreamRequest
+              openAIFiniteResponse := openAIFiniteResponse
+              openAIStreamResponse := openAIStreamResponse
+              lookups := lookups
+              openAILookups := openAILookups }
           catch error =>
             IO.eprintln s!"fixture read failed: {error}"
             pure 2
