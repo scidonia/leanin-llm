@@ -2,7 +2,9 @@ import Lake
 open System Lake DSL
 
 /-!
-The `client-leanin` package: a direct LeanIn client for DeepSeek finite and streaming exchanges.
+The `client-leanin` package: a direct LeanIn client for DeepSeek and OpenAI Chat Completions
+finite and streaming exchanges, dispatched on the admitted request's provider through the root
+`Llm` core.
 
 The library `LlmClientLeanin` is the default target and depends on the repository's root `Llm`
 core, LeanIn `v0.37.0` and the `http`/`transport-leanin` packages from `sc-http-lean` `v0.37.0`.
@@ -12,8 +14,8 @@ telemetry package is required. Check executables are non-default targets built b
 
 package «client-leanin» where
   version := v!"0.1.0"
-  description := "A direct LeanIn client for DeepSeek finite and streaming exchanges."
-  keywords := #["llm", "inference", "deepseek", "leanin", "client", "lean4"]
+  description := "A direct LeanIn client for DeepSeek and OpenAI Chat Completions finite and streaming exchanges."
+  keywords := #["llm", "inference", "deepseek", "openai", "leanin", "client", "lean4"]
   license := "Apache-2.0"
   fixedToolchain := true
 

@@ -1,0 +1,1 @@
+{"id":"chatcmpl-syn-openai-nousage-1","object":"chat.completion","created":1700000210,"model":"gpt-synthetic-chat","choices":[{"index":0,"message":{"role":"assistant","content":"Synthetic OpenAI finite no-usage answer."},"finish_reason":"stop"}]}

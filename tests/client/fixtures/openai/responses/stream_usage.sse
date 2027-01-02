@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-syn-openai-stream-1","object":"chat.completion.chunk","created":1700000202,"model":"gpt-synthetic-chat","choices":[{"index":0,"delta":{"content":"Synthetic ✓ OpenAI stream"},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-syn-openai-stream-1","object":"chat.completion.chunk","created":1700000202,"model":"gpt-synthetic-chat","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}}
+
+data: [DONE]
+

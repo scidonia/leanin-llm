@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-syn-openai-tool-stream-1","object":"chat.completion.chunk","created":1700000212,"model":"gpt-synthetic-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_synthetic_openai_stream_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-openai-tool-stream-1","object":"chat.completion.chunk","created":1700000212,"model":"gpt-synthetic-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"syn\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-syn-openai-tool-stream-1","object":"chat.completion.chunk","created":1700000212,"model":"gpt-synthetic-chat","choices":[],"usage":{"prompt_tokens":14,"completion_tokens":8,"total_tokens":22}}
+
+data: [DONE]
+
