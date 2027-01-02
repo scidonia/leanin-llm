@@ -9,6 +9,7 @@ import Llm.Lifecycle
 import Llm.DeepSeek
 import Llm.DeepSeek.Plan
 import Llm.OpenAI
+import Llm.OpenAI.Responses.Inspect
 
 /-!
 # `Llm`

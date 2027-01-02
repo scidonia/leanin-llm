@@ -4,6 +4,7 @@ import Llm.Json
 import Llm.Deployment
 import Llm.DeepSeek.Inspect
 import Llm.OpenAI.Inspect
+import Llm.OpenAI.Responses.Inspect
 
 /-!
 # `Llm.Request`
@@ -11,7 +12,8 @@ import Llm.OpenAI.Inspect
 Provider-dispatched request admission and the opaque validated request. A caller supplies only a
 provider, an operation, native body bytes and optional native headers; there is no field for a
 host, URL, origin, path, query, authority or caller credential, so a caller target cannot be
-expressed. Admission preserves the input bytes unchanged and exposes only a payload-free summary.
+expressed. Admission accepts DeepSeek and OpenAI Chat Completions requests and OpenAI Responses
+requests, preserves the input bytes unchanged and exposes only a payload-free summary.
 -/
 
 namespace Llm.Request
@@ -400,26 +402,36 @@ private def admitOpenAI (limits : RequestLimits) (input : RequestInput) :
     Except Error ValidatedRequest := do
   match input.operation with
   | .chatCompletions => pure ()
+  | .responses => pure ()
   | _ => throw { code := .unsupportedParameter, param := some "operation" }
   match input.nativeHeaders with
   | [] => pure ()
   | _ :: _ => throw { code := .unsupportedHeader }
   if limits.exceedsBodyBytes input.body.size then
     throw { code := .requestTooLarge }
-  let inspected ← Llm.OpenAI.Inspect.inspectBody limits input.body
+  let inspected ←
+    match input.operation with
+    | .chatCompletions =>
+        let chat ← Llm.OpenAI.Inspect.inspectBody limits input.body
+        pure (chat.model, chat.mode)
+    | .responses =>
+        let responses ← Llm.OpenAI.Responses.Inspect.inspectBody limits input.body
+        pure (responses.model, responses.mode)
+    | _ => throw { code := .unsupportedParameter, param := some "operation" }
   let summaryValue : RequestSummary := {
     provider := input.provider
     operation := input.operation
-    requestedModel := inspected.model
-    mode := inspected.mode
+    requestedModel := inspected.1
+    mode := inspected.2
     bodyBytesCount := input.body.size
     nativeHeaderCount := input.nativeHeaders.length
   }
   pure (mkValidatedRequest summaryValue input.body)
 
-/-- Admit a native request under the request limits, dispatching by provider. Unknown providers,
-unsupported operations, caller native headers and over-limit bodies are refused before any JSON
-is parsed. -/
+/-- Admit a native request under the request limits, dispatching by provider and operation.
+DeepSeek accepts `.chatCompletions`; OpenAI accepts `.chatCompletions` and `.responses`. Unknown
+providers, unsupported operations, caller native headers and over-limit bodies are refused before
+any JSON is parsed. -/
 def admit (limits : RequestLimits) (input : RequestInput) : Except Error ValidatedRequest :=
   match input.provider.value with
   | "deepseek" => admitDeepSeek limits input

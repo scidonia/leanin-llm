@@ -1,5 +1,6 @@
 import Llm.Request
 import Llm.OpenAI.Inspect
+import Llm.OpenAI.Responses.Inspect
 import Llm.OpenAI.Plan
 import Llm.OpenAI.Finite
 import Llm.OpenAI.Observe
@@ -8,9 +9,10 @@ import Llm.OpenAI.Observe
 # `Llm.OpenAI`
 
 Provider facade for OpenAI: request admission through the provider-dispatched
-`Llm.Request.admit`, planning and prepared upstream requests through `Llm.OpenAI.Plan`,
-finite-response classification through `Llm.OpenAI.Finite`, and streaming observation through
-`Llm.OpenAI.Observe`.
+`Llm.Request.admit` for Chat Completions and Responses (with the Responses inspector in
+`Llm.OpenAI.Responses.Inspect`), planning and prepared upstream requests through
+`Llm.OpenAI.Plan`, finite-response classification through `Llm.OpenAI.Finite`, and streaming
+observation through `Llm.OpenAI.Observe`.
 -/
 
 namespace Llm.OpenAI
