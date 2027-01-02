@@ -5,6 +5,8 @@ import Llm.Usage
 import Llm.Pricing
 import Llm.Deployment
 import Llm.Request
+import Llm.Anthropic
+import Llm.Anthropic.Inspect
 import Llm.Lifecycle
 import Llm.DeepSeek
 import Llm.DeepSeek.Plan

@@ -5,6 +5,7 @@ import Llm.Deployment
 import Llm.DeepSeek.Inspect
 import Llm.OpenAI.Inspect
 import Llm.OpenAI.Responses.Inspect
+import Llm.Anthropic.Inspect
 
 /-!
 # `Llm.Request`
@@ -12,8 +13,9 @@ import Llm.OpenAI.Responses.Inspect
 Provider-dispatched request admission and the opaque validated request. A caller supplies only a
 provider, an operation, native body bytes and optional native headers; there is no field for a
 host, URL, origin, path, query, authority or caller credential, so a caller target cannot be
-expressed. Admission accepts DeepSeek and OpenAI Chat Completions requests and OpenAI Responses
-requests, preserves the input bytes unchanged and exposes only a payload-free summary.
+expressed. Admission accepts DeepSeek and OpenAI Chat Completions requests, OpenAI Responses
+requests and Anthropic Messages requests, preserves the input bytes unchanged and exposes only a
+payload-free summary.
 -/
 
 namespace Llm.Request
@@ -119,6 +121,10 @@ def planOrigin (plan : ExchangePlan) : Origin :=
 /-- The optional API version of the deployment selected for a plan. -/
 def planApiVersion (plan : ExchangePlan) : Option String :=
   (exchangePlanImpl plan).deploymentValue.apiVersion
+
+/-- The optional beta version of the deployment selected for a plan. -/
+def planBetaVersion (plan : ExchangePlan) : Option String :=
+  (exchangePlanImpl plan).deploymentValue.betaVersion
 
 /-- The non-secret credential reference of the deployment selected for a plan. -/
 def planCredentialRef (plan : ExchangePlan) : CredentialRef :=
@@ -406,6 +412,27 @@ private def admitDeepSeek (limits : RequestLimits) (input : RequestInput) :
   }
   pure (mkValidatedRequest summaryValue input.body)
 
+private def admitAnthropic (limits : RequestLimits) (input : RequestInput) :
+    Except Error ValidatedRequest := do
+  match input.operation with
+  | .messages => pure ()
+  | _ => throw { code := .unsupportedParameter, param := some "operation" }
+  match input.nativeHeaders with
+  | [] => pure ()
+  | _ :: _ => throw { code := .unsupportedHeader }
+  if limits.exceedsBodyBytes input.body.size then
+    throw { code := .requestTooLarge }
+  let inspected ← Llm.Anthropic.Inspect.inspectBody limits input.body
+  let summaryValue : RequestSummary := {
+    provider := input.provider
+    operation := input.operation
+    requestedModel := inspected.model
+    mode := inspected.mode
+    bodyBytesCount := input.body.size
+    nativeHeaderCount := input.nativeHeaders.length
+  }
+  pure (mkValidatedRequest summaryValue input.body)
+
 private def admitOpenAI (limits : RequestLimits) (input : RequestInput) :
     Except Error ValidatedRequest := do
   match input.operation with
@@ -437,13 +464,14 @@ private def admitOpenAI (limits : RequestLimits) (input : RequestInput) :
   pure (mkValidatedRequest summaryValue input.body)
 
 /-- Admit a native request under the request limits, dispatching by provider and operation.
-DeepSeek accepts `.chatCompletions`; OpenAI accepts `.chatCompletions` and `.responses`. Unknown
-providers, unsupported operations, caller native headers and over-limit bodies are refused before
-any JSON is parsed. -/
+DeepSeek accepts `.chatCompletions`; OpenAI accepts `.chatCompletions` and `.responses`;
+Anthropic accepts `.messages`. Unknown providers, unsupported operations, caller native headers
+and over-limit bodies are refused before any JSON is parsed. -/
 def admit (limits : RequestLimits) (input : RequestInput) : Except Error ValidatedRequest :=
   match input.provider.value with
   | "deepseek" => admitDeepSeek limits input
   | "openai" => admitOpenAI limits input
+  | "anthropic" => admitAnthropic limits input
   | _ => .error { code := .unsupportedParameter, param := some "provider" }
 
 end Llm.Request
