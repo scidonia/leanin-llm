@@ -14,8 +14,12 @@ import LlmClientLeanin.Client
 /-!
 # `LlmClientLeanin`
 
-A direct LeanIn client for DeepSeek finite and streaming exchanges, carried over the pinned
-`TransportLeanin.Client.Standalone` with no HTTP server, gateway or telemetry dependency.
+A direct LeanIn client for DeepSeek and OpenAI Chat Completions finite and streaming exchanges,
+carried over the pinned `TransportLeanin.Client.Standalone` with no HTTP server, gateway or
+telemetry dependency. Exchanges dispatch on the admitted request's provider through the core's
+`Llm.DeepSeek` or `Llm.OpenAI` admission, deployment planning, provider-prepared upstream request,
+finite classification and streaming observer, and look up the provider-selected credential once
+at dispatch; unknown providers are refused at admission before any credential lookup.
 
 The public vocabulary is re-exported here: `CredentialError`, `ExchangeError`, `ResponseHead`,
 `ExchangeOptions`, `FiniteResult`, `ClientConfig`, `Client`, `ExchangeHandle`, `Wire`,

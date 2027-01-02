@@ -4,10 +4,12 @@
 
   A LeanIn program with no HTTP server drives the public `LlmClientLeanin.Client` and
   `ExchangeHandle` boundary against a scripted loopback TLS stub. It constructs a synthetic
-  deployment registry (origin `https://127.0.0.1:<port>`, requested model `deepseek-chat`,
-  optional `apiVersion`, usage role `.owner`) and a synthetic credential store that counts
-  lookups and returns `sk-synthetic-client-test`. Structured observations are printed as
-  `name=value` lines; the process exits nonzero on any failed assertion.
+  deployment registry (origin `https://127.0.0.1:<port>`) with `deepseek-synthetic`
+  (requested model `deepseek-chat`, optional `apiVersion`) and `openai-synthetic` (requested
+  model `gpt-synthetic-chat`) entries, usage role `.owner`, and provider credential stores that
+  count lookups and return synthetic `sk-synthetic-client-test` or
+  `sk-synthetic-openai-client-test` values. Structured observations are printed as `name=value`
+  lines; the process exits nonzero on any failed assertion.
 
   Usage: `client-check <scenario> <port> <caFile> <fixturesDir> <syncDir>`
 -/

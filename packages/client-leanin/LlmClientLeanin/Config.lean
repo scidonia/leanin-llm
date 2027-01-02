@@ -12,8 +12,8 @@ import LlmClientLeanin.Error
 
 The public value vocabulary the client exchanges use: the response head, per-exchange options,
 the finite result, and the trusted deployment, TLS and runtime configuration. Every value is
-payload-free or configuration only; the credential lookup is a caller-supplied function that runs
-at dispatch and is never stored.
+payload-free or configuration only; the provider credential lookups are caller-supplied functions
+that run at dispatch and are never stored.
 -/
 
 namespace LlmClientLeanin
