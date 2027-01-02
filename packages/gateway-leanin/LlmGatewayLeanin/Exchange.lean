@@ -7,6 +7,7 @@ import LeanIn.Task.Slot
 import Std.Sync.Mutex
 import LlmClientLeanin
 import Llm.DeepSeek
+import Llm.OpenAI
 import LlmGatewayLeanin.Config
 import LlmGatewayLeanin.Error
 import LlmGatewayLeanin.Delivery
@@ -58,14 +59,28 @@ def mapClientError : LlmClientLeanin.ExchangeError → GatewayError
 def isSafeProviderStatus (status : Nat) : Bool :=
   (400 ≤ status && status < 600) && status != 401 && status != 403
 
+/-- Extract the bounded provider error code-or-type from a non-200 finite response body,
+dispatching on the planned or observed provider. Unknown providers yield `none`. -/
+def providerErrorCodeOrType (provider : Llm.Deployment.ProviderId) (body : ByteArray) :
+    Option String :=
+  match provider.value with
+  | "deepseek" =>
+      match Llm.DeepSeek.parseFiniteSnapshot body with
+      | .ok snapshot =>
+          Llm.DeepSeek.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
+      | .error _ => none
+  | "openai" =>
+      match Llm.OpenAI.parseFiniteSnapshot body with
+      | .ok snapshot =>
+          Llm.OpenAI.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
+      | .error _ => none
+  | _ => none
+
 private def providerCode? (finite : LlmClientLeanin.FiniteResult) : Option String :=
   match finite.observation.outcome with
   | .providerError _ (some code) => some code
   | .providerError (some _) none =>
-      match Llm.DeepSeek.parseFiniteSnapshot finite.body with
-      | .ok snapshot =>
-          Llm.DeepSeek.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
-      | .error _ => none
+      providerErrorCodeOrType finite.observation.provider finite.body
   | _ => none
 
 /-- Map a finite client result to either the success to relay or a closed sanitised gateway
@@ -163,6 +178,15 @@ private def safeCredentialStore (config : GatewayConfig) :
   fun reference => do
     try
       config.credentialStore reference
+    catch _ =>
+      pure (.error .refused)
+
+private def safeOpenAICredentialStore (config : GatewayConfig) :
+    Llm.Deployment.CredentialRef →
+      IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) :=
+  fun reference => do
+    try
+      config.openAICredentialStore reference
     catch _ =>
       pure (.error .refused)
 
@@ -556,6 +580,7 @@ def new (config : GatewayConfig) : IO Runner := do
     finiteMaxResponseBytes := config.maxResponseBytes
     maxResponseBytes := config.maxResponseBytes
     credentialStore := safeCredentialStore config
+    openAICredentialStore := safeOpenAICredentialStore config
     hooks := config.hooks
     clock := config.clock
     caFile := config.caFile

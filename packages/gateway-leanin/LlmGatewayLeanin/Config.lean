@@ -2,6 +2,7 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import Llm.Deployment
 import Llm.DeepSeek.Plan
+import Llm.OpenAI.Plan
 import Llm.Limits
 import LlmClientLeanin.Config
 import LlmGatewayLeanin.Error
@@ -20,6 +21,9 @@ namespace LlmGatewayLeanin
 
 /-- The exact ingress path of the DeepSeek Chat Completions route. -/
 def chatCompletionsPath : String := "/deepseek/v1/chat/completions"
+
+/-- The exact ingress path of the OpenAI Chat Completions route. -/
+def openAIChatCompletionsPath : String := "/openai/v1/chat/completions"
 
 private structure StaticBearerImpl where
   secretBytes : ByteArray
@@ -127,6 +131,10 @@ structure GatewayConfig where
   spawn failure and admission, credential or other pre-dispatch refusal emit no record and make
   no provider call. -/
   onExchange : Delivery.ExchangeObserver := fun _ => pure ()
+  /-- The OpenAI credential lookup, consulted only at dispatch after authentication, admission,
+  deployment selection and permit reservation. Defaults to closed refusal. -/
+  openAICredentialStore : Llm.Deployment.CredentialRef →
+    IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) := fun _ => pure (.error .refused)
 
 namespace GatewayConfig
 
@@ -150,7 +158,10 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     (handoffDeadlineMs : Nat := 5000)
     (maxPendingHandoffs : Nat := 4)
     (onExchange : Delivery.ExchangeObserver := fun _ => pure ())
-    (shutdownDeadlineMs : Nat := 5000) :
+    (shutdownDeadlineMs : Nat := 5000)
+    (openAICredentialStore : Llm.Deployment.CredentialRef →
+      IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) :=
+        fun _ => pure (.error .refused)) :
     Except GatewayError GatewayConfig := do
   let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
     | .ok registry => pure registry
@@ -189,6 +200,7 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     maxPendingHandoffs := maxPendingHandoffs
     shutdownDeadlineMs := shutdownDeadlineMs
     onExchange := onExchange
+    openAICredentialStore := openAICredentialStore
   }
 
 end GatewayConfig

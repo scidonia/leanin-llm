@@ -34,6 +34,7 @@ open LlmGatewayLeanin
 
 abbrev bearerSecret : String := "synthetic-gateway-caller-bearer"
 abbrev providerSecret : String := "sk-synthetic-gateway-provider-key"
+abbrev openAIProviderSecret : String := "sk-synthetic-gateway-openai-key"
 abbrev maxBodyBytes : Nat := 512
 abbrev maxResponseBytes : Nat := 4096
 abbrev exchangeDeadlineMs : Nat := 1500
@@ -48,6 +49,8 @@ structure CheckState where
   syncDir : String
   lookups : IO.Ref Nat
   storeMode : IO.Ref String
+  openAILookups : IO.Ref Nat
+  openAIStoreMode : IO.Ref String
   failures : IO.Ref (Array String)
   records : IO.Ref (Array Delivery.GatewayExchangeRecord)
   hooks : LeanIn.Runtime.Hooks
@@ -762,6 +765,18 @@ private def deliveryOutcomeText : Delivery.DeliveryOutcome → String
 private def snapshot (ctx : CheckState) : IO (Nat × Nat) := do
   pure (← ctx.lookups.get, ← stubRequestCount ctx)
 
+private structure ProviderSnapshot where
+  deepSeekLookups : Nat
+  openAILookups : Nat
+  upstreamRequests : Nat
+
+private def snapshotProviders (ctx : CheckState) : IO ProviderSnapshot := do
+  pure {
+    deepSeekLookups := ← ctx.lookups.get
+    openAILookups := ← ctx.openAILookups.get
+    upstreamRequests := ← stubRequestCount ctx
+  }
+
 private def expectNoProvider (ctx : CheckState) (label : String) (before : Nat × Nat) :
     IO Unit := do
   expectNat ctx (label ++ ".credential_lookup_count")
@@ -776,15 +791,35 @@ private def expectDispatched (ctx : CheckState) (label : String) (before : Nat �
   expectNat ctx (label ++ ".upstream_request_count")
     (before.2 + 1) (← stubRequestCount ctx)
 
+private def expectNoProviderProviders (ctx : CheckState) (label : String)
+    (before : ProviderSnapshot) : IO Unit := do
+  expectNat ctx (label ++ ".deepseek_credential_lookup_count")
+    before.deepSeekLookups (← ctx.lookups.get)
+  expectNat ctx (label ++ ".openai_credential_lookup_count")
+    before.openAILookups (← ctx.openAILookups.get)
+  expectNat ctx (label ++ ".upstream_request_count")
+    before.upstreamRequests (← stubRequestCount ctx)
+
+private def expectDispatchedOpenAI (ctx : CheckState) (label : String)
+    (before : ProviderSnapshot) : IO Unit := do
+  expectNat ctx (label ++ ".deepseek_credential_lookup_count")
+    before.deepSeekLookups (← ctx.lookups.get)
+  expectNat ctx (label ++ ".openai_credential_lookup_count")
+    (before.openAILookups + 1) (← ctx.openAILookups.get)
+  expectNat ctx (label ++ ".upstream_request_count")
+    (before.upstreamRequests + 1) (← stubRequestCount ctx)
+
 private def checkUpstreamRequest (ctx : CheckState) (label : String) (number : Nat)
-    (fixtureBytes : ByteArray) (expectedAccept : String := "application/json") : IO Unit := do
+    (fixtureBytes : ByteArray) (expectedAccept : String := "application/json")
+    (expectedPath : String := "/chat/completions")
+    (expectedAuthorization : String := "Bearer " ++ providerSecret) : IO Unit := do
   expectEq ctx (label ++ ".upstream_method") "POST" (← stubField ctx number "method")
-  expectEq ctx (label ++ ".upstream_path") "/chat/completions"
+  expectEq ctx (label ++ ".upstream_path") expectedPath
     (← stubField ctx number "path")
   expectEq ctx (label ++ ".upstream_host") s!"127.0.0.1:{ctx.stubPort}"
     (← stubField ctx number "host")
   expectEq ctx (label ++ ".upstream_authorization")
-    ("Bearer " ++ providerSecret) (← stubField ctx number "authorization")
+    expectedAuthorization (← stubField ctx number "authorization")
   expectEq ctx (label ++ ".upstream_authorization_count") "1"
     (← stubField ctx number "authorization_count")
   expectEq ctx (label ++ ".upstream_content_type") "application/json"
@@ -827,14 +862,38 @@ private def makeCredentialStore (lookups : IO.Ref Nat) (storeMode : IO.Ref Strin
         | .ok credential => pure (.ok credential)
         | .error _ => pure (.error .refused)
 
-private def mkDeployment (id model origin : String) (upstreamModel : Option String := none) :
+private def makeOpenAICredentialStore (lookups : IO.Ref Nat) (storeMode : IO.Ref String) :
+    Llm.Deployment.CredentialRef →
+      IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) :=
+  fun _ => do
+    lookups.modify fun n => n + 1
+    let mode ← storeMode.get
+    match mode with
+    | "missing" => pure (.error .missing)
+    | "refused" => pure (.error .refused)
+    | "throw" => throw (IO.userError "synthetic OpenAI credential store failure")
+    | _ =>
+        match Llm.OpenAI.Credential.ofSecret openAIProviderSecret with
+        | .ok credential => pure (.ok credential)
+        | .error _ => pure (.error .refused)
+
+private def expectOpenAIProviderSecretAbsent (ctx : CheckState) (label : String)
+    (body : ByteArray) : IO Unit := do
+  let bodyText := (String.fromUTF8? body).getD ""
+  expect ctx (label ++ ".openai_provider_secret_absent")
+    (!containsSubstr bodyText openAIProviderSecret)
+  expect ctx (label ++ ".openai_provider_secret_detector_control")
+    (containsSubstr ("Authorization: Bearer " ++ openAIProviderSecret) openAIProviderSecret)
+
+private def mkDeployment (id model origin : String) (upstreamModel : Option String := none)
+    (provider : Llm.Deployment.ProviderId := Llm.Deployment.ProviderId.deepSeek) :
     Except Llm.Error.Error Llm.Deployment.Deployment := do
   let idV ← Llm.Deployment.DeploymentId.ofString id
   let originV ← Llm.Deployment.Origin.ofString origin
   let crefV ← Llm.Deployment.CredentialRef.ofString "synthetic-gateway"
   pure {
     id := idV
-    provider := Llm.Deployment.ProviderId.deepSeek
+    provider := provider
     operation := .chatCompletions
     requestedModel := model
     upstreamModel := upstreamModel
@@ -854,7 +913,12 @@ private def buildDeployments (stubPort : Nat) :
     s!"https://127.0.0.1:{stubPort}" (some "deepseek-other")
   let closed ← mkDeployment "deepseek-closed-main" "deepseek-closed"
     "https://127.0.0.1:1"
-  pure [chat, reasoner, rewrite, closed]
+  let openAIChat ← mkDeployment "openai-chat-main" "gpt-synthetic-gateway"
+    s!"https://127.0.0.1:{stubPort}" none Llm.Deployment.ProviderId.openAI
+  let openAIRewrite ← mkDeployment "openai-rewrite-main" "gpt-synthetic-rewrite"
+    s!"https://127.0.0.1:{stubPort}" (some "gpt-synthetic-other")
+    Llm.Deployment.ProviderId.openAI
+  pure [chat, reasoner, rewrite, closed, openAIChat, openAIRewrite]
 
 /-! ## Scenario helpers -/
 
@@ -1132,7 +1196,9 @@ private def scenarioDeploymentDuplicate (ctx : CheckState) : IO Unit := do
           | first :: _ =>
               let duplicateList := deployments ++ [first]
               match GatewayConfig.create duplicateList bearer
-                  (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock with
+                  (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+                  (openAICredentialStore :=
+                    makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode) with
               | .ok _ => recordFailure ctx "deployment-duplicate-key.accepted"
               | .error error =>
                   match error with
@@ -1411,6 +1477,349 @@ private def scenarioCapacity (ctx : CheckState) : IO Unit := do
     (← stubRequestCount ctx)
   checkUpstreamRequest ctx "capacity.first_request" (before.2 + 1) body
 
+private def openAILimitBody (size : Nat) : ByteArray :=
+  let base :=
+    "{\"model\":\"gpt-synthetic-gateway\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"limit-openai\"}]}".toUTF8
+  if size <= base.size then
+    base.extract 0 size
+  else
+    let padding := ByteArray.mk ((List.replicate (size - base.size) (32 : UInt8)).toArray)
+    base ++ padding
+
+private def sendOpenAIRequest (ctx : CheckState) (target : String) (body : ByteArray)
+    (headers : List (String × String)) : IO ParsedResponse :=
+  sendRaw ctx (buildRequest "POST" target "HTTP/1.1" headers body)
+
+private def sendOpenAIValid (ctx : CheckState) (body : ByteArray) : IO ParsedResponse := do
+  sendOpenAIRequest ctx openAIChatCompletionsPath body (defaultHeaders ctx body)
+
+private def expectOpenAIRefusal (ctx : CheckState) (label scenario : String)
+    (request : ByteArray) (status : Nat) (code : String) (errorType : String)
+    (param : Option String) : IO Unit := do
+  setScenario ctx scenario
+  let before ← snapshotProviders ctx
+  let response ← sendRaw ctx request
+  assertError ctx label response status code errorType param
+  expectNoProviderProviders ctx label before
+
+private def scenarioOpenAIRoute (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let headers := defaultHeaders ctx body
+  let methodRequest := buildRequest "GET" openAIChatCompletionsPath "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.method" "openai-success" methodRequest 405
+    "method_not_allowed" "invalid_request_error" none
+  let versionRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.0" headers body
+  expectOpenAIRefusal ctx "openai-route.version" "openai-success" versionRequest 400
+    "invalid_request" "invalid_request_error" (some "version")
+  let queryRequest := buildRequest "POST"
+    "/openai/v1/chat/completions?api-version=1" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.query" "openai-success" queryRequest 404
+    "route_not_found" "invalid_request_error" none
+  let trailingRequest := buildRequest "POST"
+    "/openai/v1/chat/completions/" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.trailing" "openai-success" trailingRequest 404
+    "route_not_found" "invalid_request_error" none
+  let otherRequest := buildRequest "POST" "/openai/v1/other" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.other_path" "openai-success" otherRequest 404
+    "route_not_found" "invalid_request_error" none
+  let bareRequest := buildRequest "POST" "/v1/chat/completions" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.bare_path" "openai-success" bareRequest 404
+    "route_not_found" "invalid_request_error" none
+  let completionsRequest := buildRequest "POST"
+    "/openai/v1/completions" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.completions" "openai-success"
+    completionsRequest 404 "route_not_found" "invalid_request_error" none
+  let unknownHeaderRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (headers ++ [("X-Forwarded-For", "127.0.0.1")]) body
+  expectOpenAIRefusal ctx "openai-route.headers.unknown" "openai-success"
+    unknownHeaderRequest 400 "unsupported_header" "invalid_request_error" (some "x-forwarded-for")
+  let duplicateTypeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (headers ++ [("Content-Type", "application/json")]) body
+  expectOpenAIRefusal ctx "openai-route.headers.duplicate_content_type" "openai-success"
+    duplicateTypeRequest 400 "unsupported_header" "invalid_request_error" (some "content-type")
+  let missingTypeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader headers "Content-Type") body
+  expectOpenAIRefusal ctx "openai-route.headers.missing_content_type" "openai-success"
+    missingTypeRequest 415 "unsupported_media_type" "invalid_request_error" none
+  let wrongTypeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (replaceHeader headers "Content-Type" "text/plain") body
+  expectOpenAIRefusal ctx "openai-route.headers.wrong_content_type" "openai-success"
+    wrongTypeRequest 415 "unsupported_media_type" "invalid_request_error" none
+  setScenario ctx "openai-success"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let charsetHeaders := replaceHeader headers "Content-Type"
+    "application/json; charset=utf-8"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIRequest ctx openAIChatCompletionsPath body charsetHeaders
+  assertSuccess ctx "openai-route.charset" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-route.charset" response.body
+  expectDispatchedOpenAI ctx "openai-route.charset" before
+  checkUpstreamRequest ctx "openai-route.charset" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+
+private def scenarioOpenAIAuth (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let base := defaultHeaders ctx body
+  let missingRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader base "Authorization") body
+  expectOpenAIRefusal ctx "openai-auth.missing" "openai-success" missingRequest 401
+    "unauthorized" "authentication_error" none
+  let malformedBody ← bodyFixture ctx "invalid_json.json"
+  let malformedHeaders := defaultHeaders ctx malformedBody
+  let missingInvalidBodyRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader malformedHeaders "Authorization") malformedBody
+  expectOpenAIRefusal ctx "openai-auth.missing_before_body" "openai-success"
+    missingInvalidBodyRequest 401 "unauthorized" "authentication_error" none
+  let duplicateRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (base ++ [("Authorization", "Bearer wrong-synthetic-token")]) body
+  expectOpenAIRefusal ctx "openai-auth.duplicate" "openai-success" duplicateRequest 401
+    "unauthorized" "authentication_error" none
+  let malformedRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (replaceHeader base "Authorization" "Basic synthetic") body
+  expectOpenAIRefusal ctx "openai-auth.malformed" "openai-success" malformedRequest 401
+    "unauthorized" "authentication_error" none
+  let wrongRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (replaceHeader base "Authorization" "Bearer wrong-synthetic-token") body
+  expectOpenAIRefusal ctx "openai-auth.wrong" "openai-success" wrongRequest 401
+    "unauthorized" "authentication_error" none
+  setScenario ctx "openai-success"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-auth.accepted" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-auth.accepted" response.body
+  expectDispatchedOpenAI ctx "openai-auth.accepted" before
+  checkUpstreamRequest ctx "openai-auth.accepted" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+
+private def scenarioOpenAIAdmission (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let check (label fixture : String) (status : Nat) (code : String)
+      (param : Option String := none) : IO Unit := do
+    let body ← bodyFixture ctx fixture
+    let request := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (defaultHeaders ctx body) body
+    expectOpenAIRefusal ctx label "openai-success" request status code "invalid_request_error" param
+  check "openai-admission.invalid_json" "invalid_json.json" 400 "invalid_json"
+  check "openai-admission.non_object" "non_object_root.json" 400 "invalid_body"
+  check "openai-admission.duplicate_key" "duplicate_nested_key.json" 400 "duplicate_json_key"
+  check "openai-admission.escaped_duplicate" "escaped_duplicate_key.json" 400
+    "duplicate_json_key"
+  check "openai-admission.routing_override" "routing_override.json" 400
+    "routing_override_forbidden" (some "base_url")
+  check "openai-admission.privileged_mode" "privileged_mode.json" 400 "unsupported_mode"
+    (some "web_search")
+  let emptyRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx ByteArray.empty) ByteArray.empty
+  expectOpenAIRefusal ctx "openai-admission.empty_body" "openai-success" emptyRequest 400
+    "empty_body" "invalid_request_error" none
+  setScenario ctx "openai-success"
+  let limitExactBody := openAILimitBody maxBodyBytes
+  let openAISuccessBody ← bodyFixture ctx "responses/openai_success.json"
+  let beforeExact ← snapshotProviders ctx
+  let exactResponse ← sendOpenAIValid ctx limitExactBody
+  assertSuccess ctx "openai-admission.body_limit_exact" exactResponse openAISuccessBody
+  expectOpenAIProviderSecretAbsent ctx "openai-admission.body_limit_exact" exactResponse.body
+  expectDispatchedOpenAI ctx "openai-admission.body_limit_exact" beforeExact
+  checkUpstreamRequest ctx "openai-admission.body_limit_exact"
+    (beforeExact.upstreamRequests + 1) limitExactBody
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  let tooLargeBody := openAILimitBody (maxBodyBytes + 1)
+  let tooLargeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx tooLargeBody) tooLargeBody
+  setScenario ctx "openai-success"
+  let tooLargeBefore ← snapshotProviders ctx
+  let tooLargeResponse ← sendRaw ctx tooLargeRequest
+  expectNat ctx "openai-admission.body_limit_too_large.status" 413 tooLargeResponse.status
+  expectNoProviderProviders ctx "openai-admission.body_limit_too_large" tooLargeBefore
+  let streamedHeaders := removeHeader (defaultHeaders ctx ByteArray.empty) "Content-Length"
+  let streamedHeaders := replaceHeader streamedHeaders "Transfer-Encoding" "chunked"
+  let streamedHeadLines := ("POST " ++ openAIChatCompletionsPath ++ " HTTP/1.1") ::
+    (streamedHeaders.map fun (n, v) => n ++ ": " ++ v)
+  let streamedRequest := (String.intercalate "\r\n" streamedHeadLines ++ "\r\n\r\n").toUTF8
+    ++ chunkedBody tooLargeBody
+  setScenario ctx "openai-success"
+  let streamedBefore ← snapshotProviders ctx
+  let streamedResponse ← sendRaw ctx streamedRequest
+  expect ctx "openai-admission.body_limit_streamed.closed_without_status"
+    (streamedResponse.status == 0)
+  expectNoProviderProviders ctx "openai-admission.body_limit_streamed" streamedBefore
+  let payload ← bodyFixture ctx "openai_success_chat.json"
+  let trailerHeaders := removeHeader (defaultHeaders ctx payload) "Content-Length"
+  let trailerHeaders := replaceHeader trailerHeaders "Transfer-Encoding" "chunked"
+  let trailerHeadLines := ("POST " ++ openAIChatCompletionsPath ++ " HTTP/1.1") ::
+    (trailerHeaders.map fun (n, v) => n ++ ": " ++ v)
+  let trailerBody := (natToHex payload.size ++ "\r\n").toUTF8 ++ payload ++ "\r\n".toUTF8
+    ++ "0\r\nX-Synthetic-Trailer: inert\r\n\r\n".toUTF8
+  let trailerRequest := (String.intercalate "\r\n" trailerHeadLines ++ "\r\n\r\n").toUTF8
+    ++ trailerBody
+  expectOpenAIRefusal ctx "openai-admission.body_trailers" "openai-success"
+    trailerRequest 400 "invalid_request" "invalid_request_error" (some "trailer")
+
+private def scenarioOpenAIDeployment (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-deployment.accepted" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-deployment.accepted" response.body
+  expectDispatchedOpenAI ctx "openai-deployment.accepted" before
+  checkUpstreamRequest ctx "openai-deployment.accepted" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  let unknownBody :=
+    "{\"model\":\"gpt-synthetic-unknown\",\"messages\":[{\"role\":\"user\",\"content\":\"unknown\"}]}".toUTF8
+  let unknownRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx unknownBody) unknownBody
+  expectOpenAIRefusal ctx "openai-deployment.unknown" "openai-success" unknownRequest 404
+    "deployment_not_found" "invalid_request_error" none
+  let rewriteBody :=
+    "{\"model\":\"gpt-synthetic-rewrite\",\"messages\":[{\"role\":\"user\",\"content\":\"rewrite\"}]}".toUTF8
+  let rewriteRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx rewriteBody) rewriteBody
+  expectOpenAIRefusal ctx "openai-deployment.rewrite" "openai-success" rewriteRequest 400
+    "model_rewrite_unsupported" "invalid_request_error" none
+
+private def expectOpenAIProviderCredentialFailure (ctx : CheckState) (label mode : String) :
+    IO Unit := do
+  ctx.openAIStoreMode.set mode
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertError ctx label response 500 "provider_credential_failed" "server_error" none
+  expectOpenAIProviderSecretAbsent ctx label response.body
+  expectNat ctx (label ++ ".deepseek_credential_lookup_count")
+    before.deepSeekLookups (← ctx.lookups.get)
+  expectNat ctx (label ++ ".openai_credential_lookup_count")
+    (before.openAILookups + 1) (← ctx.openAILookups.get)
+  expectNat ctx (label ++ ".upstream_request_count")
+    before.upstreamRequests (← stubRequestCount ctx)
+
+private def scenarioOpenAICredential (ctx : CheckState) : IO Unit := do
+  expectOpenAIProviderCredentialFailure ctx "openai-credential.missing" "missing"
+  expectOpenAIProviderCredentialFailure ctx "openai-credential.refused" "refused"
+  expectOpenAIProviderCredentialFailure ctx "openai-credential.throws" "throw"
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let base := defaultHeaders ctx body
+  let before ← snapshotProviders ctx
+  let missingRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader base "Authorization") body
+  let response1 ← sendRaw ctx missingRequest
+  assertError ctx "openai-credential.ordering.missing_auth" response1 401
+    "unauthorized" "authentication_error" none
+  let invalidBody ← bodyFixture ctx "invalid_json.json"
+  let response2 ← sendRaw ctx (buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx invalidBody) invalidBody)
+  assertError ctx "openai-credential.ordering.invalid_json" response2 400 "invalid_json"
+    "invalid_request_error" none
+  let unknownBody :=
+    "{\"model\":\"gpt-synthetic-unknown\",\"messages\":[{\"role\":\"user\",\"content\":\"unknown\"}]}".toUTF8
+  let response3 ← sendRaw ctx (buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx unknownBody) unknownBody)
+  assertError ctx "openai-credential.ordering.unknown_deployment" response3 404
+    "deployment_not_found" "invalid_request_error" none
+  expectNoProviderProviders ctx "openai-credential.ordering" before
+  setScenario ctx "openai-success"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let acceptedBefore ← snapshotProviders ctx
+  let accepted ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-credential.accepted" accepted successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-credential.accepted" accepted.body
+  expectDispatchedOpenAI ctx "openai-credential.accepted" acceptedBefore
+  checkUpstreamRequest ctx "openai-credential.accepted"
+    (acceptedBefore.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  ctx.openAIStoreMode.set "ok"
+
+private def scenarioOpenAIFiniteSuccess (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-finite-success" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-finite-success" response.body
+  expectDispatchedOpenAI ctx "openai-finite-success" before
+  checkUpstreamRequest ctx "openai-finite-success" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+
+private def scenarioOpenAIUpstreamErrorWithHeaders (ctx : CheckState) (label scenario : String)
+    (expectedStatus : Nat) (expectedCode expectedType : String)
+    (expectedRequestId? expectedRetry? : Option String) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx scenario
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertError ctx label response expectedStatus expectedCode expectedType none
+  expectOpenAIProviderSecretAbsent ctx label response.body
+  expectDispatchedOpenAI ctx label before
+  checkUpstreamRequest ctx label (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  match expectedRequestId? with
+  | some value => expectHeader ctx label response "X-Request-Id" value
+  | none => expectHeaderAbsent ctx label response "X-Request-Id"
+  match expectedRetry? with
+  | some value => expectHeader ctx label response "Retry-After" value
+  | none => expectHeaderAbsent ctx label response "Retry-After"
+  let responseText := (String.fromUTF8? response.body).getD ""
+  let providerErrorText ← readFixtureText ctx "responses/openai_provider_error.json"
+  expect ctx (label ++ ".provider_marker_detector_control")
+    (containsSubstr providerErrorText "provider-secret-marker")
+  expect ctx (label ++ ".provider_marker_absent")
+    (!containsSubstr responseText "provider-secret-marker")
+  expect ctx (label ++ ".provider_url_absent")
+    (!containsSubstr responseText "provider.invalid")
+  expect ctx (label ++ ".provider_account_absent")
+    (!containsSubstr responseText "account-9876")
+
+private def scenarioOpenAIUpstreamError (ctx : CheckState) (label scenario : String)
+    (expectedStatus : Nat) (expectedCode expectedType : String) : IO Unit :=
+  scenarioOpenAIUpstreamErrorWithHeaders ctx label scenario expectedStatus expectedCode
+    expectedType none none
+
+private def scenarioOpenAIUpstreamMalformed (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-malformed"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertError ctx "openai-upstream-malformed" response 502 "upstream_failed"
+    "server_error" none
+  expectOpenAIProviderSecretAbsent ctx "openai-upstream-malformed" response.body
+  expectDispatchedOpenAI ctx "openai-upstream-malformed" before
+  let responseText := (String.fromUTF8? response.body).getD ""
+  let malformedText ← readFixtureText ctx "responses/malformed.json"
+  expect ctx "openai-upstream-malformed.marker_detector_control"
+    (containsSubstr malformedText "not-valid-json-provider-marker")
+  expect ctx "openai-upstream-malformed.marker_absent"
+    (!containsSubstr responseText "not-valid-json-provider-marker")
+  expectHeaderAbsent ctx "openai-upstream-malformed" response "Retry-After"
+  expectHeaderAbsent ctx "openai-upstream-malformed" response "X-Request-Id"
+
 private structure ConfigArgs where
   readDeadlineMs : Nat := 30000
   exchangeDeadlineMs : Nat := 1500
@@ -1444,7 +1853,9 @@ private def makeConfigWith (ctx : CheckState) (args : ConfigArgs) :
               (handoffDeadlineMs := args.handoffDeadlineMs)
               (maxPendingHandoffs := args.maxPendingHandoffs)
               (streamLimits := args.streamLimits)
-              (onExchange := onExchange) with
+              (onExchange := onExchange)
+              (openAICredentialStore :=
+                makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode) with
           | .ok config => pure config
           | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
 
@@ -4179,6 +4590,7 @@ private def scenarioOwnerExpiry (ctx : CheckState) : IO Unit := do
     finiteMaxResponseBytes := maxResponseBytes
     maxResponseBytes := maxResponseBytes
     credentialStore := makeCredentialStore ctx.lookups ctx.storeMode
+    openAICredentialStore := makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode
     hooks := ctx.hooks
     clock := ctx.clock
     caFile := some ctx.caFile
@@ -4820,7 +5232,9 @@ private def makeShutdownConfigWith (ctx : CheckState) (args : ConfigArgs)
               (maxPendingHandoffs := args.maxPendingHandoffs)
               (streamLimits := args.streamLimits)
               (onExchange := onExchange)
-              (shutdownDeadlineMs := shutdownDeadlineMs) with
+              (shutdownDeadlineMs := shutdownDeadlineMs)
+              (openAICredentialStore :=
+                makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode) with
           | .ok config => pure config
           | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
 
@@ -4835,6 +5249,8 @@ private def scenarioBoundedShutdownReport (ctx : CheckState) : IO Unit := do
   | some (bearer, deployments) =>
       let defaultResult := GatewayConfig.create deployments bearer
         (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+        (openAICredentialStore :=
+          makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode)
       match defaultResult with
       | .ok config =>
           expectNat ctx "bounded-shutdown-report.config_default_shutdown_deadline" 5000
@@ -4855,6 +5271,8 @@ private def scenarioBoundedShutdownReport (ctx : CheckState) : IO Unit := do
           recordFailure ctx s!"bounded-shutdown-report.config_default_refused: {reprStr error}"
       let zeroResult := GatewayConfig.create deployments bearer
         (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+        (openAICredentialStore :=
+          makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode)
         (shutdownDeadlineMs := 0)
       match zeroResult with
       | .error (.invalidRequest (some "shutdownDeadlineMs")) => pure ()
@@ -5374,6 +5792,65 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "finite-record-timeout" => scenarioFiniteRecordTimeout ctx
   | "finite-record-no-dispatch" => scenarioFiniteRecordNoDispatch ctx
   | "finite-record-mixed" => scenarioFiniteRecordMixed ctx
+  | "openai-route" => scenarioOpenAIRoute ctx
+  | "openai-auth" => scenarioOpenAIAuth ctx
+  | "openai-admission" => scenarioOpenAIAdmission ctx
+  | "openai-deployment" => scenarioOpenAIDeployment ctx
+  | "openai-credential" => scenarioOpenAICredential ctx
+  | "openai-finite-success" => scenarioOpenAIFiniteSuccess ctx
+  | "openai-upstream-error" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-error" "openai-provider-error"
+        502 "upstream_failed" "server_error"
+  | "openai-upstream-status-400" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-400" "openai-status-400"
+        400 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-422" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-422" "openai-status-422"
+        422 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-429" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-429" "openai-status-429"
+        429 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-422-type-only" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-422-type-only"
+        "openai-status-422-type-only" 422 "synthetic_openai_type" "invalid_request_error"
+  | "openai-upstream-status-400-unsafe-code" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-400-unsafe-code"
+        "openai-status-400-unsafe-code" 400 "upstream_error" "invalid_request_error"
+  | "openai-upstream-status-401" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-401" "openai-status-401"
+        502 "upstream_credential_failed" "server_error"
+  | "openai-upstream-status-403" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-403" "openai-status-403"
+        502 "upstream_credential_failed" "server_error"
+  | "openai-upstream-status-500" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-500" "openai-status-500"
+        500 "synthetic_openai_code" "server_error"
+  | "openai-upstream-status-500-long-code" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-500-long-code"
+        "openai-status-500-long-code" 500 "upstream_error" "server_error"
+  | "openai-upstream-status-503" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-503" "openai-status-503"
+        503 "synthetic_openai_code" "server_error"
+  | "openai-upstream-status-429-retry" =>
+      scenarioOpenAIUpstreamErrorWithHeaders ctx "openai-upstream-status-429-retry"
+        "openai-status-429-retry" 429 "synthetic_openai_code" "invalid_request_error"
+        (some "synthetic-openai-request-id-429") (some "120")
+  | "openai-upstream-status-503-retry-date" =>
+      scenarioOpenAIUpstreamErrorWithHeaders ctx "openai-upstream-status-503-retry-date"
+        "openai-status-503-retry-date" 503 "synthetic_openai_code" "server_error"
+        (some "synthetic-openai-request-id-503")
+        (some "Wed, 21 Oct 2026 07:28:00 GMT")
+  | "openai-upstream-status-429-retry-invalid" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-429-retry-invalid"
+        "openai-status-429-retry-invalid" 429 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-429-retry-oversized" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-429-retry-oversized"
+        "openai-status-429-retry-oversized" 429 "synthetic_openai_code"
+        "invalid_request_error"
+  | "openai-upstream-status-500-retry" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-500-retry"
+        "openai-status-500-retry" 500 "synthetic_openai_code" "server_error"
+  | "openai-upstream-malformed" => scenarioOpenAIUpstreamMalformed ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
 private def individualScenarios : List String := [
@@ -5411,7 +5888,17 @@ private def individualScenarios : List String := [
   "stream-delivery-distinction", "stream-deadline-races", "owner-expiry",
   "finite-record-success", "finite-record-provider-error", "finite-record-timeout",
   "finite-record-no-dispatch", "finite-record-mixed", "bounded-shutdown",
-  "bounded-shutdown-report", "bounded-shutdown-incomplete", "shutdown-data-capacity"
+  "bounded-shutdown-report", "bounded-shutdown-incomplete", "shutdown-data-capacity",
+  "openai-route", "openai-auth", "openai-admission", "openai-deployment",
+  "openai-credential", "openai-finite-success", "openai-upstream-error",
+  "openai-upstream-status-400", "openai-upstream-status-422",
+  "openai-upstream-status-429", "openai-upstream-status-422-type-only",
+  "openai-upstream-status-400-unsafe-code", "openai-upstream-status-401",
+  "openai-upstream-status-403", "openai-upstream-status-500",
+  "openai-upstream-status-500-long-code", "openai-upstream-status-503",
+  "openai-upstream-status-429-retry", "openai-upstream-status-503-retry-date",
+  "openai-upstream-status-429-retry-invalid", "openai-upstream-status-429-retry-oversized",
+  "openai-upstream-status-500-retry", "openai-upstream-malformed"
 ]
 
 private def addUnique (items : List String) (item : String) : List String :=
@@ -5455,6 +5942,16 @@ private def expandScenario (name : String) : List String :=
       "bounded-shutdown-incomplete", "shutdown-data-capacity"]
   | "finite" => ["finite-record-success", "finite-record-provider-error",
       "finite-record-timeout", "finite-record-no-dispatch", "finite-record-mixed"]
+  | "openai" => ["openai-route", "openai-auth", "openai-admission", "openai-deployment",
+      "openai-credential", "openai-finite-success", "openai-upstream-error",
+      "openai-upstream-status-400", "openai-upstream-status-422",
+      "openai-upstream-status-429", "openai-upstream-status-422-type-only",
+      "openai-upstream-status-400-unsafe-code", "openai-upstream-status-401",
+      "openai-upstream-status-403", "openai-upstream-status-500",
+      "openai-upstream-status-500-long-code", "openai-upstream-status-503",
+      "openai-upstream-status-429-retry", "openai-upstream-status-503-retry-date",
+      "openai-upstream-status-429-retry-invalid", "openai-upstream-status-429-retry-oversized",
+      "openai-upstream-status-500-retry", "openai-upstream-malformed"]
   | "all" => individualScenarios
   | other => [other]
 
@@ -5474,6 +5971,8 @@ def run (args : List String) : IO UInt32 := do
           let clock := LeanIn.Runtime.Clock.live hooks
           let lookups ← IO.mkRef (0 : Nat)
           let storeMode ← IO.mkRef "ok"
+          let openAILookups ← IO.mkRef (0 : Nat)
+          let openAIStoreMode ← IO.mkRef "ok"
           let failures ← IO.mkRef (#[] : Array String)
           let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
           let config ← makeConfig {
@@ -5484,6 +5983,8 @@ def run (args : List String) : IO UInt32 := do
             syncDir := syncDir
             lookups := lookups
             storeMode := storeMode
+            openAILookups := openAILookups
+            openAIStoreMode := openAIStoreMode
             failures := failures
             records := records
             hooks := hooks
@@ -5499,6 +6000,8 @@ def run (args : List String) : IO UInt32 := do
             syncDir := syncDir
             lookups := lookups
             storeMode := storeMode
+            openAILookups := openAILookups
+            openAIStoreMode := openAIStoreMode
             failures := failures
             records := records
             hooks := hooks

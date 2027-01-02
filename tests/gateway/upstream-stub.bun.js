@@ -32,6 +32,21 @@ const longCodeErrorResponse = fs.readFileSync(
   path.join(fixturesDir, "responses", "provider_error_long_code.json"),
 );
 const malformedResponse = fs.readFileSync(path.join(fixturesDir, "responses", "malformed.json"));
+const openaiSuccessResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_success.json"),
+);
+const openaiProviderErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error.json"),
+);
+const openaiTypeOnlyErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error_type_only.json"),
+);
+const openaiBadCodeErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error_bad_code.json"),
+);
+const openaiLongCodeErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error_long_code.json"),
+);
 const streamSuccessSse = fs.readFileSync(
   path.join(fixturesDir, "responses", "stream_success.sse"),
 );
@@ -344,6 +359,111 @@ function handleRequest(socket, request) {
   socket.requestRecord = record;
   writeReports();
 
+  if (scenario === "openai-success") {
+    sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+    return;
+  }
+  if (scenario === "openai-provider-error") {
+    sendResponse(socket, 200, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-400") {
+    sendResponse(socket, 400, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-422") {
+    sendResponse(socket, 422, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-422-type-only") {
+    sendResponse(socket, 422, [], "application/json", openaiTypeOnlyErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-400-unsafe-code") {
+    sendResponse(socket, 400, [], "application/json", openaiBadCodeErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-429") {
+    sendResponse(socket, 429, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-429-retry") {
+    sendResponse(
+      socket,
+      429,
+      [["X-Request-Id", "synthetic-openai-request-id-429"], ["Retry-After", "120"]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-429-retry-invalid") {
+    sendResponse(
+      socket,
+      429,
+      [["Retry-After", "soon"]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-429-retry-oversized") {
+    sendResponse(
+      socket,
+      429,
+      [["Retry-After", "9".repeat(100)]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-500") {
+    sendResponse(socket, 500, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-500-long-code") {
+    sendResponse(socket, 500, [], "application/json", openaiLongCodeErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-500-retry") {
+    sendResponse(
+      socket,
+      500,
+      [["Retry-After", "120"]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-503") {
+    sendResponse(socket, 503, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-503-retry-date") {
+    sendResponse(
+      socket,
+      503,
+      [
+        ["X-Request-Id", "synthetic-openai-request-id-503"],
+        ["Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"],
+      ],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-401") {
+    sendResponse(socket, 401, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-403") {
+    sendResponse(socket, 403, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-malformed") {
+    sendResponse(socket, 200, [], "application/json", malformedResponse);
+    return;
+  }
   if (scenario === "provider-error") {
     sendResponse(socket, 200, [], "application/json", providerErrorResponse);
     return;
