@@ -1,0 +1,1 @@
+{"id":"msg-syn-missing-usage","type":"message","role":"assistant","model":"claude-syn-messages","content":[{"type":"text","text":"synthetic truncated response"}],"stop_reason":"max_tokens"}

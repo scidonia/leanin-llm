@@ -38,21 +38,32 @@ They are not captured exchanges or records from a live provider.
   `stream_missing_usage.sse`, `stream_usage_zeros.sse`, `stream_failed_error.sse`,
   `stream_incomplete.sse` and `stream_no_terminal.sse`, covering text and tool-call delta
   accumulation, missing usage, explicit zero usage, failed/error, incomplete and
-  no-terminal streams. They cover the accepted
+  no-terminal streams; the `anthropic_messages` group also holds the four finite response
+  fixtures `response_text.json`, `response_tool_use.json`, `response_missing_usage.json` and
+  `response_error.json`, covering text and tool-use success, missing usage and a top-level
+  error object. They cover the accepted
   provider order DeepSeek Chat Completions → OpenAI Chat Completions → OpenAI Responses →
   Anthropic Messages → Azure hosting variants; the pure core implements DeepSeek and OpenAI Chat
-  Completions, and implements OpenAI Responses request admission, deployment planning,
-  finite-response classification (`Llm.OpenAI.Responses.Inspect` and
-  `Llm.OpenAI.Responses.Finite`) and streaming observation with usage extraction
-  (`Llm.OpenAI.Responses.Observe`). The synthetic `openai_responses/` group
+  Completions, OpenAI Responses request admission, deployment planning, finite-response
+  classification (`Llm.OpenAI.Responses.Inspect` and `Llm.OpenAI.Responses.Finite`) and
+  streaming observation with usage extraction (`Llm.OpenAI.Responses.Observe`), and
+  Anthropic Messages request admission, deployment planning, provider-prepared upstream
+  requests (`/v1/messages`) and finite-response classification (`Llm.Anthropic.Inspect`,
+  `Llm.Anthropic.Plan` and `Llm.Anthropic.Finite`). The synthetic `openai_responses/` group
   (`request.json`, `options.txt`, `stream_named_events.sse` plus the six streaming observation
   fixtures) is used for that pure-core Responses admission, planning and streaming observation
   surface, while its named-event stream remains a shared-scanner counterexample for named
-  events versus DeepSeek and OpenAI Chat `[DONE]` assumptions.
-  Anthropic Messages and Azure remain counterexample-only. The direct client supports OpenAI
-  Responses finite and streaming exchanges, and the gateway serves OpenAI Responses over
-  `POST /openai/v1/responses`; no Anthropic Messages or Azure route is implemented. The
-  counterexample conventions are
+  events versus DeepSeek and OpenAI Chat `[DONE]` assumptions. The synthetic
+  `anthropic_messages/` group (`request.json`, `options.txt`, `stream_named_events.sse` plus
+  the four finite response fixtures) is used for pure-core Anthropic admission, planning,
+  prepared upstream and finite-response classification, exercised by
+  `tests/core/scenarios/anthropic_messages_check.lean` and pinned by contracts `C20a`,
+  `C20b` and `C20c` (`tests/core/contracts/c20.contract.md`), while its named-event stream
+  remains a shared-scanner counterexample.
+  Anthropic Messages streaming observation and Azure remain counterexample-only. The direct
+  client supports OpenAI Responses finite and streaming exchanges, and the gateway serves OpenAI
+  Responses over `POST /openai/v1/responses`; no Anthropic Messages or Azure route is
+  implemented. The counterexample conventions are
   named SSE events with no unnamed data event, streams without `[DONE]`, completion in named
   terminal events, usage in first/last/intermediate frames, and provider-specific options or
   deployment/query selection outside the JSON body (`options.txt` carries provider, path,

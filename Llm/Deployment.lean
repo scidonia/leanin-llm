@@ -58,6 +58,9 @@ def deepSeek : ProviderId := mkProviderId "deepseek"
 /-- The OpenAI provider identifier, wire name `"openai"`. -/
 def openAI : ProviderId := mkProviderId "openai"
 
+/-- The Anthropic provider identifier, wire name `"anthropic"`. -/
+def anthropic : ProviderId := mkProviderId "anthropic"
+
 end ProviderId
 
 /-- The provider exchange operation a request is addressed to. -/
@@ -224,7 +227,7 @@ private def isValidApiVersion (value : String) : Bool :=
   !value.isEmpty && value.length ≤ 64 && value.toList.all isVisibleAsciiChar
 
 /-- A trusted deployment: one explicit provider, operation, requested model, origin, API
-version, credential reference and usage role. -/
+version, optional beta version, credential reference and usage role. -/
 structure Deployment where
   id : DeploymentId
   provider : ProviderId
@@ -233,6 +236,7 @@ structure Deployment where
   upstreamModel : Option String
   origin : Origin
   apiVersion : Option String
+  betaVersion : Option String := none
   credentialRef : CredentialRef
   usageRole : UsageRole
 
@@ -247,6 +251,11 @@ private def validateDeployment (seen : List DeploymentKey) (deployment : Deploym
   | some version =>
       if isValidApiVersion version then pure ()
       else throw { code := .invalidApiVersion, param := some "apiVersion" }
+  | none => pure ()
+  match deployment.betaVersion with
+  | some version =>
+      if isValidApiVersion version then pure ()
+      else throw { code := .invalidApiVersion, param := some "betaVersion" }
   | none => pure ()
   let key : DeploymentKey := {
     providerName := deployment.provider.value
@@ -286,7 +295,8 @@ private def registryEntries (registry : DeploymentRegistry) : List Deployment :=
 
 namespace DeploymentRegistry
 
-/-- Build a validated deployment registry, rejecting duplicate keys and invalid API versions. -/
+/-- Build a validated deployment registry, rejecting duplicate keys and invalid API or beta
+versions. -/
 def ofList (deployments : List Deployment) : Except Error DeploymentRegistry := do
   let checked ← validateDeployments [] deployments
   pure (mkDeploymentRegistry checked)
