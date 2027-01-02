@@ -26,10 +26,13 @@
   modules, observation, pricing inputs, errors and lifecycle transitions). It implements DeepSeek
   and OpenAI Chat Completions (OpenAI Chat request admission, deployment planning,
   provider-prepared upstream request, finite-response classification and streaming
-  observation); OpenAI Responses, Anthropic Messages and Azure remain counterexample-only, the
-  direct client supports DeepSeek and OpenAI Chat Completions through provider dispatch, and the
-  gateway serves DeepSeek and OpenAI Chat Completions while adding no other provider route. It
-  imports no LeanIn, HTTP transport, server or telemetry package.
+  observation), and OpenAI Responses request admission, deployment planning, provider-prepared
+  upstream request (`/v1/responses`) and finite-response classification
+  (`Llm.OpenAI.Responses.Finite`); OpenAI Responses streaming observation, the direct client and
+  the gateway remain unimplemented for Responses, and Anthropic Messages and Azure remain
+  counterexample-only. The direct client supports DeepSeek and OpenAI Chat Completions through
+  provider dispatch, and the gateway serves DeepSeek and OpenAI Chat Completions while adding no
+  other provider route. It imports no LeanIn, HTTP transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/client-leanin` is the direct LeanIn client package
   (`LlmClientLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`; it dispatches
@@ -178,9 +181,14 @@
   exercised by `tests/core/scenarios/openai_stream_check.lean` and pinned by contracts `C17a`
   and `C17b`, and the whole provider fixture corpus is pinned for inventory, encoding and
   privacy by `C15a`. They implement no provider route or protocol beyond the
-  pure-core surfaces; the pure core and gateway implement DeepSeek and OpenAI Chat Completions
-  while OpenAI Responses, Anthropic Messages and Azure remain counterexample-only and absent from
-  the gateway.
+  pure-core surfaces; the pure core implements DeepSeek and OpenAI Chat Completions, with OpenAI
+  Chat Completions streaming observation, and also implements OpenAI Responses request
+  admission, deployment planning and finite-response classification, while OpenAI Responses
+  streaming observation, Anthropic Messages and Azure remain counterexample-only and absent from
+  the client and gateway. The `openai_responses/` group (`request.json`, `options.txt`,
+  `stream_named_events.sse`) is used for pure-core Responses admission and planning, while its
+  named-event stream remains a shared-scanner counterexample for unimplemented Responses
+  streaming observation; no Responses client, streaming or gateway route is implemented.
 - Client fixtures are synthetic request and response data under `tests/client/fixtures`:
   DeepSeek request bodies under `requests/` (`finite.json`, `stream.json`) and response bytes
   under `responses/` (finite, no-usage, tool-call, error-object, malformed and streaming SSE

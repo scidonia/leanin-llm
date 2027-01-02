@@ -22,19 +22,25 @@ nix develop "path:$PWD" -c lake build
 - `Llm.lean`, `Llm/`: the dependency-free core library: strict DeepSeek and OpenAI Chat
   Completions request admission and deployment planning, provider-prepared upstream requests,
   bounded SSE observation, pure finite-response classification (`Llm.DeepSeek.Finite`,
-  `Llm.OpenAI.Finite`), versioned pricing, first-wins exchange lifecycle and terminal
-  observation. The accepted provider order is DeepSeek Chat Completions → OpenAI Chat
-  Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants. DeepSeek and
-  OpenAI Chat Completions (request admission, deployment planning, finite-response
-  classification and streaming observation) are implemented in the pure core; OpenAI
-  Responses, Anthropic Messages and Azure remain counterexample-only, and the gateway
-  serves DeepSeek and OpenAI Chat Completions over two exact ingress routes and no other
-  provider route: the shared SSE framing
-  preserves named `event:` names without applying DeepSeek `[DONE]` or final-usage assumptions
-  to the counterexamples. Hand-written synthetic counterexample
-  fixtures under `tests/fixtures/providers/` are exercised by the pure core check
+  `Llm.OpenAI.Finite`, `Llm.OpenAI.Responses.Finite`), versioned pricing, first-wins exchange
+  lifecycle and terminal observation. The accepted provider order is DeepSeek Chat Completions
+  → OpenAI Chat Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants.
+  DeepSeek and OpenAI Chat Completions (request admission, deployment planning, provider-prepared
+  upstream requests, finite-response classification and streaming observation) are implemented
+  in the pure core. OpenAI Responses request admission, deployment planning, provider-prepared
+  upstream request (`/v1/responses`) and finite-response classification
+  (`Llm.OpenAI.Responses.Finite`) are also implemented in the pure core; OpenAI Responses
+  streaming observation, the direct client and the gateway remain unimplemented for Responses.
+  Anthropic Messages and Azure remain counterexample-only. The gateway serves DeepSeek and
+  OpenAI Chat Completions over two exact ingress routes and accepts no OpenAI Responses route:
+  the shared SSE framing preserves named `event:` names without applying DeepSeek `[DONE]` or
+  final-usage assumptions to the counterexamples. Hand-written synthetic fixtures under
+  `tests/fixtures/providers/` are exercised by the pure core check
   `tests/core/scenarios/provider_wire_check.lean` and pinned by contract `C15a`
-  (`tests/core/contracts/C15a.lean`).
+  (`tests/core/contracts/C15a.lean`); the `openai_responses/` group (`request.json`,
+  `options.txt`, `stream_named_events.sse`) is used for pure-core Responses admission and
+  planning, while its named-event stream remains a shared-scanner counterexample for
+  unimplemented Responses streaming observation.
 - `packages/client-leanin/`: the direct LeanIn client package (`LlmClientLeanin.Client`), pinned to
   LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`. The direct client dispatches DeepSeek and OpenAI
   Chat Completions finite and streaming exchanges through provider dispatch on the core's
