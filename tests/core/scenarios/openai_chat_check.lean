@@ -115,33 +115,36 @@ def lowercaseAscii (s : String) : String :=
     let n := c.toNat
     if 65 ≤ n && n ≤ 90 then Char.ofNat (n + 32) else c))
 
-def containsOpenAIToken (text : String) : Bool :=
-  ((lowercaseAscii text).splitOn "openai").length > 1
+def guardedProviderTokens : List String := [
+  "openai_responses",
+  "openai-responses",
+  "openairesponses",
+  "/v1/responses",
+  "anthropic",
+  "azure"
+]
 
-def scanPackagesForOpenAI (root : System.FilePath) : IO (List String) := do
-  let groups := ["gateway-leanin"]
-  let rec scanFiles (dir : System.FilePath) (group : String) (files : List String)
-      (acc : List String) : IO (List String) := do
-    match files with
+def containsGuardedProviderToken (text : String) : Bool :=
+  let lower := lowercaseAscii text
+  guardedProviderTokens.any fun token => (lower.splitOn token).length > 1
+
+def scanGatewayLibrarySources (root : System.FilePath) : IO (List String) := do
+  let gatewayDir := root / "packages" / "gateway-leanin"
+  let nested ← listLeanFiles (gatewayDir / "LlmGatewayLeanin") "LlmGatewayLeanin"
+  let files := "LlmGatewayLeanin.lean" :: nested
+  let rec scanFiles (remaining : List String) (acc : List String) : IO (List String) := do
+    match remaining with
     | [] => pure acc
     | rel :: rest =>
-        let source ← IO.FS.readFile (dir / rel)
+        let source ← IO.FS.readFile (gatewayDir / rel)
         let mut hits := acc
         let mut lineNo := 0
         for line in source.splitOn "\n" do
           lineNo := lineNo + 1
-          if containsOpenAIToken line then
-            hits := hits ++ [group ++ "/" ++ rel ++ ":" ++ toString lineNo ++ ":" ++ line]
-        scanFiles dir group rest hits
-  let rec go (remaining : List String) (acc : List String) : IO (List String) := do
-    match remaining with
-    | [] => pure acc
-    | group :: rest =>
-        let dir := root / "packages" / group
-        let files ← listLeanFiles dir ""
-        let acc' ← scanFiles dir group files acc
-        go rest acc'
-  go groups []
+          if containsGuardedProviderToken line then
+            hits := hits ++ ["gateway-leanin/" ++ rel ++ ":" ++ toString lineNo ++ ":" ++ line]
+        scanFiles rest hits
+  scanFiles files []
 
 def main : IO Unit := do
   let root ← findRepoRoot (← IO.currentDir) 16
@@ -319,14 +322,34 @@ def main : IO Unit := do
     (Llm.OpenAI.buildUpstreamRequest deepseekPlan openaiCredential)
     .unsupportedParameter (some "provider")
 
-  -- 5. No OpenAI provider route exists in the gateway package sources (the direct
-  -- client dispatches DeepSeek and OpenAI Chat Completions).
-  ensure (containsOpenAIToken "Provider OpenAi Route")
-    "package route detector control: did not match synthetic OpenAi token"
-  ensure (!containsOpenAIToken "Provider DeepSeek Route")
-    "package route detector control: false-positive on synthetic DeepSeek token"
-  let hits ← scanPackagesForOpenAI root
+  -- 5. The gateway library sources carry only DeepSeek and OpenAI Chat Completions; the
+  -- still-unimplemented providers are guarded in `LlmGatewayLeanin.lean` and
+  -- `LlmGatewayLeanin/**/*.lean` (excluding `check/` and `lakefile.lean`).
+  ensure (containsGuardedProviderToken "Provider OpenAi_Responses Route")
+    "package route detector control: did not match openai_responses"
+  ensure (containsGuardedProviderToken "provider-openai-responses-route")
+    "package route detector control: did not match openai-responses"
+  ensure (containsGuardedProviderToken "OpenAiResponses route")
+    "package route detector control: did not match openairesponses"
+  ensure (containsGuardedProviderToken "POST /v1/responses HTTP/1.1")
+    "package route detector control: did not match /v1/responses"
+  ensure (containsGuardedProviderToken "Anthropic route")
+    "package route detector control: did not match anthropic"
+  ensure (containsGuardedProviderToken "Azure route")
+    "package route detector control: did not match azure"
+  ensure (guardedProviderTokens.all fun token =>
+      containsGuardedProviderToken s!"synthetic prefix {token} suffix")
+    "package route detector positive controls: every guarded token must match"
+  ensure (!containsGuardedProviderToken "POST /openai/v1/chat/completions")
+    "package route detector negative control: OpenAI Chat ingress path must pass"
+  ensure (!containsGuardedProviderToken "POST /deepseek/v1/chat/completions")
+    "package route detector negative control: DeepSeek ingress path must pass"
+  ensure (!containsGuardedProviderToken "Llm.OpenAI.plan")
+    "package route detector negative control: Llm.OpenAI must pass"
+  ensure (!containsGuardedProviderToken "gpt-syn-chat")
+    "package route detector negative control: synthetic OpenAI model must pass"
+  let hits ← scanGatewayLibrarySources root
   ensure (hits.isEmpty)
-    s!"gateway package source files contain an OpenAI token: {repr hits}"
+    s!"gateway library sources contain a still-unimplemented provider token: {repr hits}"
 
   IO.println "openai_chat_check: PASS"

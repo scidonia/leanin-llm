@@ -28,7 +28,8 @@ nix develop "path:$PWD" -c lake build
   OpenAI Chat Completions (request admission, deployment planning, finite-response
   classification and streaming observation) are implemented in the pure core; OpenAI
   Responses, Anthropic Messages and Azure remain counterexample-only, and the gateway
-  remains DeepSeek-only: the shared SSE framing
+  serves DeepSeek and OpenAI Chat Completions over two exact ingress routes and no other
+  provider route: the shared SSE framing
   preserves named `event:` names without applying DeepSeek `[DONE]` or final-usage assumptions
   to the counterexamples. Hand-written synthetic counterexample
   fixtures under `tests/fixtures/providers/` are exercised by the pure core check
@@ -58,15 +59,24 @@ nix develop "path:$PWD" -c lake build
   `ClientConfig.finiteMaxResponseBytes`) stay distinct and enforced.
 - `packages/gateway-leanin/`: the loopback HTTP/1.1 gateway package (`LlmGatewayLeanin`), pinned to
   LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0` (`http-server-leanin`), built outside the root
-  default target. It exposes `POST /deepseek/v1/chat/completions` on
-  `http://127.0.0.1:<port>`: static bearer authentication before any body byte, an allowlisted
-  ingress header set and media type, a bounded native request body preserved byte-for-byte,
-  strict core admission and one explicit deployment whose requested and upstream models match, and
-  one direct-client exchange per admitted request. A finite request relays the native finite
+  default target. It exposes `POST /deepseek/v1/chat/completions` and
+  `POST /openai/v1/chat/completions` on `http://127.0.0.1:<port>`: exact-target provider
+  dispatch selects the provider (`deepseek` or `openai`), static bearer authentication runs before
+  any body byte, an allowlisted ingress header set and media type are enforced, the native
+  request body is preserved byte-for-byte within the configured bound, and strict
+  provider-dispatched core admission plans one explicit deployment whose requested and upstream
+  models match. Each provider resolves its credential once at dispatch from its provider-selected
+  store (`GatewayConfig.credentialStore` for DeepSeek, defaulted `openAICredentialStore` for
+  OpenAI; a missing, refusing or throwing store maps to `provider_credential_failed`), with no
+  cross-store lookup, and every admitted request performs one direct-client exchange. No OpenAI
+  Responses, Anthropic Messages or Azure route is accepted: every other target is refused with
+  `route_not_found` before any credential lookup or provider call. Finite and streaming behavior,
+  limits, headers, error envelopes, handoff ownership, terminal records and instrumentation are
+  shared by both providers. A finite request relays the native finite
   response bytes with only positive-allowlisted headers (`Content-Type` and optional bounded
   `x-request-id`); provider error responses preserve a safe upstream status other than 401/403 and
   may also relay optional `x-request-id` and eligible-status (`429`/`503`) `Retry-After`. A
-  request with `"stream": true` is served as a streaming HTTP/1.1 response: native DeepSeek SSE
+  request with `"stream": true` is served as a streaming HTTP/1.1 response: native provider SSE
   bytes from the upstream `200` head are forwarded unchanged through server-owned chunked
   framing, with only a validated `Content-Type` (`text/event-stream`, or an absent upstream
   content type defaulted to it) and optional bounded `x-request-id`; `Content-Length`,
@@ -225,9 +235,27 @@ nix develop "path:$PWD" -c lake build
   shutdown scenarios (`lane-capacity-ownership`, `cross-lane-capacity`, `cancel-queued-data`,
   `stall-after-chunk`, `stall-waiting-headers`, `stall-downstream-writes`, `stall-cancelled`,
   `bounded-shutdown`, `bounded-shutdown-report`, `bounded-shutdown-incomplete`,
-  `shutdown-data-capacity`), and `closure` runs only the closure check. The pinned behavior
-  contracts live under `tests/gateway/contracts/`, including `gateway-runtime.contract.md` and
-  `gateway-shutdown.contract.md`.
+  `shutdown-data-capacity`), the `openai` group runs the forty OpenAI scenarios (the 23 admission
+  and finite dispatch scenarios, the six streaming scenarios and the eleven runtime scenarios
+  including `openai-handoff` and `openai-shutdown-incomplete`), the `openai-streaming` group runs
+  the six OpenAI streaming scenarios (`openai-stream-parity`, `openai-stream-tool-usage`,
+  `openai-stream-no-completion`, `openai-stream-pending-limit`,
+  `openai-stream-observation-truncated`, `openai-stream-precommit-errors`), the
+  `openai-runtime` group runs the eleven OpenAI deadline, capacity, handoff, early-close, sibling,
+  shutdown and record scenarios, and `closure` runs only the closure check. Synthetic OpenAI
+  request fixtures (`openai_success_chat.json`, `openai_stream_chat.json`,
+  `openai_stream_chat_sibling.json`) and response fixtures (`openai_success.json`,
+  `openai_provider_error*.json`, `openai_stream_success.sse`, `openai_stream_tool_usage.sse`,
+  `openai_stream_no_completion.sse`, `openai_stream_limit_pending.sse`,
+  `openai_stream_hold.sse`) live under `tests/gateway/fixtures/requests` and
+  `tests/gateway/fixtures/responses`. The pinned behavior contracts live under
+  `tests/gateway/contracts/`, including `gateway-runtime.contract.md`,
+  `gateway-shutdown.contract.md`, and the OpenAI contracts `GO1`, `GO2` and `GO3`. The core
+  guard in `tests/core/scenarios/openai_chat_check.lean` scans gateway library sources
+  (`LlmGatewayLeanin.lean` and `LlmGatewayLeanin/**/*.lean`, excluding `check/` and
+  `lakefile.lean`) for the case-insensitive still-unimplemented-provider tokens
+  `openai_responses`, `openai-responses`, `openairesponses`, `/v1/responses`, `anthropic` and
+  `azure`.
 - `tests/`: executed checks by area (`tests/core`, `tests/client`, `tests/gateway`,
   `tests/handoff`). Run one area with
   `nix develop "path:$PWD" -c bash tests/<area>/run.sh`, or the full gate with

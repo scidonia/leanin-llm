@@ -1,5 +1,5 @@
 /-
-  Behavior check for the loopback DeepSeek gateway route (`gateway-check`).
+  Behavior check for the loopback DeepSeek and OpenAI Chat gateway routes (`gateway-check`).
 
   The executable starts the public `LlmGatewayLeanin.Route.start` route on `127.0.0.1:0`
   against a scripted loopback HTTPS upstream stub (started by `tests/gateway/run.sh` with
@@ -34,6 +34,7 @@ open LlmGatewayLeanin
 
 abbrev bearerSecret : String := "synthetic-gateway-caller-bearer"
 abbrev providerSecret : String := "sk-synthetic-gateway-provider-key"
+abbrev openAIProviderSecret : String := "sk-synthetic-gateway-openai-key"
 abbrev maxBodyBytes : Nat := 512
 abbrev maxResponseBytes : Nat := 4096
 abbrev exchangeDeadlineMs : Nat := 1500
@@ -48,6 +49,8 @@ structure CheckState where
   syncDir : String
   lookups : IO.Ref Nat
   storeMode : IO.Ref String
+  openAILookups : IO.Ref Nat
+  openAIStoreMode : IO.Ref String
   failures : IO.Ref (Array String)
   records : IO.Ref (Array Delivery.GatewayExchangeRecord)
   hooks : LeanIn.Runtime.Hooks
@@ -762,6 +765,18 @@ private def deliveryOutcomeText : Delivery.DeliveryOutcome → String
 private def snapshot (ctx : CheckState) : IO (Nat × Nat) := do
   pure (← ctx.lookups.get, ← stubRequestCount ctx)
 
+private structure ProviderSnapshot where
+  deepSeekLookups : Nat
+  openAILookups : Nat
+  upstreamRequests : Nat
+
+private def snapshotProviders (ctx : CheckState) : IO ProviderSnapshot := do
+  pure {
+    deepSeekLookups := ← ctx.lookups.get
+    openAILookups := ← ctx.openAILookups.get
+    upstreamRequests := ← stubRequestCount ctx
+  }
+
 private def expectNoProvider (ctx : CheckState) (label : String) (before : Nat × Nat) :
     IO Unit := do
   expectNat ctx (label ++ ".credential_lookup_count")
@@ -776,15 +791,35 @@ private def expectDispatched (ctx : CheckState) (label : String) (before : Nat �
   expectNat ctx (label ++ ".upstream_request_count")
     (before.2 + 1) (← stubRequestCount ctx)
 
+private def expectNoProviderProviders (ctx : CheckState) (label : String)
+    (before : ProviderSnapshot) : IO Unit := do
+  expectNat ctx (label ++ ".deepseek_credential_lookup_count")
+    before.deepSeekLookups (← ctx.lookups.get)
+  expectNat ctx (label ++ ".openai_credential_lookup_count")
+    before.openAILookups (← ctx.openAILookups.get)
+  expectNat ctx (label ++ ".upstream_request_count")
+    before.upstreamRequests (← stubRequestCount ctx)
+
+private def expectDispatchedOpenAI (ctx : CheckState) (label : String)
+    (before : ProviderSnapshot) : IO Unit := do
+  expectNat ctx (label ++ ".deepseek_credential_lookup_count")
+    before.deepSeekLookups (← ctx.lookups.get)
+  expectNat ctx (label ++ ".openai_credential_lookup_count")
+    (before.openAILookups + 1) (← ctx.openAILookups.get)
+  expectNat ctx (label ++ ".upstream_request_count")
+    (before.upstreamRequests + 1) (← stubRequestCount ctx)
+
 private def checkUpstreamRequest (ctx : CheckState) (label : String) (number : Nat)
-    (fixtureBytes : ByteArray) (expectedAccept : String := "application/json") : IO Unit := do
+    (fixtureBytes : ByteArray) (expectedAccept : String := "application/json")
+    (expectedPath : String := "/chat/completions")
+    (expectedAuthorization : String := "Bearer " ++ providerSecret) : IO Unit := do
   expectEq ctx (label ++ ".upstream_method") "POST" (← stubField ctx number "method")
-  expectEq ctx (label ++ ".upstream_path") "/chat/completions"
+  expectEq ctx (label ++ ".upstream_path") expectedPath
     (← stubField ctx number "path")
   expectEq ctx (label ++ ".upstream_host") s!"127.0.0.1:{ctx.stubPort}"
     (← stubField ctx number "host")
   expectEq ctx (label ++ ".upstream_authorization")
-    ("Bearer " ++ providerSecret) (← stubField ctx number "authorization")
+    expectedAuthorization (← stubField ctx number "authorization")
   expectEq ctx (label ++ ".upstream_authorization_count") "1"
     (← stubField ctx number "authorization_count")
   expectEq ctx (label ++ ".upstream_content_type") "application/json"
@@ -827,14 +862,38 @@ private def makeCredentialStore (lookups : IO.Ref Nat) (storeMode : IO.Ref Strin
         | .ok credential => pure (.ok credential)
         | .error _ => pure (.error .refused)
 
-private def mkDeployment (id model origin : String) (upstreamModel : Option String := none) :
+private def makeOpenAICredentialStore (lookups : IO.Ref Nat) (storeMode : IO.Ref String) :
+    Llm.Deployment.CredentialRef →
+      IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) :=
+  fun _ => do
+    lookups.modify fun n => n + 1
+    let mode ← storeMode.get
+    match mode with
+    | "missing" => pure (.error .missing)
+    | "refused" => pure (.error .refused)
+    | "throw" => throw (IO.userError "synthetic OpenAI credential store failure")
+    | _ =>
+        match Llm.OpenAI.Credential.ofSecret openAIProviderSecret with
+        | .ok credential => pure (.ok credential)
+        | .error _ => pure (.error .refused)
+
+private def expectOpenAIProviderSecretAbsent (ctx : CheckState) (label : String)
+    (body : ByteArray) : IO Unit := do
+  let bodyText := (String.fromUTF8? body).getD ""
+  expect ctx (label ++ ".openai_provider_secret_absent")
+    (!containsSubstr bodyText openAIProviderSecret)
+  expect ctx (label ++ ".openai_provider_secret_detector_control")
+    (containsSubstr ("Authorization: Bearer " ++ openAIProviderSecret) openAIProviderSecret)
+
+private def mkDeployment (id model origin : String) (upstreamModel : Option String := none)
+    (provider : Llm.Deployment.ProviderId := Llm.Deployment.ProviderId.deepSeek) :
     Except Llm.Error.Error Llm.Deployment.Deployment := do
   let idV ← Llm.Deployment.DeploymentId.ofString id
   let originV ← Llm.Deployment.Origin.ofString origin
   let crefV ← Llm.Deployment.CredentialRef.ofString "synthetic-gateway"
   pure {
     id := idV
-    provider := Llm.Deployment.ProviderId.deepSeek
+    provider := provider
     operation := .chatCompletions
     requestedModel := model
     upstreamModel := upstreamModel
@@ -854,7 +913,12 @@ private def buildDeployments (stubPort : Nat) :
     s!"https://127.0.0.1:{stubPort}" (some "deepseek-other")
   let closed ← mkDeployment "deepseek-closed-main" "deepseek-closed"
     "https://127.0.0.1:1"
-  pure [chat, reasoner, rewrite, closed]
+  let openAIChat ← mkDeployment "openai-chat-main" "gpt-synthetic-gateway"
+    s!"https://127.0.0.1:{stubPort}" none Llm.Deployment.ProviderId.openAI
+  let openAIRewrite ← mkDeployment "openai-rewrite-main" "gpt-synthetic-rewrite"
+    s!"https://127.0.0.1:{stubPort}" (some "gpt-synthetic-other")
+    Llm.Deployment.ProviderId.openAI
+  pure [chat, reasoner, rewrite, closed, openAIChat, openAIRewrite]
 
 /-! ## Scenario helpers -/
 
@@ -1132,7 +1196,9 @@ private def scenarioDeploymentDuplicate (ctx : CheckState) : IO Unit := do
           | first :: _ =>
               let duplicateList := deployments ++ [first]
               match GatewayConfig.create duplicateList bearer
-                  (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock with
+                  (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+                  (openAICredentialStore :=
+                    makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode) with
               | .ok _ => recordFailure ctx "deployment-duplicate-key.accepted"
               | .error error =>
                   match error with
@@ -1411,6 +1477,349 @@ private def scenarioCapacity (ctx : CheckState) : IO Unit := do
     (← stubRequestCount ctx)
   checkUpstreamRequest ctx "capacity.first_request" (before.2 + 1) body
 
+private def openAILimitBody (size : Nat) : ByteArray :=
+  let base :=
+    "{\"model\":\"gpt-synthetic-gateway\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"limit-openai\"}]}".toUTF8
+  if size <= base.size then
+    base.extract 0 size
+  else
+    let padding := ByteArray.mk ((List.replicate (size - base.size) (32 : UInt8)).toArray)
+    base ++ padding
+
+private def sendOpenAIRequest (ctx : CheckState) (target : String) (body : ByteArray)
+    (headers : List (String × String)) : IO ParsedResponse :=
+  sendRaw ctx (buildRequest "POST" target "HTTP/1.1" headers body)
+
+private def sendOpenAIValid (ctx : CheckState) (body : ByteArray) : IO ParsedResponse := do
+  sendOpenAIRequest ctx openAIChatCompletionsPath body (defaultHeaders ctx body)
+
+private def expectOpenAIRefusal (ctx : CheckState) (label scenario : String)
+    (request : ByteArray) (status : Nat) (code : String) (errorType : String)
+    (param : Option String) : IO Unit := do
+  setScenario ctx scenario
+  let before ← snapshotProviders ctx
+  let response ← sendRaw ctx request
+  assertError ctx label response status code errorType param
+  expectNoProviderProviders ctx label before
+
+private def scenarioOpenAIRoute (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let headers := defaultHeaders ctx body
+  let methodRequest := buildRequest "GET" openAIChatCompletionsPath "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.method" "openai-success" methodRequest 405
+    "method_not_allowed" "invalid_request_error" none
+  let versionRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.0" headers body
+  expectOpenAIRefusal ctx "openai-route.version" "openai-success" versionRequest 400
+    "invalid_request" "invalid_request_error" (some "version")
+  let queryRequest := buildRequest "POST"
+    "/openai/v1/chat/completions?api-version=1" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.query" "openai-success" queryRequest 404
+    "route_not_found" "invalid_request_error" none
+  let trailingRequest := buildRequest "POST"
+    "/openai/v1/chat/completions/" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.trailing" "openai-success" trailingRequest 404
+    "route_not_found" "invalid_request_error" none
+  let otherRequest := buildRequest "POST" "/openai/v1/other" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.other_path" "openai-success" otherRequest 404
+    "route_not_found" "invalid_request_error" none
+  let bareRequest := buildRequest "POST" "/v1/chat/completions" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.bare_path" "openai-success" bareRequest 404
+    "route_not_found" "invalid_request_error" none
+  let completionsRequest := buildRequest "POST"
+    "/openai/v1/completions" "HTTP/1.1" headers body
+  expectOpenAIRefusal ctx "openai-route.target.completions" "openai-success"
+    completionsRequest 404 "route_not_found" "invalid_request_error" none
+  let unknownHeaderRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (headers ++ [("X-Forwarded-For", "127.0.0.1")]) body
+  expectOpenAIRefusal ctx "openai-route.headers.unknown" "openai-success"
+    unknownHeaderRequest 400 "unsupported_header" "invalid_request_error" (some "x-forwarded-for")
+  let duplicateTypeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (headers ++ [("Content-Type", "application/json")]) body
+  expectOpenAIRefusal ctx "openai-route.headers.duplicate_content_type" "openai-success"
+    duplicateTypeRequest 400 "unsupported_header" "invalid_request_error" (some "content-type")
+  let missingTypeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader headers "Content-Type") body
+  expectOpenAIRefusal ctx "openai-route.headers.missing_content_type" "openai-success"
+    missingTypeRequest 415 "unsupported_media_type" "invalid_request_error" none
+  let wrongTypeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (replaceHeader headers "Content-Type" "text/plain") body
+  expectOpenAIRefusal ctx "openai-route.headers.wrong_content_type" "openai-success"
+    wrongTypeRequest 415 "unsupported_media_type" "invalid_request_error" none
+  setScenario ctx "openai-success"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let charsetHeaders := replaceHeader headers "Content-Type"
+    "application/json; charset=utf-8"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIRequest ctx openAIChatCompletionsPath body charsetHeaders
+  assertSuccess ctx "openai-route.charset" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-route.charset" response.body
+  expectDispatchedOpenAI ctx "openai-route.charset" before
+  checkUpstreamRequest ctx "openai-route.charset" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+
+private def scenarioOpenAIAuth (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let base := defaultHeaders ctx body
+  let missingRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader base "Authorization") body
+  expectOpenAIRefusal ctx "openai-auth.missing" "openai-success" missingRequest 401
+    "unauthorized" "authentication_error" none
+  let malformedBody ← bodyFixture ctx "invalid_json.json"
+  let malformedHeaders := defaultHeaders ctx malformedBody
+  let missingInvalidBodyRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader malformedHeaders "Authorization") malformedBody
+  expectOpenAIRefusal ctx "openai-auth.missing_before_body" "openai-success"
+    missingInvalidBodyRequest 401 "unauthorized" "authentication_error" none
+  let duplicateRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (base ++ [("Authorization", "Bearer wrong-synthetic-token")]) body
+  expectOpenAIRefusal ctx "openai-auth.duplicate" "openai-success" duplicateRequest 401
+    "unauthorized" "authentication_error" none
+  let malformedRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (replaceHeader base "Authorization" "Basic synthetic") body
+  expectOpenAIRefusal ctx "openai-auth.malformed" "openai-success" malformedRequest 401
+    "unauthorized" "authentication_error" none
+  let wrongRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (replaceHeader base "Authorization" "Bearer wrong-synthetic-token") body
+  expectOpenAIRefusal ctx "openai-auth.wrong" "openai-success" wrongRequest 401
+    "unauthorized" "authentication_error" none
+  setScenario ctx "openai-success"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-auth.accepted" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-auth.accepted" response.body
+  expectDispatchedOpenAI ctx "openai-auth.accepted" before
+  checkUpstreamRequest ctx "openai-auth.accepted" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+
+private def scenarioOpenAIAdmission (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let check (label fixture : String) (status : Nat) (code : String)
+      (param : Option String := none) : IO Unit := do
+    let body ← bodyFixture ctx fixture
+    let request := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (defaultHeaders ctx body) body
+    expectOpenAIRefusal ctx label "openai-success" request status code "invalid_request_error" param
+  check "openai-admission.invalid_json" "invalid_json.json" 400 "invalid_json"
+  check "openai-admission.non_object" "non_object_root.json" 400 "invalid_body"
+  check "openai-admission.duplicate_key" "duplicate_nested_key.json" 400 "duplicate_json_key"
+  check "openai-admission.escaped_duplicate" "escaped_duplicate_key.json" 400
+    "duplicate_json_key"
+  check "openai-admission.routing_override" "routing_override.json" 400
+    "routing_override_forbidden" (some "base_url")
+  check "openai-admission.privileged_mode" "privileged_mode.json" 400 "unsupported_mode"
+    (some "web_search")
+  let emptyRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx ByteArray.empty) ByteArray.empty
+  expectOpenAIRefusal ctx "openai-admission.empty_body" "openai-success" emptyRequest 400
+    "empty_body" "invalid_request_error" none
+  setScenario ctx "openai-success"
+  let limitExactBody := openAILimitBody maxBodyBytes
+  let openAISuccessBody ← bodyFixture ctx "responses/openai_success.json"
+  let beforeExact ← snapshotProviders ctx
+  let exactResponse ← sendOpenAIValid ctx limitExactBody
+  assertSuccess ctx "openai-admission.body_limit_exact" exactResponse openAISuccessBody
+  expectOpenAIProviderSecretAbsent ctx "openai-admission.body_limit_exact" exactResponse.body
+  expectDispatchedOpenAI ctx "openai-admission.body_limit_exact" beforeExact
+  checkUpstreamRequest ctx "openai-admission.body_limit_exact"
+    (beforeExact.upstreamRequests + 1) limitExactBody
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  let tooLargeBody := openAILimitBody (maxBodyBytes + 1)
+  let tooLargeRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx tooLargeBody) tooLargeBody
+  setScenario ctx "openai-success"
+  let tooLargeBefore ← snapshotProviders ctx
+  let tooLargeResponse ← sendRaw ctx tooLargeRequest
+  expectNat ctx "openai-admission.body_limit_too_large.status" 413 tooLargeResponse.status
+  expectNoProviderProviders ctx "openai-admission.body_limit_too_large" tooLargeBefore
+  let streamedHeaders := removeHeader (defaultHeaders ctx ByteArray.empty) "Content-Length"
+  let streamedHeaders := replaceHeader streamedHeaders "Transfer-Encoding" "chunked"
+  let streamedHeadLines := ("POST " ++ openAIChatCompletionsPath ++ " HTTP/1.1") ::
+    (streamedHeaders.map fun (n, v) => n ++ ": " ++ v)
+  let streamedRequest := (String.intercalate "\r\n" streamedHeadLines ++ "\r\n\r\n").toUTF8
+    ++ chunkedBody tooLargeBody
+  setScenario ctx "openai-success"
+  let streamedBefore ← snapshotProviders ctx
+  let streamedResponse ← sendRaw ctx streamedRequest
+  expect ctx "openai-admission.body_limit_streamed.closed_without_status"
+    (streamedResponse.status == 0)
+  expectNoProviderProviders ctx "openai-admission.body_limit_streamed" streamedBefore
+  let payload ← bodyFixture ctx "openai_success_chat.json"
+  let trailerHeaders := removeHeader (defaultHeaders ctx payload) "Content-Length"
+  let trailerHeaders := replaceHeader trailerHeaders "Transfer-Encoding" "chunked"
+  let trailerHeadLines := ("POST " ++ openAIChatCompletionsPath ++ " HTTP/1.1") ::
+    (trailerHeaders.map fun (n, v) => n ++ ": " ++ v)
+  let trailerBody := (natToHex payload.size ++ "\r\n").toUTF8 ++ payload ++ "\r\n".toUTF8
+    ++ "0\r\nX-Synthetic-Trailer: inert\r\n\r\n".toUTF8
+  let trailerRequest := (String.intercalate "\r\n" trailerHeadLines ++ "\r\n\r\n").toUTF8
+    ++ trailerBody
+  expectOpenAIRefusal ctx "openai-admission.body_trailers" "openai-success"
+    trailerRequest 400 "invalid_request" "invalid_request_error" (some "trailer")
+
+private def scenarioOpenAIDeployment (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-deployment.accepted" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-deployment.accepted" response.body
+  expectDispatchedOpenAI ctx "openai-deployment.accepted" before
+  checkUpstreamRequest ctx "openai-deployment.accepted" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  let unknownBody :=
+    "{\"model\":\"gpt-synthetic-unknown\",\"messages\":[{\"role\":\"user\",\"content\":\"unknown\"}]}".toUTF8
+  let unknownRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx unknownBody) unknownBody
+  expectOpenAIRefusal ctx "openai-deployment.unknown" "openai-success" unknownRequest 404
+    "deployment_not_found" "invalid_request_error" none
+  let rewriteBody :=
+    "{\"model\":\"gpt-synthetic-rewrite\",\"messages\":[{\"role\":\"user\",\"content\":\"rewrite\"}]}".toUTF8
+  let rewriteRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx rewriteBody) rewriteBody
+  expectOpenAIRefusal ctx "openai-deployment.rewrite" "openai-success" rewriteRequest 400
+    "model_rewrite_unsupported" "invalid_request_error" none
+
+private def expectOpenAIProviderCredentialFailure (ctx : CheckState) (label mode : String) :
+    IO Unit := do
+  ctx.openAIStoreMode.set mode
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertError ctx label response 500 "provider_credential_failed" "server_error" none
+  expectOpenAIProviderSecretAbsent ctx label response.body
+  expectNat ctx (label ++ ".deepseek_credential_lookup_count")
+    before.deepSeekLookups (← ctx.lookups.get)
+  expectNat ctx (label ++ ".openai_credential_lookup_count")
+    (before.openAILookups + 1) (← ctx.openAILookups.get)
+  expectNat ctx (label ++ ".upstream_request_count")
+    before.upstreamRequests (← stubRequestCount ctx)
+
+private def scenarioOpenAICredential (ctx : CheckState) : IO Unit := do
+  expectOpenAIProviderCredentialFailure ctx "openai-credential.missing" "missing"
+  expectOpenAIProviderCredentialFailure ctx "openai-credential.refused" "refused"
+  expectOpenAIProviderCredentialFailure ctx "openai-credential.throws" "throw"
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let base := defaultHeaders ctx body
+  let before ← snapshotProviders ctx
+  let missingRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (removeHeader base "Authorization") body
+  let response1 ← sendRaw ctx missingRequest
+  assertError ctx "openai-credential.ordering.missing_auth" response1 401
+    "unauthorized" "authentication_error" none
+  let invalidBody ← bodyFixture ctx "invalid_json.json"
+  let response2 ← sendRaw ctx (buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx invalidBody) invalidBody)
+  assertError ctx "openai-credential.ordering.invalid_json" response2 400 "invalid_json"
+    "invalid_request_error" none
+  let unknownBody :=
+    "{\"model\":\"gpt-synthetic-unknown\",\"messages\":[{\"role\":\"user\",\"content\":\"unknown\"}]}".toUTF8
+  let response3 ← sendRaw ctx (buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+    (defaultHeaders ctx unknownBody) unknownBody)
+  assertError ctx "openai-credential.ordering.unknown_deployment" response3 404
+    "deployment_not_found" "invalid_request_error" none
+  expectNoProviderProviders ctx "openai-credential.ordering" before
+  setScenario ctx "openai-success"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let acceptedBefore ← snapshotProviders ctx
+  let accepted ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-credential.accepted" accepted successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-credential.accepted" accepted.body
+  expectDispatchedOpenAI ctx "openai-credential.accepted" acceptedBefore
+  checkUpstreamRequest ctx "openai-credential.accepted"
+    (acceptedBefore.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  ctx.openAIStoreMode.set "ok"
+
+private def scenarioOpenAIFiniteSuccess (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-success"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-finite-success" response successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-finite-success" response.body
+  expectDispatchedOpenAI ctx "openai-finite-success" before
+  checkUpstreamRequest ctx "openai-finite-success" (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+
+private def scenarioOpenAIUpstreamErrorWithHeaders (ctx : CheckState) (label scenario : String)
+    (expectedStatus : Nat) (expectedCode expectedType : String)
+    (expectedRequestId? expectedRetry? : Option String) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx scenario
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertError ctx label response expectedStatus expectedCode expectedType none
+  expectOpenAIProviderSecretAbsent ctx label response.body
+  expectDispatchedOpenAI ctx label before
+  checkUpstreamRequest ctx label (before.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  match expectedRequestId? with
+  | some value => expectHeader ctx label response "X-Request-Id" value
+  | none => expectHeaderAbsent ctx label response "X-Request-Id"
+  match expectedRetry? with
+  | some value => expectHeader ctx label response "Retry-After" value
+  | none => expectHeaderAbsent ctx label response "Retry-After"
+  let responseText := (String.fromUTF8? response.body).getD ""
+  let providerErrorText ← readFixtureText ctx "responses/openai_provider_error.json"
+  expect ctx (label ++ ".provider_marker_detector_control")
+    (containsSubstr providerErrorText "provider-secret-marker")
+  expect ctx (label ++ ".provider_marker_absent")
+    (!containsSubstr responseText "provider-secret-marker")
+  expect ctx (label ++ ".provider_url_absent")
+    (!containsSubstr responseText "provider.invalid")
+  expect ctx (label ++ ".provider_account_absent")
+    (!containsSubstr responseText "account-9876")
+
+private def scenarioOpenAIUpstreamError (ctx : CheckState) (label scenario : String)
+    (expectedStatus : Nat) (expectedCode expectedType : String) : IO Unit :=
+  scenarioOpenAIUpstreamErrorWithHeaders ctx label scenario expectedStatus expectedCode
+    expectedType none none
+
+private def scenarioOpenAIUpstreamMalformed (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-malformed"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let before ← snapshotProviders ctx
+  let response ← sendOpenAIValid ctx body
+  assertError ctx "openai-upstream-malformed" response 502 "upstream_failed"
+    "server_error" none
+  expectOpenAIProviderSecretAbsent ctx "openai-upstream-malformed" response.body
+  expectDispatchedOpenAI ctx "openai-upstream-malformed" before
+  let responseText := (String.fromUTF8? response.body).getD ""
+  let malformedText ← readFixtureText ctx "responses/malformed.json"
+  expect ctx "openai-upstream-malformed.marker_detector_control"
+    (containsSubstr malformedText "not-valid-json-provider-marker")
+  expect ctx "openai-upstream-malformed.marker_absent"
+    (!containsSubstr responseText "not-valid-json-provider-marker")
+  expectHeaderAbsent ctx "openai-upstream-malformed" response "Retry-After"
+  expectHeaderAbsent ctx "openai-upstream-malformed" response "X-Request-Id"
+
 private structure ConfigArgs where
   readDeadlineMs : Nat := 30000
   exchangeDeadlineMs : Nat := 1500
@@ -1444,7 +1853,9 @@ private def makeConfigWith (ctx : CheckState) (args : ConfigArgs) :
               (handoffDeadlineMs := args.handoffDeadlineMs)
               (maxPendingHandoffs := args.maxPendingHandoffs)
               (streamLimits := args.streamLimits)
-              (onExchange := onExchange) with
+              (onExchange := onExchange)
+              (openAICredentialStore :=
+                makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode) with
           | .ok config => pure config
           | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
 
@@ -3282,6 +3693,7 @@ private def scenarioStreamLateClaim (ctx : CheckState) : IO Unit := do
 
 private def scenarioStreamPendingLimit (ctx : CheckState) : IO Unit := do
   ctx.storeMode.set "ok"
+  let scenarioStartRecords ← ctx.records.get
   let limit : Nat := 64
   let fixture ← bodyFixture ctx "responses/stream_limit_pending.sse"
   let validPrefix := fixture.extract 0 (fixture.size - 1)
@@ -3392,12 +3804,13 @@ private def scenarioStreamPendingLimit (ctx : CheckState) : IO Unit := do
         expect ctx "stream-pending-limit.sibling_permit_and_terminal"
           (sibling.terminalChunk && sibling.decoded == siblingFixture)
     | [] => recordFailure ctx "stream-pending-limit.sibling_record_missing"
-    let limitRecords := finalRecords.filter fun record =>
-      match record.delivery with
-      | .limitBreach (.pendingEventBytes _ _) => true
-      | _ => false
+    let limitRecords :=
+      (finalRecords.toList.drop scenarioStartRecords.size).filter fun record =>
+        match record.delivery with
+        | .limitBreach (.pendingEventBytes _ _) => true
+        | _ => false
     expectNat ctx "stream-pending-limit.limit_breach_records_retained" 2
-      limitRecords.size
+      limitRecords.length
 
 private def scenarioStreamObservationPendingLimit (ctx : CheckState) : IO Unit := do
   ctx.storeMode.set "ok"
@@ -3747,6 +4160,496 @@ private def scenarioStreamResponseBound (ctx : CheckState) : IO Unit := do
           emit s!"stream_response_bound_{row}_response_bytes"
             (toString record.observation.responseBytes)
       | [] => recordFailure ctx (label ++ ".record_missing")
+
+private def rawOpenAIRequestAtPort (_ctx : CheckState) (port : Nat) (body : ByteArray) :
+    ByteArray :=
+  buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1" (defaultHeadersAtPort port body)
+    body
+
+private def checkOpenAIStreamUpstreamRequest (ctx : CheckState) (label : String)
+    (number : Nat) (fixtureBytes : ByteArray) : IO Unit :=
+  checkUpstreamRequest ctx label number fixtureBytes "text/event-stream"
+    "/v1/chat/completions" ("Bearer " ++ openAIProviderSecret)
+
+private def expectOpenAIProviderErrorSanitised (ctx : CheckState) (label : String)
+    (response : ParsedResponse) : IO Unit := do
+  let responseText := (String.fromUTF8? response.body).getD ""
+  let providerErrorText ← readFixtureText ctx "responses/openai_provider_error.json"
+  expect ctx (label ++ ".openai_provider_marker_detector_control")
+    (containsSubstr providerErrorText "provider-secret-marker")
+  expect ctx (label ++ ".openai_provider_marker_absent")
+    (!containsSubstr responseText "provider-secret-marker")
+  expect ctx (label ++ ".openai_provider_url_absent")
+    (!containsSubstr responseText "provider.invalid")
+  expect ctx (label ++ ".openai_provider_account_absent")
+    (!containsSubstr responseText "account-9876")
+  expectOpenAIProviderSecretAbsent ctx label response.body
+
+private def assertOpenAIStreamSuccess (ctx : CheckState) (label : String)
+    (response : StreamParsedResponse) (expectedBody : ByteArray)
+    (expectedRequestId? : Option String := none) : IO Unit := do
+  assertStreamSuccess ctx label response expectedBody
+    (expectedRequestId? := expectedRequestId?)
+  expectOpenAIProviderSecretAbsent ctx label response.decoded
+
+private def assertOpenAIStreamError (ctx : CheckState) (label : String)
+    (response : ParsedResponse) (status : Nat) (code : String) (errorType : String)
+    (param : Option String := none) : IO Unit := do
+  assertStreamError ctx label response status code errorType param
+  expectOpenAIProviderErrorSanitised ctx label response
+
+private def assertOpenAIStreamFiniteError (ctx : CheckState) (label : String)
+    (response : ParsedResponse) (status : Nat) (code : String) (errorType : String) :
+    IO Unit := do
+  assertError ctx label response status code errorType none
+  expectNat ctx (label ++ ".transfer_encoding_absent_count") 0
+    (headerValues response "Transfer-Encoding").length
+  expectOpenAIProviderErrorSanitised ctx label response
+
+private def scenarioOpenAIStreamParity (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-stream-success"
+  let body ← bodyFixture ctx "openai_stream_chat.json"
+  let fixture ← bodyFixture ctx "responses/openai_stream_success.sse"
+  let fixtureText := (String.fromUTF8? fixture).getD ""
+  expect ctx "openai-stream-parity.fixture_comment_present"
+    (containsSubstr fixtureText ": synthetic openai stream comment")
+  expect ctx "openai-stream-parity.fixture_done_present"
+    (containsSubstr fixtureText "data: [DONE]")
+  let before ← snapshotProviders ctx
+  let response ← sendStreamRaw ctx
+    (buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (defaultHeaders ctx body) body)
+  assertOpenAIStreamSuccess ctx "openai-stream-parity" response fixture
+    (expectedRequestId? := some "synthetic-openai-request-id-stream")
+  expectDispatchedOpenAI ctx "openai-stream-parity" before
+  checkOpenAIStreamUpstreamRequest ctx "openai-stream-parity"
+    (before.upstreamRequests + 1) body
+  let syntheticChunked :=
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ++
+      "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").toUTF8
+  let chunkedControl := parseStreamResponse syntheticChunked
+  expect ctx "openai-stream-parity.terminal_chunk_detector_control"
+    chunkedControl.terminalChunk
+  expect ctx "openai-stream-parity.chunked_body_detector_control"
+    (chunkedControl.decoded == "hello".toUTF8)
+  let headOnly :=
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ++
+      "Transfer-Encoding: chunked\r\n\r\n").toUTF8
+  expect ctx "openai-stream-parity.terminal_chunk_detector_negative_control"
+    (!(parseStreamResponse headOnly).terminalChunk)
+
+private def scenarioOpenAIStreamToolUsage (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  setScenario ctx "openai-stream-tool-fragments"
+  let body ← bodyFixture ctx "openai_stream_chat.json"
+  let fixture ← bodyFixture ctx "responses/openai_stream_tool_usage.sse"
+  let before ← snapshotProviders ctx
+  let beforeRecords ← ctx.records.get
+  let response ← sendStreamRaw ctx
+    (buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (defaultHeaders ctx body) body)
+  assertOpenAIStreamSuccess ctx "openai-stream-tool-usage" response fixture
+  expectDispatchedOpenAI ctx "openai-stream-tool-usage" before
+  checkOpenAIStreamUpstreamRequest ctx "openai-stream-tool-usage"
+    (before.upstreamRequests + 1) body
+  let observed ← waitForCondition
+    (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 1000
+  expect ctx "openai-stream-tool-usage.record_observed" observed
+  let after ← ctx.records.get
+  expectNat ctx "openai-stream-tool-usage.record_count_delta" 1
+    (after.size - beforeRecords.size)
+  if after.size > beforeRecords.size then
+    match after.toList.reverse with
+    | record :: _ =>
+        expect ctx "openai-stream-tool-usage.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-tool-usage.record_model"
+          (record.observation.observedModel == some "gpt-synthetic-gateway")
+        expect ctx "openai-stream-tool-usage.record_success"
+          (record.observation.outcome == .success)
+        expect ctx "openai-stream-tool-usage.record_upstream_completed"
+          record.upstreamCompleted
+        expect ctx "openai-stream-tool-usage.record_delivery_delivered"
+          (record.delivery == .delivered)
+        expectNat ctx "openai-stream-tool-usage.sse_events" 4
+          record.observation.sseEvents
+        expect ctx "openai-stream-tool-usage.usage_complete"
+          (record.observation.usage.availability == .complete)
+        expect ctx "openai-stream-tool-usage.usage_input_known"
+          (record.observation.usage.input == .known 9)
+        expect ctx "openai-stream-tool-usage.usage_output_known"
+          (record.observation.usage.output == .known 4)
+        expect ctx "openai-stream-tool-usage.usage_total_known"
+          (record.observation.usage.totalReported == .known 13)
+        expect ctx "openai-stream-tool-usage.usage_cache_missing"
+          (record.observation.usage.cacheRead == .missing)
+        expect ctx "openai-stream-tool-usage.usage_reasoning_missing"
+          (record.observation.usage.reasoning == .missing)
+    | [] => recordFailure ctx "openai-stream-tool-usage.record_missing"
+  else
+    recordFailure ctx "openai-stream-tool-usage.record_missing"
+
+private def scenarioOpenAIStreamNoCompletion (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let fixture ← bodyFixture ctx "responses/openai_stream_no_completion.sse"
+  let successFixture ← bodyFixture ctx "responses/openai_stream_success.sse"
+  let body ← bodyFixture ctx "openai_stream_chat.json"
+  expect ctx "openai-stream-no-completion.done_marker_absent"
+    (!containsSubstr ((String.fromUTF8? fixture).getD "") "data: [DONE]")
+  expect ctx "openai-stream-no-completion.done_marker_detector_control"
+    (containsSubstr ((String.fromUTF8? successFixture).getD "") "data: [DONE]")
+  setScenario ctx "openai-stream-no-completion"
+  let before ← snapshotProviders ctx
+  let beforeRecords ← ctx.records.get
+  let response ← sendStreamRaw ctx
+    (buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (defaultHeaders ctx body) body)
+  let label := "openai-stream-no-completion"
+  expect ctx (label ++ ".head_present") response.headPresent
+  expectNat ctx (label ++ ".status") 200 response.status
+  expect ctx (label ++ ".chunked")
+    (containsSubstr response.transferEncoding "chunked")
+  expect ctx (label ++ ".decoded_bytes_equal_stub_sent") (response.decoded == fixture)
+  expect ctx (label ++ ".no_terminal_chunk") (!response.terminalChunk)
+  expect ctx (label ++ ".incomplete") (!response.complete)
+  expectOpenAIProviderSecretAbsent ctx label response.decoded
+  expectDispatchedOpenAI ctx label before
+  checkOpenAIStreamUpstreamRequest ctx label (before.upstreamRequests + 1) body
+  let observed ← waitForCondition
+    (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 1000
+  expect ctx (label ++ ".record_observed") observed
+  let after ← ctx.records.get
+  expectNat ctx (label ++ ".record_count_delta") 1 (after.size - beforeRecords.size)
+  match after.toList.reverse with
+  | record :: _ =>
+      expect ctx (label ++ ".record_provider")
+        (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+      expect ctx (label ++ ".record_truncated_outcome")
+        (record.observation.outcome == .truncated)
+      expect ctx (label ++ ".record_observation_not_truncated")
+        (!record.observation.observationTruncated)
+      expect ctx (label ++ ".upstream_not_completed") (!record.upstreamCompleted)
+      expect ctx (label ++ ".delivery_failed")
+        (record.delivery == Delivery.DeliveryOutcome.failed)
+      expectNat ctx (label ++ ".observation_response_bytes") fixture.size
+        record.observation.responseBytes
+      expectNat ctx (label ++ ".sse_events") 2 record.observation.sseEvents
+      expect ctx (label ++ ".usage_partial")
+        (record.observation.usage.availability == .partial)
+      expect ctx (label ++ ".usage_input_known")
+        (record.observation.usage.input == .known 11)
+      expect ctx (label ++ ".usage_output_known")
+        (record.observation.usage.output == .known 7)
+      expect ctx (label ++ ".usage_total_known")
+        (record.observation.usage.totalReported == .known 18)
+  | [] => recordFailure ctx (label ++ ".record_missing")
+
+private def scenarioOpenAIStreamPendingLimit (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let limit : Nat := 64
+  let fixture ← bodyFixture ctx "responses/openai_stream_limit_pending.sse"
+  let validPrefix := fixture.extract 0 (fixture.size - 1)
+  let body ← bodyFixture ctx "openai_stream_chat.json"
+  expectNat ctx "openai-stream-pending-limit.fixture_size" 125 fixture.size
+  let smallControl := Llm.OpenAI.observeChunkProgress
+    { maxPendingEventBytes := 4 } Llm.OpenAI.observeStart "data: x".toUTF8
+  expect ctx "openai-stream-pending-limit.breach_detector_control"
+    (smallControl.breach == some (.pendingEventBytes 5 4))
+  expectNat ctx "openai-stream-pending-limit.breach_detector_control_prefix" 4
+    smallControl.acceptedBytes
+  let fullControl := Llm.OpenAI.observeChunkProgress
+    { maxPendingEventBytes := limit } Llm.OpenAI.observeStart fixture
+  expect ctx "openai-stream-pending-limit.full_breach_control"
+    (fullControl.breach == some (.pendingEventBytes (limit + 1) limit))
+  expectNat ctx "openai-stream-pending-limit.full_breach_prefix_control"
+    validPrefix.size fullControl.acceptedBytes
+  let controlSnap := Llm.OpenAI.observeEnd fullControl.state
+  expect ctx "openai-stream-pending-limit.usage_partial_control"
+    (controlSnap.usage.availability == .partial &&
+      controlSnap.usage.input == .known 14 &&
+      controlSnap.usage.output == .known 6 &&
+      controlSnap.usage.totalReported == .missing)
+  withRoute ctx {
+      exchangeDeadlineMs := 5000
+      maxInFlight := 1
+      streamLimits := { maxPendingEventBytes := limit, maxResponseBytes := some 1024 } }
+      fun port => do
+    let rows : List (String × String × Bool) := [
+      ("single", "openai-stream-limit-single", false),
+      ("crossing", "openai-stream-limit-crossing", true)]
+    for (row, scenario, crossing) in rows do
+      removeIfExists (ctx.syncDir ++ "/openai-limit-crossing-release")
+      setScenario ctx scenario
+      let before ← snapshotProviders ctx
+      let beforeRecords ← ctx.records.get
+      let request := rawOpenAIRequestAtPort ctx port body
+      let response ←
+        if crossing then
+          match ← tcpIncrementalRawBounded port request
+              (fun decoded => decoded == validPrefix)
+              (IO.FS.writeFile (ctx.syncDir ++ "/openai-limit-crossing-release") "go\n")
+              false 4000 with
+          | some (.ok bytes) => pure (parseStreamResponse bytes)
+          | some (.error detail) =>
+              recordFailure ctx s!"openai-stream-pending-limit.{row}.transport: {detail}"
+              pure {}
+          | none =>
+              recordFailure ctx s!"openai-stream-pending-limit.{row}.settle_timeout"
+              pure {}
+        else
+          match ← tcpExchangeRawBounded port request 4000 with
+          | some (.ok bytes) => pure (parseStreamResponse bytes)
+          | some (.error detail) =>
+              recordFailure ctx s!"openai-stream-pending-limit.{row}.transport: {detail}"
+              pure {}
+          | none =>
+              recordFailure ctx s!"openai-stream-pending-limit.{row}.settle_timeout"
+              pure {}
+      let label := "openai-stream-pending-limit." ++ row
+      expect ctx (label ++ ".head_present") response.headPresent
+      expectNat ctx (label ++ ".status") 200 response.status
+      expect ctx (label ++ ".chunked")
+        (containsSubstr response.transferEncoding "chunked")
+      expect ctx (label ++ ".prefix_only") (response.decoded == validPrefix)
+      expectNat ctx (label ++ ".decoded_size") validPrefix.size response.decoded.size
+      expect ctx (label ++ ".no_terminal_chunk") (!response.terminalChunk)
+      expect ctx (label ++ ".incomplete") (!response.complete)
+      expectOpenAIProviderSecretAbsent ctx label response.decoded
+      expectDispatchedOpenAI ctx label before
+      checkOpenAIStreamUpstreamRequest ctx label (before.upstreamRequests + 1) body
+      let observed ← waitForCondition
+        (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 1000
+      expect ctx (label ++ ".record_observed") observed
+      let afterRecords ← ctx.records.get
+      expectNat ctx (label ++ ".record_count_delta") 1
+        (afterRecords.size - beforeRecords.size)
+      match afterRecords.toList.reverse with
+      | record :: _ =>
+          let breach := Llm.Limits.LimitBreach.pendingEventBytes (limit + 1) limit
+          expect ctx (label ++ ".record_provider")
+            (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+          expect ctx (label ++ ".observation_limit_breach")
+            (record.observation.outcome == .limitBreach breach)
+          expect ctx (label ++ ".delivery_limit_breach")
+            (record.delivery == Delivery.DeliveryOutcome.limitBreach breach)
+          expect ctx (label ++ ".upstream_not_completed") (!record.upstreamCompleted)
+          expectNat ctx (label ++ ".observation_response_bytes") validPrefix.size
+            record.observation.responseBytes
+          expectNat ctx (label ++ ".sse_events") 1 record.observation.sseEvents
+          expect ctx (label ++ ".usage_partial")
+            (record.observation.usage.availability == .partial)
+          expect ctx (label ++ ".usage_input_known")
+            (record.observation.usage.input == .known 14)
+          expect ctx (label ++ ".usage_output_known")
+            (record.observation.usage.output == .known 6)
+          expect ctx (label ++ ".usage_total_missing")
+            (record.observation.usage.totalReported == .missing)
+          expect ctx (label ++ ".observation_not_truncated")
+            (!record.observation.observationTruncated)
+      | [] => recordFailure ctx (label ++ ".record_missing")
+
+private def scenarioOpenAIStreamObservationTruncated (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let bound : Nat := 553
+  let fixture ← bodyFixture ctx "responses/openai_stream_success.sse"
+  let body ← bodyFixture ctx "openai_stream_chat.json"
+  expect ctx "openai-stream-observation-truncated.done_marker_present"
+    (containsSubstr ((String.fromUTF8? fixture).getD "") "data: [DONE]")
+  expect ctx "openai-stream-observation-truncated.done_marker_after_bound"
+    (!containsSubstr ((String.fromUTF8? (fixture.extract 0 bound)).getD "") "data: [DONE]")
+  let controlSnap :=
+    Llm.OpenAI.observeEnd
+      (Llm.OpenAI.observeChunk
+        { maxPendingEventBytes := 1048576, maxResponseBytes := some bound }
+        Llm.OpenAI.observeStart fixture)
+  expect ctx "openai-stream-observation-truncated.observation_truncated_control"
+    controlSnap.observationTruncated
+  expect ctx "openai-stream-observation-truncated.hard_breach_absent_control"
+    (controlSnap.breach == none)
+  expect ctx "openai-stream-observation-truncated.verified_done_control" controlSnap.done
+  expect ctx "openai-stream-observation-truncated.classify_success_control"
+    (Llm.OpenAI.classifyCleanEnd controlSnap == .success)
+  expectNat ctx "openai-stream-observation-truncated.observed_bytes_control" bound
+    controlSnap.observedBytes
+  expectNat ctx "openai-stream-observation-truncated.event_count_control" 2
+    controlSnap.eventCount
+  expect ctx "openai-stream-observation-truncated.usage_partial_control"
+    (controlSnap.usage.availability == .partial &&
+      controlSnap.usage.input == .known 13 &&
+      controlSnap.usage.output == .known 5 &&
+      controlSnap.usage.totalReported == .known 18)
+  withRoute ctx {
+      exchangeDeadlineMs := 5000
+      maxInFlight := 1
+      maxResponseBytes := 4096
+      streamLimits := { maxPendingEventBytes := 1048576, maxResponseBytes := some bound } }
+      fun port => do
+    setScenario ctx "openai-stream-success"
+    let before ← snapshotProviders ctx
+    let beforeRecords ← ctx.records.get
+    let response ← sendStreamRawAtPort ctx port (rawOpenAIRequestAtPort ctx port body)
+    let label := "openai-stream-observation-truncated"
+    assertOpenAIStreamSuccess ctx label response fixture
+      (expectedRequestId? := some "synthetic-openai-request-id-stream")
+    expect ctx (label ++ ".full_bytes_delivered") (response.decoded == fixture)
+    expectDispatchedOpenAI ctx label before
+    checkOpenAIStreamUpstreamRequest ctx label (before.upstreamRequests + 1) body
+    let observed ← waitForCondition
+      (do pure ((← ctx.records.get).size >= beforeRecords.size + 1)) 1000
+    expect ctx (label ++ ".record_observed") observed
+    let afterRecords ← ctx.records.get
+    expectNat ctx (label ++ ".record_count_delta") 1
+      (afterRecords.size - beforeRecords.size)
+    match afterRecords.toList.reverse with
+    | record :: _ =>
+        expect ctx (label ++ ".record_provider")
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx (label ++ ".observation_success")
+          (record.observation.outcome == .success)
+        expect ctx (label ++ ".observation_truncated")
+          record.observation.observationTruncated
+        expect ctx (label ++ ".delivery_delivered")
+          (record.delivery == .delivered)
+        expect ctx (label ++ ".upstream_completed") record.upstreamCompleted
+        expectNat ctx (label ++ ".observation_response_bytes") bound
+          record.observation.responseBytes
+        expectNat ctx (label ++ ".sse_events") 2 record.observation.sseEvents
+        expect ctx (label ++ ".usage_partial")
+          (record.observation.usage.availability == .partial)
+        expect ctx (label ++ ".usage_input_known")
+          (record.observation.usage.input == .known 13)
+        expect ctx (label ++ ".usage_output_known")
+          (record.observation.usage.output == .known 5)
+        expect ctx (label ++ ".usage_total_known")
+          (record.observation.usage.totalReported == .known 18)
+    | [] => recordFailure ctx (label ++ ".record_missing")
+
+private def scenarioOpenAIStreamPrecommitErrors (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let streamBody ← bodyFixture ctx "openai_stream_chat.json"
+  let streamRequestFor (body : ByteArray) : ByteArray :=
+    buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (defaultHeaders ctx body) body
+  let statusCases : List (String × String × Nat × String × String) := [
+    ("openai-stream-precommit.status-400", "openai-status-400", 400,
+      "synthetic_openai_code", "invalid_request_error"),
+    ("openai-stream-precommit.status-422", "openai-status-422", 422,
+      "synthetic_openai_code", "invalid_request_error"),
+    ("openai-stream-precommit.status-422-type-only", "openai-status-422-type-only", 422,
+      "synthetic_openai_type", "invalid_request_error"),
+    ("openai-stream-precommit.status-400-unsafe-code",
+      "openai-status-400-unsafe-code", 400, "upstream_error", "invalid_request_error"),
+    ("openai-stream-precommit.status-429", "openai-status-429", 429,
+      "synthetic_openai_code", "invalid_request_error"),
+    ("openai-stream-precommit.status-500", "openai-status-500", 500,
+      "synthetic_openai_code", "server_error"),
+    ("openai-stream-precommit.status-500-long-code", "openai-status-500-long-code", 500,
+      "upstream_error", "server_error"),
+    ("openai-stream-precommit.status-503", "openai-status-503", 503,
+      "synthetic_openai_code", "server_error"),
+    ("openai-stream-precommit.status-401", "openai-status-401", 502,
+      "upstream_credential_failed", "server_error"),
+    ("openai-stream-precommit.status-403", "openai-status-403", 502,
+      "upstream_credential_failed", "server_error")
+  ]
+  for (label, scenario, status, code, errorType) in statusCases do
+    setScenario ctx scenario
+    let before ← snapshotProviders ctx
+    let response ← sendRaw ctx (streamRequestFor streamBody)
+    assertOpenAIStreamError ctx label response status code errorType none
+    expectDispatchedOpenAI ctx label before
+    checkOpenAIStreamUpstreamRequest ctx label (before.upstreamRequests + 1) streamBody
+  setScenario ctx "openai-status-429-retry"
+  let retryBefore ← snapshotProviders ctx
+  let retryResponse ← sendRaw ctx (streamRequestFor streamBody)
+  let retryLabel := "openai-stream-precommit.status-429-retry"
+  assertOpenAIStreamFiniteError ctx retryLabel retryResponse 429
+    "synthetic_openai_code" "invalid_request_error"
+  expectHeader ctx retryLabel retryResponse "X-Request-Id"
+    "synthetic-openai-request-id-429"
+  expectHeader ctx retryLabel retryResponse "Retry-After" "120"
+  expectDispatchedOpenAI ctx retryLabel retryBefore
+  checkOpenAIStreamUpstreamRequest ctx retryLabel (retryBefore.upstreamRequests + 1)
+    streamBody
+  setScenario ctx "openai-status-503-retry-date"
+  let retry503Before ← snapshotProviders ctx
+  let retry503Response ← sendRaw ctx (streamRequestFor streamBody)
+  let retry503Label := "openai-stream-precommit.status-503-retry-date"
+  assertOpenAIStreamFiniteError ctx retry503Label retry503Response 503
+    "synthetic_openai_code" "server_error"
+  expectHeader ctx retry503Label retry503Response "X-Request-Id"
+    "synthetic-openai-request-id-503"
+  expectHeader ctx retry503Label retry503Response "Retry-After"
+    "Wed, 21 Oct 2026 07:28:00 GMT"
+  expectDispatchedOpenAI ctx retry503Label retry503Before
+  checkOpenAIStreamUpstreamRequest ctx retry503Label
+    (retry503Before.upstreamRequests + 1) streamBody
+  setScenario ctx "openai-status-500-retry"
+  let retry500Before ← snapshotProviders ctx
+  let retry500Response ← sendRaw ctx (streamRequestFor streamBody)
+  let retry500Label := "openai-stream-precommit.status-500-retry"
+  assertOpenAIStreamError ctx retry500Label retry500Response 500
+    "synthetic_openai_code" "server_error" none
+  expectDispatchedOpenAI ctx retry500Label retry500Before
+  checkOpenAIStreamUpstreamRequest ctx retry500Label
+    (retry500Before.upstreamRequests + 1) streamBody
+  for (label, scenario) in [
+      ("openai-stream-precommit.non-sse-200", "openai-stream-non-sse-error"),
+      ("openai-stream-precommit.malformed-head", "openai-stream-malformed-head")] do
+    setScenario ctx scenario
+    let before ← snapshotProviders ctx
+    let response ← sendRaw ctx (streamRequestFor streamBody)
+    assertOpenAIStreamError ctx label response 502 "upstream_failed" "server_error" none
+    expectDispatchedOpenAI ctx label before
+    checkOpenAIStreamUpstreamRequest ctx label (before.upstreamRequests + 1) streamBody
+  withRoute ctx { exchangeDeadlineMs := 250 } fun port => do
+    setScenario ctx "openai-stream-slow-head"
+    let before ← snapshotProviders ctx
+    let request := rawOpenAIRequestAtPort ctx port streamBody
+    let response ← match ← tcpExchangeRawBounded port request 3000 with
+      | some (.ok bytes) => pure (parseResponse bytes)
+      | some (.error detail) =>
+          recordFailure ctx s!"openai-stream-precommit.slow-head.transport: {detail}"
+          pure {}
+      | none =>
+          recordFailure ctx "openai-stream-precommit.slow-head.settle_timeout"
+          pure {}
+    let label := "openai-stream-precommit.slow-head"
+    assertOpenAIStreamError ctx label response 504 "upstream_deadline_exceeded"
+      "server_error" none
+    expectDispatchedOpenAI ctx label before
+    checkOpenAIStreamUpstreamRequest ctx label (before.upstreamRequests + 1) streamBody
+  for mode in ["missing", "refused", "throw"] do
+    ctx.openAIStoreMode.set mode
+    setScenario ctx "openai-stream-success"
+    let before ← snapshotProviders ctx
+    let response ← sendRaw ctx (streamRequestFor streamBody)
+    let label := "openai-stream-precommit.credential-" ++ mode
+    assertOpenAIStreamError ctx label response 500 "provider_credential_failed" "server_error"
+      none
+    expectNat ctx (label ++ ".openai_credential_lookup_count")
+      (before.openAILookups + 1) (← ctx.openAILookups.get)
+    expectNat ctx (label ++ ".deepseek_credential_lookup_count")
+      before.deepSeekLookups (← ctx.lookups.get)
+    expectNat ctx (label ++ ".upstream_request_count")
+      before.upstreamRequests (← stubRequestCount ctx)
+  ctx.openAIStoreMode.set "ok"
+  let unknownBody :=
+    "{\"model\":\"gpt-synthetic-unknown\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"unknown openai stream\"}]}".toUTF8
+  setScenario ctx "openai-success"
+  let unknownBefore ← snapshotProviders ctx
+  let unknownResponse ← sendRaw ctx (streamRequestFor unknownBody)
+  let unknownLabel := "openai-stream-precommit.unknown-deployment"
+  assertOpenAIStreamError ctx unknownLabel unknownResponse 404 "deployment_not_found"
+    "invalid_request_error" none
+  expectNoProviderProviders ctx unknownLabel unknownBefore
 
 private def scenarioStreamEarlyClose (ctx : CheckState) : IO Unit := do
   ctx.storeMode.set "ok"
@@ -4179,6 +5082,7 @@ private def scenarioOwnerExpiry (ctx : CheckState) : IO Unit := do
     finiteMaxResponseBytes := maxResponseBytes
     maxResponseBytes := maxResponseBytes
     credentialStore := makeCredentialStore ctx.lookups ctx.storeMode
+    openAICredentialStore := makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode
     hooks := ctx.hooks
     clock := ctx.clock
     caFile := some ctx.caFile
@@ -4820,7 +5724,9 @@ private def makeShutdownConfigWith (ctx : CheckState) (args : ConfigArgs)
               (maxPendingHandoffs := args.maxPendingHandoffs)
               (streamLimits := args.streamLimits)
               (onExchange := onExchange)
-              (shutdownDeadlineMs := shutdownDeadlineMs) with
+              (shutdownDeadlineMs := shutdownDeadlineMs)
+              (openAICredentialStore :=
+                makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode) with
           | .ok config => pure config
           | .error error => throw (IO.userError s!"gateway config refused: {reprStr error}")
 
@@ -4835,6 +5741,8 @@ private def scenarioBoundedShutdownReport (ctx : CheckState) : IO Unit := do
   | some (bearer, deployments) =>
       let defaultResult := GatewayConfig.create deployments bearer
         (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+        (openAICredentialStore :=
+          makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode)
       match defaultResult with
       | .ok config =>
           expectNat ctx "bounded-shutdown-report.config_default_shutdown_deadline" 5000
@@ -4855,6 +5763,8 @@ private def scenarioBoundedShutdownReport (ctx : CheckState) : IO Unit := do
           recordFailure ctx s!"bounded-shutdown-report.config_default_refused: {reprStr error}"
       let zeroResult := GatewayConfig.create deployments bearer
         (makeCredentialStore ctx.lookups ctx.storeMode) ctx.hooks ctx.clock
+        (openAICredentialStore :=
+          makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode)
         (shutdownDeadlineMs := 0)
       match zeroResult with
       | .error (.invalidRequest (some "shutdownDeadlineMs")) => pure ()
@@ -5247,6 +6157,1554 @@ private def scenarioShutdownDataCapacity (ctx : CheckState) : IO Unit := do
     (← records.get).size
   expectNat ctx "shutdown-data-capacity.in_flight_after_second_shutdown" 0
     (← Exchange.Runner.inFlightCount server.runner)
+private def withRouteServer (ctx : CheckState) (config : GatewayConfig)
+    (action : Route.GatewayServer → Nat → IO Unit) : IO Unit := do
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  action server port
+  let stopped ← try
+      server.stop
+    catch error =>
+      recordFailure ctx s!"route_server_stop: {error}"
+      pure (.ok ())
+  match stopped with
+  | .ok () => pure ()
+  | .error error => recordFailure ctx s!"route_server_outcome: {error}"
+
+private def exchangeParsedAtPort (ctx : CheckState) (label : String) (port : Nat)
+    (request : ByteArray) (capMs : Nat := 4000) : IO ParsedResponse := do
+  match ← tcpExchangeRawBounded port request capMs with
+  | some (.ok bytes) => pure (parseResponse bytes)
+  | some (.error detail) =>
+      recordFailure ctx s!"{label}.transport: {detail}"
+      pure {}
+  | none =>
+      recordFailure ctx s!"{label}.settle_timeout"
+      pure {}
+
+private def expectLocalRecordDelta (ctx : CheckState) (label : String)
+    (records : IO.Ref (Array Delivery.GatewayExchangeRecord)) (beforeCount : Nat) :
+    IO (Option Delivery.GatewayExchangeRecord) := do
+  let observed ← waitForCondition
+    (do pure ((← records.get).size >= beforeCount + 1)) 800
+  expect ctx (label ++ ".record_observed") observed
+  IO.sleep 80
+  let after ← records.get
+  expectNat ctx (label ++ ".record_count_delta") 1 (after.size - beforeCount)
+  match after.toList.drop beforeCount with
+  | [record] => pure (some record)
+  | _ =>
+      recordFailure ctx (label ++ ".record_shape")
+      pure none
+
+private def expectRecordPayloadFree (ctx : CheckState) (label : String)
+    (record : Delivery.GatewayExchangeRecord) : IO Unit := do
+  let text := reprStr record
+  let requestText ← readFixtureText ctx "requests/openai_success_chat.json"
+  let responseText ← readFixtureText ctx "responses/openai_success.json"
+  let streamText ← readFixtureText ctx "responses/openai_stream_success.sse"
+  expect ctx (label ++ ".payload_detector_control_request")
+    (containsSubstr requestText "Synthetic OpenAI gateway request.")
+  expect ctx (label ++ ".payload_detector_control_response")
+    (containsSubstr responseText "Synthetic OpenAI gateway answer.")
+  expect ctx (label ++ ".payload_detector_control_stream")
+    (containsSubstr streamText "OpenAI stream answer.")
+  expect ctx (label ++ ".provider_secret_detector_control")
+    (containsSubstr ("x " ++ openAIProviderSecret ++ " y") openAIProviderSecret)
+  expect ctx (label ++ ".caller_bearer_detector_control")
+    (containsSubstr ("x " ++ bearerSecret ++ " y") bearerSecret)
+  expect ctx (label ++ ".provider_secret_absent")
+    (!containsSubstr text openAIProviderSecret)
+  expect ctx (label ++ ".caller_bearer_absent") (!containsSubstr text bearerSecret)
+  expect ctx (label ++ ".request_body_marker_absent")
+    (!containsSubstr text "Synthetic OpenAI gateway request.")
+  expect ctx (label ++ ".response_body_marker_absent")
+    (!containsSubstr text "Synthetic OpenAI gateway answer.")
+  expect ctx (label ++ ".stream_body_marker_absent")
+    (!containsSubstr text "OpenAI stream answer.")
+  expect ctx (label ++ ".model_fact_present")
+    (containsSubstr text "gpt-synthetic-gateway")
+
+private def scenarioOpenAIUnimplementedTargets (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let headers := defaultHeaders ctx body
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  setScenario ctx "openai-success"
+  let supportedBefore ← snapshotProviders ctx
+  let supportedResponse ← sendOpenAIValid ctx body
+  assertSuccess ctx "openai-unimplemented-targets.supported_route" supportedResponse
+    successBody
+  expectOpenAIProviderSecretAbsent ctx "openai-unimplemented-targets.supported_route"
+    supportedResponse.body
+  expectDispatchedOpenAI ctx "openai-unimplemented-targets.supported_route"
+    supportedBefore
+  checkUpstreamRequest ctx "openai-unimplemented-targets.supported_route"
+    (supportedBefore.upstreamRequests + 1) body
+    (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  let beforeRecords ← ctx.records.get
+  let targets := [
+    "/openai/v1/responses",
+    "/anthropic/v1/messages",
+    "/azure/openai/deployments/synthetic/chat/completions",
+    "/v1/responses",
+    "/openai/v1/completions",
+    "/openai/v1/embeddings",
+    "/openai/v1/audio/speech"
+  ]
+  for target in targets do
+    let request := buildRequest "POST" target "HTTP/1.1" headers body
+    expectOpenAIRefusal ctx ("openai-unimplemented-targets." ++ target) "openai-success"
+      request 404 "route_not_found" "invalid_request_error" none
+  expectNat ctx "openai-unimplemented-targets.record_count_delta" 0
+    ((← ctx.records.get).size - beforeRecords.size)
+
+private def scenarioOpenAIDeadline (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let scenarioBefore ← snapshotProviders ctx
+  let finiteBody ← bodyFixture ctx "openai_success_chat.json"
+  let streamBody ← bodyFixture ctx "openai_stream_chat.json"
+  let holdFixture ← bodyFixture ctx "responses/openai_stream_hold.sse"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let streamSuccess ← bodyFixture ctx "responses/openai_stream_success.sse"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let observer : Delivery.ExchangeObserver :=
+    fun record => records.modify fun current => current.push record
+  let deadlineConfig ← makeConfigWith ctx {
+    exchangeDeadlineMs := 150
+    maxInFlight := 1
+    onExchange := some observer }
+  withRouteServer ctx deadlineConfig fun server port => do
+    setScenario ctx "openai-deadline"
+    let finiteBefore ← snapshotProviders ctx
+    let finiteRecords ← records.get
+    let finiteResponse ← exchangeParsedAtPort ctx "openai-deadline.finite" port
+      (rawOpenAIRequestAtPort ctx port finiteBody) 3000
+    assertError ctx "openai-deadline.finite" finiteResponse 504
+      "upstream_deadline_exceeded" "server_error" none
+    expectOpenAIProviderSecretAbsent ctx "openai-deadline.finite" finiteResponse.body
+    expectDispatchedOpenAI ctx "openai-deadline.finite" finiteBefore
+    checkUpstreamRequest ctx "openai-deadline.finite" (finiteBefore.upstreamRequests + 1)
+      finiteBody (expectedPath := "/v1/chat/completions")
+      (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+    match ← expectLocalRecordDelta ctx "openai-deadline.finite" records finiteRecords.size with
+    | some record =>
+        expect ctx "openai-deadline.finite.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-deadline.finite.record_model"
+          (record.observation.observedModel == none)
+        expect ctx "openai-deadline.finite.record_outcome_deadline"
+          (record.observation.outcome == .deadline)
+        expect ctx "openai-deadline.finite.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-deadline.finite.record_delivery_response_unconfirmed"
+          (record.delivery == .responseUnconfirmed)
+    | none => pure ()
+    expect ctx "openai-deadline.finite.permit_released"
+      ((← Exchange.Runner.inFlightCount server.runner) == 0)
+    setScenario ctx "openai-stream-slow-head"
+    let headBefore ← snapshotProviders ctx
+    let headRecords ← records.get
+    let headResponse ← exchangeParsedAtPort ctx "openai-deadline.stream-head" port
+      (rawOpenAIRequestAtPort ctx port streamBody) 3000
+    assertOpenAIStreamFiniteError ctx "openai-deadline.stream-head" headResponse 504
+      "upstream_deadline_exceeded" "server_error"
+    expectDispatchedOpenAI ctx "openai-deadline.stream-head" headBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-deadline.stream-head"
+      (headBefore.upstreamRequests + 1) streamBody
+    match ← expectLocalRecordDelta ctx "openai-deadline.stream-head" records headRecords.size with
+    | some record =>
+        expect ctx "openai-deadline.stream-head.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-deadline.stream-head.record_model"
+          (record.observation.observedModel == none)
+        expect ctx "openai-deadline.stream-head.record_outcome_deadline"
+          (record.observation.outcome == .deadline)
+        expect ctx "openai-deadline.stream-head.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-deadline.stream-head.record_delivery_deadline"
+          (record.delivery == .deadline)
+    | none => pure ()
+    expect ctx "openai-deadline.stream-head.permit_released"
+      ((← Exchange.Runner.inFlightCount server.runner) == 0)
+    setScenario ctx "openai-stream-hold"
+    let bodyBefore ← snapshotProviders ctx
+    let bodyRecords ← records.get
+    let bodyResponse ←
+      match ← tcpExchangeRawBounded port
+          (rawOpenAIRequestAtPort ctx port streamBody) 3000 with
+      | some (.ok bytes) => pure (parseStreamResponse bytes)
+      | some (.error detail) =>
+          recordFailure ctx s!"openai-deadline.stream-body.transport: {detail}"
+          pure {}
+      | none =>
+          recordFailure ctx "openai-deadline.stream-body.settle_timeout"
+          pure {}
+    expect ctx "openai-deadline.stream-body.head_present" bodyResponse.headPresent
+    expectNat ctx "openai-deadline.stream-body.status" 200 bodyResponse.status
+    expect ctx "openai-deadline.stream-body.chunked"
+      (containsSubstr bodyResponse.transferEncoding "chunked")
+    expect ctx "openai-deadline.stream-body.first_chunk_delivered"
+      (bodyResponse.decoded == holdFixture)
+    expect ctx "openai-deadline.stream-body.no_terminal_chunk"
+      (!bodyResponse.terminalChunk)
+    expect ctx "openai-deadline.stream-body.incomplete" (!bodyResponse.complete)
+    expectOpenAIProviderSecretAbsent ctx "openai-deadline.stream-body" bodyResponse.decoded
+    expectDispatchedOpenAI ctx "openai-deadline.stream-body" bodyBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-deadline.stream-body"
+      (bodyBefore.upstreamRequests + 1) streamBody
+    match ← expectLocalRecordDelta ctx "openai-deadline.stream-body" records bodyRecords.size with
+    | some record =>
+        expect ctx "openai-deadline.stream-body.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-deadline.stream-body.record_model"
+          (record.observation.observedModel == some "gpt-synthetic-gateway")
+        expect ctx "openai-deadline.stream-body.record_outcome_deadline"
+          (record.observation.outcome == .deadline)
+        expect ctx "openai-deadline.stream-body.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-deadline.stream-body.record_delivery_deadline"
+          (record.delivery == .deadline)
+        expect ctx "openai-deadline.stream-body.usage_partial"
+          (record.observation.usage.availability == .partial)
+        expect ctx "openai-deadline.stream-body.usage_input_known"
+          (record.observation.usage.input == .known 5)
+        expect ctx "openai-deadline.stream-body.usage_output_known"
+          (record.observation.usage.output == .known 4)
+    | none => pure ()
+    expect ctx "openai-deadline.stream-body.permit_released"
+      ((← Exchange.Runner.inFlightCount server.runner) == 0)
+    let controlRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+    let controlObserver : Delivery.ExchangeObserver :=
+      fun record => controlRecords.modify fun current => current.push record
+    withRouteServer ctx (← makeConfigWith ctx {
+        exchangeDeadlineMs := 5000
+        maxInFlight := 1
+        onExchange := some controlObserver }) fun _ controlPort => do
+      setScenario ctx "openai-success"
+      let controlBefore ← snapshotProviders ctx
+      let controlRecordsBefore ← controlRecords.get
+      let controlFinite ← exchangeParsedAtPort ctx "openai-deadline.control.finite"
+        controlPort (rawOpenAIRequestAtPort ctx controlPort finiteBody) 3000
+      assertSuccess ctx "openai-deadline.control.finite" controlFinite successBody
+      expectOpenAIProviderSecretAbsent ctx "openai-deadline.control.finite"
+        controlFinite.body
+      expectDispatchedOpenAI ctx "openai-deadline.control.finite" controlBefore
+      checkUpstreamRequest ctx "openai-deadline.control.finite"
+        (controlBefore.upstreamRequests + 1) finiteBody
+        (expectedPath := "/v1/chat/completions")
+        (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+      match ← expectLocalRecordDelta ctx "openai-deadline.control.finite"
+          controlRecords controlRecordsBefore.size with
+      | some record =>
+          expect ctx "openai-deadline.control.finite.record_provider"
+            (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+          expect ctx "openai-deadline.control.finite.record_success"
+            (record.observation.outcome == .success)
+          expect ctx "openai-deadline.control.finite.upstream_completed"
+            record.upstreamCompleted
+          expect ctx "openai-deadline.control.finite.record_delivery"
+            (record.delivery == .responseUnconfirmed)
+      | none => pure ()
+      setScenario ctx "openai-stream-success"
+      let streamBefore ← snapshotProviders ctx
+      let streamRecordsBefore ← controlRecords.get
+      let controlStream ← sendStreamRawAtPort ctx controlPort
+        (rawOpenAIRequestAtPort ctx controlPort streamBody)
+      assertOpenAIStreamSuccess ctx "openai-deadline.control.stream" controlStream
+        streamSuccess (expectedRequestId? := some "synthetic-openai-request-id-stream")
+      expectDispatchedOpenAI ctx "openai-deadline.control.stream" streamBefore
+      checkOpenAIStreamUpstreamRequest ctx "openai-deadline.control.stream"
+        (streamBefore.upstreamRequests + 1) streamBody
+      match ← expectLocalRecordDelta ctx "openai-deadline.control.stream"
+          controlRecords streamRecordsBefore.size with
+      | some record =>
+          expect ctx "openai-deadline.control.stream.record_provider"
+            (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+          expect ctx "openai-deadline.control.stream.record_success"
+            (record.observation.outcome == .success)
+          expect ctx "openai-deadline.control.stream.upstream_completed"
+            record.upstreamCompleted
+          expect ctx "openai-deadline.control.stream.record_delivery"
+            (record.delivery == .delivered)
+      | none => pure ()
+  expectNat ctx "openai-deadline.deepseek_lookup_count" scenarioBefore.deepSeekLookups
+    (← ctx.lookups.get)
+  expectNat ctx "openai-deadline.openai_lookup_count"
+    (scenarioBefore.openAILookups + 5) (← ctx.openAILookups.get)
+  expectNat ctx "openai-deadline.upstream_request_count"
+    (scenarioBefore.upstreamRequests + 5) (← stubRequestCount ctx)
+
+private def scenarioOpenAICapacity (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let observer : Delivery.ExchangeObserver :=
+    fun record => records.modify fun current => current.push record
+  withRouteServer ctx (← makeConfigWith ctx {
+      maxInFlight := 1
+      exchangeDeadlineMs := 5000
+      onExchange := some observer }) fun server port => do
+    removeIfExists (ctx.syncDir ++ "/openai-capacity-release")
+    setScenario ctx "openai-slow-success"
+    let before ← snapshotProviders ctx
+    let beforeRecords ← records.get
+    let firstTask ← IO.asTask
+      (tcpExchangeRaw port (rawOpenAIRequestAtPort ctx port body))
+      _root_.Task.Priority.dedicated
+    let arrived ← waitForRequestCount ctx (before.upstreamRequests + 1) 2000
+    expect ctx "openai-capacity.first_dispatched" arrived
+    let secondResponse ← exchangeParsedAtPort ctx "openai-capacity.full" port
+      (rawOpenAIRequestAtPort ctx port body) 3000
+    assertError ctx "openai-capacity.full" secondResponse 502
+      "upstream_failed" "server_error" none
+    expectNat ctx "openai-capacity.full.deepseek_lookup_count" before.deepSeekLookups
+      (← ctx.lookups.get)
+    expectNat ctx "openai-capacity.full.openai_lookup_count"
+      (before.openAILookups + 1) (← ctx.openAILookups.get)
+    expectNat ctx "openai-capacity.full.upstream_request_count"
+      (before.upstreamRequests + 1) (← stubRequestCount ctx)
+    expectNat ctx "openai-capacity.full.record_count_delta" 0
+      ((← records.get).size - beforeRecords.size)
+    expectNat ctx "openai-capacity.full.in_flight_count" 1
+      (← Exchange.Runner.inFlightCount server.runner)
+    IO.FS.writeFile (ctx.syncDir ++ "/openai-capacity-release") "go\n"
+    let firstOutcome ← IO.wait firstTask
+    match firstOutcome with
+    | .ok (.ok bytes) =>
+        assertSuccess ctx "openai-capacity.first_success" (parseResponse bytes) successBody
+    | .ok (.error detail) =>
+        recordFailure ctx s!"openai-capacity.first_success.transport: {detail}"
+    | .error error =>
+        recordFailure ctx s!"openai-capacity.first_success.task: {error}"
+    match ← expectLocalRecordDelta ctx "openai-capacity.first_success" records
+        beforeRecords.size with
+    | some record =>
+        expect ctx "openai-capacity.first_success.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-capacity.first_success.record_outcome"
+          (record.observation.outcome == .success)
+        expect ctx "openai-capacity.first_success.upstream_completed"
+          record.upstreamCompleted
+        expect ctx "openai-capacity.first_success.record_delivery"
+          (record.delivery == .responseUnconfirmed)
+    | none => pure ()
+    checkUpstreamRequest ctx "openai-capacity.first_success"
+      (before.upstreamRequests + 1) body (expectedPath := "/v1/chat/completions")
+      (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+    let inFlightZero ← waitForCondition
+      (do pure ((← Exchange.Runner.inFlightCount server.runner) == 0)) 200
+    expect ctx "openai-capacity.first_success.permit_released" inFlightZero
+    setScenario ctx "openai-success"
+    let controlBefore ← snapshotProviders ctx
+    let controlRecords ← records.get
+    let controlResponse ← exchangeParsedAtPort ctx "openai-capacity.control" port
+      (rawOpenAIRequestAtPort ctx port body) 3000
+    assertSuccess ctx "openai-capacity.control" controlResponse successBody
+    expectOpenAIProviderSecretAbsent ctx "openai-capacity.control" controlResponse.body
+    expectDispatchedOpenAI ctx "openai-capacity.control" controlBefore
+    checkUpstreamRequest ctx "openai-capacity.control"
+      (controlBefore.upstreamRequests + 1) body
+      (expectedPath := "/v1/chat/completions")
+      (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+    match ← expectLocalRecordDelta ctx "openai-capacity.control" records
+        controlRecords.size with
+    | some record =>
+        expect ctx "openai-capacity.control.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-capacity.control.record_outcome"
+          (record.observation.outcome == .success)
+        expect ctx "openai-capacity.control.upstream_completed"
+          record.upstreamCompleted
+    | none => pure ()
+  let stoppedRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let stoppedObserver : Delivery.ExchangeObserver :=
+    fun record => stoppedRecords.modify fun current => current.push record
+  let stoppedRunner ← Exchange.Runner.new (← makeConfigWith ctx {
+    maxInFlight := 1
+    exchangeDeadlineMs := 5000
+    onExchange := some stoppedObserver })
+  let stopReport ← Exchange.Runner.shutdown stoppedRunner
+  expect ctx "openai-capacity.stopped_runner.shutdown_complete" stopReport.complete
+  let stoppedBefore ← snapshotProviders ctx
+  let stoppedRecordsBefore ← stoppedRecords.get
+  let refusedFinite ← Exchange.Runner.admitFinite stoppedRunner
+  expect ctx "openai-capacity.stopped_runner.finite_admission_refused"
+    refusedFinite.isNone
+  let refusedStreaming ← Exchange.Runner.admitStreaming stoppedRunner
+  expect ctx "openai-capacity.stopped_runner.streaming_admission_refused"
+    refusedStreaming.isNone
+  expect ctx "openai-capacity.stopped_runner.refuses_reserve"
+    (!(← Exchange.Runner.tryReserve stoppedRunner))
+  expectNoProviderProviders ctx "openai-capacity.stopped_runner" stoppedBefore
+  expectNat ctx "openai-capacity.stopped_runner.record_count_delta" 0
+    ((← stoppedRecords.get).size - stoppedRecordsBefore.size)
+  expectNat ctx "openai-capacity.stopped_runner.in_flight_count" 0
+    (← Exchange.Runner.inFlightCount stoppedRunner)
+
+private def scenarioOpenAIHandoff (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let before ← snapshotProviders ctx
+  let t0 : Nat := 1000000000
+  let t50 := t0 + 50 * 1000000
+  let t100 := t0 + 100 * 1000000
+  let t150 := t0 + 150 * 1000000
+  let nowRef ← IO.mkRef t0
+  let detClock : LeanIn.Runtime.Clock := { ctx.clock with now := nowRef.get }
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let config ← makeConfigWith ctx {
+    exchangeDeadlineMs := 600000
+    maxInFlight := 2
+    maxPendingHandoffs := 2
+    handoffDeadlineMs := 100
+    clock := some detClock
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+  let runner ← Exchange.Runner.new config
+  let owner ← Handoff.new detClock 100 2
+  let testRunner : Exchange.Runner := { runner with handoff := owner }
+  let deployments ← match buildDeployments ctx.stubPort with
+    | .error error =>
+        throw (IO.userError s!"openai-handoff deployment build failed: {reprStr error}")
+    | .ok deployments => pure deployments
+  let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
+    | .error error =>
+        throw (IO.userError s!"openai-handoff registry refused: {reprStr error}")
+    | .ok registry => pure registry
+  let clientConfig : LlmClientLeanin.ClientConfig := {
+    deployments := registry
+    requestLimits := { maxBodyBytes := maxBodyBytes }
+    streamLimits := {}
+    finiteMaxResponseBytes := maxResponseBytes
+    maxResponseBytes := maxResponseBytes
+    credentialStore := makeCredentialStore ctx.lookups ctx.storeMode
+    openAICredentialStore := makeOpenAICredentialStore ctx.openAILookups ctx.openAIStoreMode
+    hooks := ctx.hooks
+    clock := ctx.clock
+    caFile := some ctx.caFile
+    serverName := none
+    connectTimeout := Std.Time.Millisecond.Offset.ofNat 10000
+    drainDeadlineMs := 5000 }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let client := LlmClientLeanin.Client.new executor clientConfig
+  let body ← bodyFixture ctx "openai_stream_chat.json"
+  let input : Llm.Request.RequestInput := {
+    provider := Llm.Deployment.ProviderId.openAI
+    operation := .chatCompletions
+    body := body
+    nativeHeaders := [] }
+  setScenario ctx "openai-stream-hold"
+  let driver : LeanIn.Task.Async Unit := do
+    let openHandle (label : String) :
+        LeanIn.Task.Async (Option LlmClientLeanin.ExchangeHandle) := do
+      match ← LlmClientLeanin.Client.openExchange client input with
+      | .error _ =>
+          taskIO (recordFailure ctx (label ++ ".open_error"))
+          pure none
+      | .ok handle =>
+          match ← LlmClientLeanin.ExchangeHandle.head handle with
+          | .error _ =>
+              taskIO (recordFailure ctx (label ++ ".head_error"))
+              pure none
+          | .ok head =>
+              taskIO (expectNat ctx (label ++ ".head_status") 200 head.status)
+              pure (some handle)
+    let handleA? ← openHandle "openai-handoff.handle_a"
+    let handleB? ← openHandle "openai-handoff.handle_b"
+    match handleA?, handleB? with
+    | some handleA, some handleB =>
+        let exchangeIdA ← taskIO (Exchange.Runner.nextExchangeId runner)
+        let exchangeIdB ← taskIO (Exchange.Runner.nextExchangeId runner)
+        let ids? ← taskIO do
+          let reservedA ← Exchange.Runner.tryReserve runner
+          let reservedB ← Exchange.Runner.tryReserve runner
+          let reservedThird ← Exchange.Runner.tryReserve runner
+          expect ctx "openai-handoff.reserve_a" reservedA
+          expect ctx "openai-handoff.reserve_b" reservedB
+          expect ctx "openai-handoff.reserve_full" (!reservedThird)
+          let clockReadingA ← detClock.now
+          expectNat ctx "openai-handoff.clock_t0" t0 clockReadingA
+          match ← Handoff.reserve owner with
+          | none =>
+              recordFailure ctx "openai-handoff.reserve_ticket_a"
+              pure none
+          | some idA =>
+              let depositedA ← Handoff.deposit owner idA exchangeIdA handleA
+              expect ctx "openai-handoff.deposit_a" depositedA
+              nowRef.set t50
+              let clockReadingB ← detClock.now
+              expectNat ctx "openai-handoff.clock_t50" t50 clockReadingB
+              match ← Handoff.reserve owner with
+              | none =>
+                  recordFailure ctx "openai-handoff.reserve_ticket_b"
+                  pure none
+              | some idB =>
+                  let depositedB ← Handoff.deposit owner idB exchangeIdB handleB
+                  expect ctx "openai-handoff.deposit_b" depositedB
+                  expect ctx "openai-handoff.distinct_tickets" (idA != idB)
+                  expect ctx "openai-handoff.distinct_exchange_ids"
+                    (exchangeIdA != exchangeIdB)
+                  pure (some (idA, idB))
+        match ids? with
+        | none => pure ()
+        | some (idA, idB) =>
+            let reaped ← taskIO do
+              nowRef.set t100
+              Handoff.reapExpired owner
+            let _ ← taskIO do
+              let clockReadingA ← detClock.now
+              expectNat ctx "openai-handoff.clock_t100" t100 clockReadingA
+              expectNat ctx "openai-handoff.reap_a_count" 1 reaped.length
+              match reaped with
+              | [entryA] =>
+                  expectNat ctx "openai-handoff.reap_a_id" idA entryA.id
+                  expectNat ctx "openai-handoff.reap_a_exchange_id" exchangeIdA
+                    entryA.exchangeId
+                  expect ctx "openai-handoff.reap_a_phase_pending"
+                    (entryA.phase == .pending)
+                  expectNat ctx "openai-handoff.reap_a_expiry" t100 entryA.expiryNs
+              | _ => recordFailure ctx "openai-handoff.reap_a_shape"
+              match ← Handoff.claim owner idA with
+              | .refused => pure ()
+              | _ => recordFailure ctx "openai-handoff.claim_a_refused"
+              let reapedAgain ← Handoff.reapExpired owner
+              expectNat ctx "openai-handoff.reap_b_live" 0 reapedAgain.length
+              match ← Handoff.claim owner idB with
+              | .claimed entryB =>
+                  expectNat ctx "openai-handoff.claim_b_id" idB entryB.id
+                  expectNat ctx "openai-handoff.claim_b_exchange_id" exchangeIdB
+                    entryB.exchangeId
+                  expect ctx "openai-handoff.claim_b_phase_claimed"
+                    (entryB.phase == .claimed)
+                  expectNat ctx "openai-handoff.claim_b_expiry" t150 entryB.expiryNs
+              | _ => recordFailure ctx "openai-handoff.claim_b_claimed"
+              nowRef.set t150
+              let reapedAtB ← Handoff.reapExpired owner
+              expectNat ctx "openai-handoff.claimed_b_not_reaped" 0 reapedAtB.length
+              match ← Handoff.claim owner idB with
+              | .refused => pure ()
+              | _ => recordFailure ctx "openai-handoff.second_claim_b_refused"
+            let _ ← LlmClientLeanin.ExchangeHandle.cancel handleA
+            let observationA ← LlmClientLeanin.ExchangeHandle.result handleA
+            let _ ← taskIO do
+              expect ctx "openai-handoff.a_observation_cancelled"
+                (observationA.outcome == .cancelled)
+              Exchange.Runner.release testRunner
+              Exchange.Runner.emitRecordOnly testRunner exchangeIdA observationA .notRun
+              let afterA ← records.get
+              expectNat ctx "openai-handoff.a_record_delta" 1 afterA.size
+              let aRecords := afterA.filter fun record =>
+                record.exchangeId == exchangeIdA
+              expectNat ctx "openai-handoff.a_record_count" 1 aRecords.size
+              match aRecords.toList with
+              | [record] =>
+                  expect ctx "openai-handoff.a_record_provider"
+                    (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+                  expect ctx "openai-handoff.a_record_model"
+                    (record.observation.observedModel == none)
+                  expect ctx "openai-handoff.a_record_outcome_cancelled"
+                    (record.observation.outcome == .cancelled)
+                  expect ctx "openai-handoff.a_record_not_completed"
+                    (!record.upstreamCompleted)
+                  expect ctx "openai-handoff.a_record_delivery_notRun"
+                    (record.delivery == .notRun)
+              | _ => recordFailure ctx "openai-handoff.a_record_shape"
+              let refillA1 ← Exchange.Runner.tryReserve runner
+              let refillA2 ← Exchange.Runner.tryReserve runner
+              expect ctx "openai-handoff.a_one_release" refillA1
+              expect ctx "openai-handoff.a_refill_full" (!refillA2)
+              Exchange.Runner.finalizeClaimed testRunner idA exchangeIdA observationA
+                .notRun
+              let afterFinalizeA ← records.get
+              expectNat ctx "openai-handoff.a_finalize_noop_records" 1 afterFinalizeA.size
+              let finalizeReserve ← Exchange.Runner.tryReserve runner
+              expect ctx "openai-handoff.a_finalize_noop_release" (!finalizeReserve)
+            let _ ← LlmClientLeanin.ExchangeHandle.cancel handleB
+            let observationB ← LlmClientLeanin.ExchangeHandle.result handleB
+            let _ ← taskIO do
+              expect ctx "openai-handoff.b_observation_cancelled"
+                (observationB.outcome == .cancelled)
+              let beforeB ← records.get
+              expectNat ctx "openai-handoff.b_records_before_finalize" 1 beforeB.size
+              Exchange.Runner.finalizeClaimed testRunner idB exchangeIdB observationB
+                .closedEarly
+              let afterB ← records.get
+              expectNat ctx "openai-handoff.b_record_delta" 1
+                (afterB.size - beforeB.size)
+              let bRecords := afterB.filter fun record =>
+                record.exchangeId == exchangeIdB
+              expectNat ctx "openai-handoff.b_record_count" 1 bRecords.size
+              match bRecords.toList with
+              | [record] =>
+                  expect ctx "openai-handoff.b_record_provider"
+                    (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+                  expect ctx "openai-handoff.b_record_model"
+                    (record.observation.observedModel == none)
+                  expect ctx "openai-handoff.b_record_outcome_cancelled"
+                    (record.observation.outcome == .cancelled)
+                  expect ctx "openai-handoff.b_record_not_completed"
+                    (!record.upstreamCompleted)
+                  expect ctx "openai-handoff.b_record_delivery_closedEarly"
+                    (record.delivery == .closedEarly)
+              | _ => recordFailure ctx "openai-handoff.b_record_shape"
+              let ids := afterB.toList.map fun record => record.exchangeId
+              expectNat ctx "openai-handoff.two_distinct_exchange_ids" 2
+                ids.eraseDups.length
+              let refillB1 ← Exchange.Runner.tryReserve runner
+              let refillB2 ← Exchange.Runner.tryReserve runner
+              expect ctx "openai-handoff.b_one_release" refillB1
+              expect ctx "openai-handoff.b_refill_full" (!refillB2)
+              Exchange.Runner.finalizeClaimed testRunner idA exchangeIdA observationA
+                .notRun
+              Exchange.Runner.finalizeClaimed testRunner idB exchangeIdB observationB
+                .closedEarly
+              let afterRepeat ← records.get
+              expectNat ctx "openai-handoff.repeat_finalize_records" 2
+                afterRepeat.size
+              let repeatReserve ← Exchange.Runner.tryReserve runner
+              expect ctx "openai-handoff.repeat_finalize_no_release" (!repeatReserve)
+            let _ ← taskIO (Exchange.Runner.shutdown runner)
+            let _ ← taskIO do
+              let afterShutdown ← records.get
+              expectNat ctx "openai-handoff.shutdown_records" 2 afterShutdown.size
+    | _, _ => pure ()
+  let _ ← LeanIn.Runtime.runCarriers executor 1 driver
+  let finalRecords ← records.get
+  expectNat ctx "openai-handoff.final_records" 2 finalRecords.size
+  expectNat ctx "openai-handoff.deepseek_lookup_count" before.deepSeekLookups
+    (← ctx.lookups.get)
+  expectNat ctx "openai-handoff.openai_lookup_count" (before.openAILookups + 2)
+    (← ctx.openAILookups.get)
+  expectNat ctx "openai-handoff.upstream_request_count" (before.upstreamRequests + 2)
+    (← stubRequestCount ctx)
+
+private def scenarioOpenAIStreamLateClaim (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let offset ← IO.mkRef (0 : Nat)
+  let step ← IO.mkRef (1000000000 : Nat)
+  let base := ctx.clock
+  let jumping : LeanIn.Runtime.Clock := {
+    base with
+    now := do
+      let increment ← step.get
+      offset.modify fun current => current + increment
+      let currentOffset ← offset.get
+      let live ← base.now
+      pure (live + currentOffset)
+  }
+  let config ← makeConfigWith ctx {
+    exchangeDeadlineMs := 600000
+    maxInFlight := 1
+    maxPendingHandoffs := 1
+    handoffDeadlineMs := 100
+    clock := some jumping
+    onExchange := some (fun record => records.modify fun current => current.push record) }
+  withRouteServer ctx config fun server port => do
+    setScenario ctx "openai-stream-late-claim"
+    let body ← bodyFixture ctx "openai_stream_chat.json"
+    let before ← snapshotProviders ctx
+    let beforeRecords ← records.get
+    let request := rawOpenAIRequestAtPort ctx port body
+    match ← tcpExchangeRawBounded port request 4000 with
+    | none =>
+        recordFailure ctx "openai-stream-late-claim.settle_timeout"
+    | some (.error detail) =>
+        recordFailure ctx s!"openai-stream-late-claim.transport: {detail}"
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        expectNat ctx "openai-stream-late-claim.status" 200 response.status
+        expect ctx "openai-stream-late-claim.head_present" response.headPresent
+        expect ctx "openai-stream-late-claim.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "openai-stream-late-claim.decoded_empty" response.decoded.isEmpty
+        expect ctx "openai-stream-late-claim.no_terminal_chunk" (!response.terminalChunk)
+        expect ctx "openai-stream-late-claim.incomplete" (!response.complete)
+    match ← expectLocalRecordDelta ctx "openai-stream-late-claim" records
+        beforeRecords.size with
+    | some record =>
+        expect ctx "openai-stream-late-claim.delivery_notRun"
+          (record.delivery == .notRun)
+        expect ctx "openai-stream-late-claim.observation_cancelled"
+          (record.observation.outcome == .cancelled)
+        expect ctx "openai-stream-late-claim.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-stream-late-claim.usage_unknown"
+          (record.observation.usage.availability == .unknown)
+        expect ctx "openai-stream-late-claim.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-late-claim.record_model"
+          (record.observation.observedModel == none)
+    | none => pure ()
+    expectDispatchedOpenAI ctx "openai-stream-late-claim" before
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-late-claim"
+      (before.upstreamRequests + 1) body
+    expect ctx "openai-stream-late-claim.upstream_closed"
+      (← waitForStubField ctx (before.upstreamRequests + 1) "peer_closed" "true" 400)
+    let permitReleased ← waitForCondition
+      (do pure ((← Exchange.Runner.inFlightCount server.runner) == 0)) 300
+    expect ctx "openai-stream-late-claim.permit_released" permitReleased
+    expectNat ctx "openai-stream-late-claim.single_upstream_request"
+      (before.upstreamRequests + 1) (← stubRequestCount ctx)
+    step.set 0
+    setScenario ctx "openai-stream-success"
+    let fixture ← bodyFixture ctx "responses/openai_stream_success.sse"
+    let secondBefore ← snapshotProviders ctx
+    let secondRecords ← records.get
+    let secondResponse ← sendStreamRawAtPort ctx port
+      (rawOpenAIRequestAtPort ctx port body)
+    assertOpenAIStreamSuccess ctx "openai-stream-late-claim.subsequent" secondResponse
+      fixture (expectedRequestId? := some "synthetic-openai-request-id-stream")
+    expectDispatchedOpenAI ctx "openai-stream-late-claim.subsequent" secondBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-late-claim.subsequent"
+      (secondBefore.upstreamRequests + 1) body
+    match ← expectLocalRecordDelta ctx "openai-stream-late-claim.subsequent"
+        records secondRecords.size with
+    | some record =>
+        expect ctx "openai-stream-late-claim.subsequent.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-late-claim.subsequent.record_success"
+          (record.observation.outcome == .success)
+        expect ctx "openai-stream-late-claim.subsequent.upstream_completed"
+          record.upstreamCompleted
+        expect ctx "openai-stream-late-claim.subsequent.record_delivery"
+          (record.delivery == .delivered)
+    | none => pure ()
+    let finalRecords ← records.get
+    expectNat ctx "openai-stream-late-claim.final_record_count" 2 finalRecords.size
+    let ids := finalRecords.toList.map fun record => record.exchangeId
+    expectNat ctx "openai-stream-late-claim.distinct_exchange_ids" 2
+      ids.eraseDups.length
+    expectNat ctx "openai-stream-late-claim.final_upstream_requests"
+      (before.upstreamRequests + 2) (← stubRequestCount ctx)
+    expectNat ctx "openai-stream-late-claim.final_openai_lookups"
+      (before.openAILookups + 2) (← ctx.openAILookups.get)
+    expectNat ctx "openai-stream-late-claim.final_deepseek_lookups"
+      before.deepSeekLookups (← ctx.lookups.get)
+
+private def scenarioOpenAIStreamEarlyClose (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let holdFixture ← bodyFixture ctx "responses/openai_stream_hold.sse"
+  let fixture ← bodyFixture ctx "responses/openai_stream_success.sse"
+  let body ← bodyFixture ctx "openai_stream_chat.json"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let observer : Delivery.ExchangeObserver :=
+    fun record => records.modify fun current => current.push record
+  withRouteServer ctx (← makeConfigWith ctx {
+      exchangeDeadlineMs := 5000
+      maxInFlight := 1
+      onExchange := some observer }) fun server port => do
+    setScenario ctx "openai-stream-hold"
+    let before ← snapshotProviders ctx
+    let beforeRecords ← records.get
+    let request := rawOpenAIRequestAtPort ctx port body
+    match ← tcpIncrementalRawBounded port request
+        (fun decoded => decoded == holdFixture) (pure ()) true 4000 with
+    | some (.ok bytes) =>
+        let response := parseStreamResponse bytes
+        expect ctx "openai-stream-early-close.head_present" response.headPresent
+        expectNat ctx "openai-stream-early-close.status" 200 response.status
+        expect ctx "openai-stream-early-close.chunked"
+          (containsSubstr response.transferEncoding "chunked")
+        expect ctx "openai-stream-early-close.prefix_delivered"
+          (response.decoded == holdFixture)
+        expect ctx "openai-stream-early-close.no_terminal_chunk" (!response.terminalChunk)
+        expect ctx "openai-stream-early-close.incomplete" (!response.complete)
+        expectOpenAIProviderSecretAbsent ctx "openai-stream-early-close" response.decoded
+    | some (.error detail) =>
+        recordFailure ctx s!"openai-stream-early-close.transport: {detail}"
+    | none => recordFailure ctx "openai-stream-early-close.settle_timeout"
+    match ← expectLocalRecordDelta ctx "openai-stream-early-close" records
+        beforeRecords.size with
+    | some record =>
+        expect ctx "openai-stream-early-close.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-early-close.record_model"
+          (record.observation.observedModel == some "gpt-synthetic-gateway")
+        expect ctx "openai-stream-early-close.observation_cancelled"
+          (record.observation.outcome == .cancelled)
+        expect ctx "openai-stream-early-close.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-stream-early-close.delivery_closed_early"
+          (record.delivery == .closedEarly)
+        expect ctx "openai-stream-early-close.usage_partial"
+          (record.observation.usage.availability == .partial)
+        expect ctx "openai-stream-early-close.usage_input_known"
+          (record.observation.usage.input == .known 5)
+        expect ctx "openai-stream-early-close.usage_output_known"
+          (record.observation.usage.output == .known 4)
+        expect ctx "openai-stream-early-close.usage_total_known"
+          (record.observation.usage.totalReported == .known 9)
+        expectNat ctx "openai-stream-early-close.sse_events" 1
+          record.observation.sseEvents
+    | none => pure ()
+    expectDispatchedOpenAI ctx "openai-stream-early-close" before
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-early-close"
+      (before.upstreamRequests + 1) body
+    expect ctx "openai-stream-early-close.upstream_closed_once"
+      (← waitForStubField ctx (before.upstreamRequests + 1) "peer_closed" "true" 400)
+    expectEq ctx "openai-stream-early-close.upstream_stub_never_ended" "false"
+      (← stubField ctx (before.upstreamRequests + 1) "stub_ended")
+    let permitReleased ← waitForCondition
+      (do pure ((← Exchange.Runner.inFlightCount server.runner) == 0)) 300
+    expect ctx "openai-stream-early-close.permit_released" permitReleased
+    IO.sleep 120
+    expectNat ctx "openai-stream-early-close.single_record" 1 (← records.get).size
+    expectNat ctx "openai-stream-early-close.single_upstream_request"
+      (before.upstreamRequests + 1) (← stubRequestCount ctx)
+    setScenario ctx "openai-stream-success"
+    let controlBefore ← snapshotProviders ctx
+    let controlRecords ← records.get
+    let controlResponse ← sendStreamRawAtPort ctx port
+      (rawOpenAIRequestAtPort ctx port body)
+    assertOpenAIStreamSuccess ctx "openai-stream-early-close.control" controlResponse
+      fixture (expectedRequestId? := some "synthetic-openai-request-id-stream")
+    expectDispatchedOpenAI ctx "openai-stream-early-close.control" controlBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-early-close.control"
+      (controlBefore.upstreamRequests + 1) body
+    match ← expectLocalRecordDelta ctx "openai-stream-early-close.control"
+        records controlRecords.size with
+    | some record =>
+        expect ctx "openai-stream-early-close.control.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-early-close.control.observation_success"
+          (record.observation.outcome == .success)
+        expect ctx "openai-stream-early-close.control.upstream_completed"
+          record.upstreamCompleted
+        expect ctx "openai-stream-early-close.control.delivery_delivered"
+          (record.delivery == .delivered)
+    | none => pure ()
+    expect ctx "openai-stream-early-close.control.permit_released"
+      ((← Exchange.Runner.inFlightCount server.runner) == 0)
+
+private def scenarioOpenAIStreamSibling (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let peerPath := ctx.fixturesDir ++ "/../stream-peer.bun.js"
+  for name in ["osib-a-request", "osib-a-head-release", "osib-b-release",
+      "osib-b-first-chunk", "osib-a-reset", "osib-b-capture",
+      "osib-b-first-chunk-sent"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  withRouteServer ctx (← makeConfigWith ctx {
+      exchangeDeadlineMs := 5000
+      maxInFlight := 2
+      handoffDeadlineMs := 150
+      maxPendingHandoffs := 4
+      onExchange := some (fun record =>
+        records.modify fun current => current.push record) }) fun _server port => do
+    setScenario ctx "openai-stream-sibling"
+    let chatBody ← bodyFixture ctx "openai_stream_chat.json"
+    let siblingBody ← bodyFixture ctx "openai_stream_chat_sibling.json"
+    let streamFixture ← bodyFixture ctx "responses/openai_stream_success.sse"
+    let before ← snapshotProviders ctx
+    let child ← IO.Process.spawn
+      { cmd := "bun"
+        args := #[peerPath, "openai-sibling", toString port, ctx.fixturesDir,
+          ctx.syncDir, openAIChatCompletionsPath]
+        stdout := .inherit
+        stderr := .inherit }
+    let firstObserved ← waitForPath (ctx.syncDir ++ "/osib-b-first-chunk") 800
+    expect ctx "openai-stream-sibling.b_first_chunk_observed" firstObserved
+    expectNat ctx "openai-stream-sibling.records_before_a_reset" 0
+      (← records.get).size
+    let resetObserved ← waitForPath (ctx.syncDir ++ "/osib-a-reset") 800
+    expect ctx "openai-stream-sibling.a_reset_observed" resetObserved
+    let aReaped ← waitForCondition (do
+        let current ← records.get
+        pure (current.any fun record => record.delivery == .notRun)) 800
+    expect ctx "openai-stream-sibling.a_reaped" aReaped
+    let recordsAfterA ← records.get
+    expectNat ctx "openai-stream-sibling.record_count_after_a" 1 recordsAfterA.size
+    match recordsAfterA.toList with
+    | [aRecord] =>
+        expect ctx "openai-stream-sibling.a_delivery_notRun"
+          (aRecord.delivery == .notRun)
+        expect ctx "openai-stream-sibling.a_upstream_not_completed"
+          (!aRecord.upstreamCompleted)
+        expect ctx "openai-stream-sibling.a_observation_cancelled"
+          (aRecord.observation.outcome == .cancelled)
+        expect ctx "openai-stream-sibling.a_record_provider"
+          (aRecord.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-sibling.a_record_model"
+          (aRecord.observation.observedModel == none)
+    | _ => recordFailure ctx "openai-stream-sibling.a_record_shape"
+    expectNat ctx "openai-stream-sibling.stub_requests_after_a" (before.upstreamRequests + 2)
+      (← stubRequestCount ctx)
+    expectEq ctx "openai-stream-sibling.b_upstream_not_ended_before_release" "false"
+      (← stubField ctx (before.upstreamRequests + 1) "stub_ended")
+    expectEq ctx "openai-stream-sibling.b_upstream_not_closed_before_release" "false"
+      (← stubField ctx (before.upstreamRequests + 1) "peer_closed")
+    setScenario ctx "openai-stream-success"
+    let cBefore ← snapshotProviders ctx
+    let cRecords ← records.get
+    let cResponse ← sendStreamRawAtPort ctx port
+      (rawOpenAIRequestAtPort ctx port chatBody)
+    assertOpenAIStreamSuccess ctx "openai-stream-sibling.c" cResponse streamFixture
+      (expectedRequestId? := some "synthetic-openai-request-id-stream")
+    expectDispatchedOpenAI ctx "openai-stream-sibling.c" cBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-sibling.c"
+      (cBefore.upstreamRequests + 1) chatBody
+    match ← expectLocalRecordDelta ctx "openai-stream-sibling.c" records
+        cRecords.size with
+    | some record =>
+        expect ctx "openai-stream-sibling.c_record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-sibling.c_record_success"
+          (record.observation.outcome == .success)
+        expect ctx "openai-stream-sibling.c_upstream_completed"
+          record.upstreamCompleted
+        expect ctx "openai-stream-sibling.c_record_delivery"
+          (record.delivery == .delivered)
+    | none => pure ()
+    let recordsAfterC ← records.get
+    expectNat ctx "openai-stream-sibling.record_count_after_c" 2 recordsAfterC.size
+    expectEq ctx "openai-stream-sibling.b_upstream_still_not_ended" "false"
+      (← stubField ctx (before.upstreamRequests + 1) "stub_ended")
+    IO.FS.writeFile (ctx.syncDir ++ "/osib-b-release") "release\n"
+    let peerExit ← child.wait
+    expect ctx "openai-stream-sibling.peer_exit_zero" (peerExit == 0)
+    match ← readPeerCapture (ctx.syncDir ++ "/osib-b-capture") with
+    | some bytes =>
+        let parsed := parseStreamResponse bytes
+        assertOpenAIStreamSuccess ctx "openai-stream-sibling.b" parsed streamFixture
+          (expectedRequestId? := some "synthetic-openai-request-id-sibling")
+    | none => recordFailure ctx "openai-stream-sibling.b_capture_missing"
+    let bRecords ← records.get
+    expectNat ctx "openai-stream-sibling.record_count_after_b" 3 bRecords.size
+    let cancelledRecords := bRecords.filter fun record =>
+      record.delivery == .notRun
+    let deliveredRecords := bRecords.filter fun record =>
+      record.delivery == .delivered
+    expectNat ctx "openai-stream-sibling.cancelled_record_count" 1
+      cancelledRecords.size
+    expectNat ctx "openai-stream-sibling.delivered_record_count" 2
+      deliveredRecords.size
+    expect ctx "openai-stream-sibling.delivered_records_success"
+      (deliveredRecords.all fun record =>
+        record.observation.provider == Llm.Deployment.ProviderId.openAI &&
+          record.observation.observedModel == some "gpt-synthetic-gateway" &&
+          record.observation.outcome == .success && record.upstreamCompleted &&
+          record.observation.usage.availability == .complete &&
+          record.observation.usage.input == .known 13 &&
+          record.observation.usage.output == .known 5)
+    let ids := bRecords.toList.map fun record => record.exchangeId
+    expectNat ctx "openai-stream-sibling.distinct_exchange_ids" 3
+      ids.eraseDups.length
+    setScenario ctx "openai-stream-success"
+    let dBefore ← snapshotProviders ctx
+    let dRecords ← records.get
+    let dResponse ← sendStreamRawAtPort ctx port
+      (rawOpenAIRequestAtPort ctx port chatBody)
+    assertOpenAIStreamSuccess ctx "openai-stream-sibling.d" dResponse streamFixture
+      (expectedRequestId? := some "synthetic-openai-request-id-stream")
+    expectDispatchedOpenAI ctx "openai-stream-sibling.d" dBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-sibling.d"
+      (dBefore.upstreamRequests + 1) chatBody
+    match ← expectLocalRecordDelta ctx "openai-stream-sibling.d" records
+        dRecords.size with
+    | some record =>
+        expect ctx "openai-stream-sibling.d_record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-sibling.d_record_success"
+          (record.observation.outcome == .success)
+        expect ctx "openai-stream-sibling.d_delivery_delivered"
+          (record.delivery == .delivered)
+    | none => pure ()
+    let finalRecords ← records.get
+    expectNat ctx "openai-stream-sibling.final_record_count" 4 finalRecords.size
+    let finalDelivered := finalRecords.filter fun record =>
+      record.delivery == .delivered
+    expectNat ctx "openai-stream-sibling.final_delivered_count" 3 finalDelivered.size
+    let finalIds := finalRecords.toList.map fun record => record.exchangeId
+    expectNat ctx "openai-stream-sibling.final_distinct_exchange_ids" 4
+      finalIds.eraseDups.length
+    expectNat ctx "openai-stream-sibling.deepseek_lookup_count"
+      before.deepSeekLookups (← ctx.lookups.get)
+    expectNat ctx "openai-stream-sibling.openai_lookup_count"
+      (before.openAILookups + 4) (← ctx.openAILookups.get)
+    expectNat ctx "openai-stream-sibling.upstream_request_count"
+      (before.upstreamRequests + 4) (← stubRequestCount ctx)
+    let firstBody ← requestBody ctx (before.upstreamRequests + 1)
+    let secondBody ← requestBody ctx (before.upstreamRequests + 2)
+    expect ctx "openai-stream-sibling.first_request_is_b"
+      (firstBody == some chatBody)
+    expect ctx "openai-stream-sibling.second_request_is_a"
+      (secondBody == some siblingBody)
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-sibling.b_request"
+      (before.upstreamRequests + 1) chatBody
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-sibling.a_request"
+      (before.upstreamRequests + 2) siblingBody
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-sibling.c_request"
+      (before.upstreamRequests + 3) chatBody
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-sibling.d_request"
+      (before.upstreamRequests + 4) chatBody
+
+private def scenarioOpenAIBoundedShutdown (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let holdFixture ← bodyFixture ctx "responses/openai_stream_hold.sse"
+  let finiteBody ← bodyFixture ctx "openai_success_chat.json"
+  let streamBody ← bodyFixture ctx "openai_stream_chat.json"
+  for name in ["openai-shutdown-role", "openai-shutdown-finite-request",
+      "openai-shutdown-claimed-request", "openai-shutdown-claimed-first-chunk-sent",
+      "openai-shutdown-observed-first-chunk", "openai-release-finite"] do
+    removeIfExists (ctx.syncDir ++ "/" ++ name)
+  let config ← makeShutdownConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    handoffDeadlineMs := 5000
+    maxPendingHandoffs := 4
+    onExchange := some (fun record => records.modify fun current => current.push record) } 3000
+  let server ← Route.start config 0 2
+  let port := Route.socketPort server.address
+  let before ← snapshotProviders ctx
+  let obsBefore ← observeLane server
+  checkLaneOwnership ctx "openai-shutdown.before" obsBefore
+  expectLaneCounts ctx "openai-shutdown.before" 0 2 obsBefore
+  setScenario ctx "openai-shutdown-phases"
+  IO.FS.writeFile (ctx.syncDir ++ "/openai-shutdown-role") "finite\n"
+  let finiteTask ← IO.asTask
+    (tcpExchangeRaw port (rawOpenAIRequestAtPort ctx port finiteBody))
+    _root_.Task.Priority.dedicated
+  let finiteArrived ← waitForRequestCount ctx (before.upstreamRequests + 1) 2000
+  expect ctx "openai-shutdown.finite_dispatched" finiteArrived
+  let finiteReady ← waitForPath (ctx.syncDir ++ "/openai-shutdown-finite-request") 800
+  expect ctx "openai-shutdown.finite_ready" finiteReady
+  IO.FS.writeFile (ctx.syncDir ++ "/openai-shutdown-role") "claimed\n"
+  let claimedTask ← IO.asTask
+    (tcpIncrementalRaw port (rawOpenAIRequestAtPort ctx port streamBody)
+      (fun decoded => decoded == holdFixture)
+      (IO.FS.writeFile (ctx.syncDir ++ "/openai-shutdown-observed-first-chunk")
+        "observed\n")
+      false)
+    _root_.Task.Priority.dedicated
+  let claimedArrived ← waitForRequestCount ctx (before.upstreamRequests + 2) 2000
+  expect ctx "openai-shutdown.claimed_dispatched" claimedArrived
+  let claimedReady ← waitForPath (ctx.syncDir ++ "/openai-shutdown-claimed-request") 800
+  expect ctx "openai-shutdown.claimed_ready" claimedReady
+  let claimedChunkSent ← waitForPath
+    (ctx.syncDir ++ "/openai-shutdown-claimed-first-chunk-sent") 800
+  expect ctx "openai-shutdown.claimed_first_chunk_sent" claimedChunkSent
+  let claimedObserved ← waitForPath
+    (ctx.syncDir ++ "/openai-shutdown-observed-first-chunk") 800
+  expect ctx "openai-shutdown.claimed_first_chunk_observed" claimedObserved
+  expectNat ctx "openai-shutdown.admitted_before_stop" 2
+    (← Exchange.Runner.inFlightCount server.runner)
+  let obsDuring ← observeLane server
+  checkLaneOwnership ctx "openai-shutdown.during" obsDuring
+  expectLaneCounts ctx "openai-shutdown.during" 2 2 obsDuring
+  expectLaneCarrierStability ctx "openai-shutdown.before_during" obsBefore obsDuring
+  let stopTask ← IO.asTask (server.stop) _root_.Task.Priority.dedicated
+  let stopOutcome ← waitTaskBounded stopTask 8000
+  match stopOutcome with
+  | none => recordFailure ctx "openai-shutdown.stop_watchdog_expired"
+  | some (.error taskError) =>
+      recordFailure ctx s!"openai-shutdown.stop_task_error: {taskError}"
+  | some (.ok (.error stopError)) =>
+      recordFailure ctx s!"openai-shutdown.stop_error: {stopError}"
+  | some (.ok (.ok ())) => pure ()
+  expect ctx "openai-shutdown.stop_returned"
+    (match stopOutcome with
+     | some (.ok (.ok ())) => true
+     | _ => false)
+  expectNat ctx "openai-shutdown.in_flight_after_stop" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "openai-shutdown.active_after_stop" 0
+    (← Exchange.Runner.activeExchangeCount server.runner)
+  expect ctx "openai-shutdown.registry_empty_after_stop"
+    ((← Exchange.Runner.shutdownRemainingIds server.runner) == [])
+  expect ctx "openai-shutdown.shutdown_incomplete_false"
+    (!(← Exchange.Runner.shutdownIncomplete server.runner))
+  let settled ← waitForCondition (do pure ((← records.get).size >= 2)) 400
+  expect ctx "openai-shutdown.records_settled" settled
+  IO.sleep 150
+  let finalRecords ← records.get
+  expectNat ctx "openai-shutdown.record_count" 2 finalRecords.size
+  let finiteRecords := finalRecords.filter fun record =>
+    record.delivery == .responseUnconfirmed
+  let claimedRecords := finalRecords.filter fun record =>
+    record.delivery == .closedEarly
+  match finiteRecords.toList, claimedRecords.toList with
+  | [finiteRec], [claimedRec] =>
+      expect ctx "openai-shutdown.finite_record_cancelled"
+        (finiteRec.observation.provider == Llm.Deployment.ProviderId.openAI &&
+          finiteRec.observation.observedModel == none &&
+          finiteRec.observation.outcome == .cancelled && !finiteRec.upstreamCompleted)
+      expect ctx "openai-shutdown.claimed_record_cancelled"
+        (claimedRec.observation.provider == Llm.Deployment.ProviderId.openAI &&
+          claimedRec.observation.observedModel == some "gpt-synthetic-gateway" &&
+          claimedRec.observation.outcome == .cancelled && !claimedRec.upstreamCompleted)
+      expect ctx "openai-shutdown.distinct_exchange_ids"
+        (finiteRec.exchangeId != claimedRec.exchangeId)
+  | _, _ => recordFailure ctx "openai-shutdown.record_shape"
+  let anyUpstreamClosed (number : Nat) : IO Bool := do
+    let peerClosed ← stubField ctx number "peer_closed"
+    let stubEnded ← stubField ctx number "stub_ended"
+    pure (peerClosed == "true" || stubEnded == "true")
+  let allUpstreamClosed ← waitForCondition (do
+    let first ← anyUpstreamClosed (before.upstreamRequests + 1)
+    let second ← anyUpstreamClosed (before.upstreamRequests + 2)
+    pure (first && second)) 600
+  expect ctx "openai-shutdown.upstream_all_closed" allUpstreamClosed
+  expectNat ctx "openai-shutdown.upstream_request_count"
+    (before.upstreamRequests + 2) (← stubRequestCount ctx)
+  checkUpstreamRequest ctx "openai-shutdown.finite_request"
+    (before.upstreamRequests + 1) finiteBody (expectedPath := "/v1/chat/completions")
+    (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+  checkOpenAIStreamUpstreamRequest ctx "openai-shutdown.claimed_request"
+    (before.upstreamRequests + 2) streamBody
+  expectNat ctx "openai-shutdown.deepseek_lookup_count" before.deepSeekLookups
+    (← ctx.lookups.get)
+  expectNat ctx "openai-shutdown.openai_lookup_count" (before.openAILookups + 2)
+    (← ctx.openAILookups.get)
+  let secondShutdownOk ← try
+      let _ ← Exchange.Runner.shutdown server.runner
+      pure true
+    catch error =>
+      recordFailure ctx s!"openai-shutdown.second_shutdown_error: {error}"
+      pure false
+  expect ctx "openai-shutdown.second_shutdown_ok" secondShutdownOk
+  IO.sleep 150
+  expectNat ctx "openai-shutdown.records_after_second_shutdown" 2
+    (← records.get).size
+  expectNat ctx "openai-shutdown.in_flight_after_second_shutdown" 0
+    (← Exchange.Runner.inFlightCount server.runner)
+  expectNat ctx "openai-shutdown.upstream_requests_after_second_shutdown"
+    (before.upstreamRequests + 2) (← stubRequestCount ctx)
+  IO.FS.writeFile (ctx.syncDir ++ "/openai-release-finite") "release\n"
+  let _ ← waitTaskBounded finiteTask 2000
+  let _ ← waitTaskBounded claimedTask 2000
+
+private def scenarioOpenAIBoundedShutdownIncomplete (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let runnerRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let runnerConfig ← makeShutdownConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    onExchange := some (fun record =>
+      runnerRecords.modify fun current => current.push record) } 50
+  let runner ← Exchange.Runner.new runnerConfig
+  match ← Exchange.Runner.admitFinite runner with
+  | none => recordFailure ctx "openai-shutdown-incomplete.runner.admit_failed"
+  | some id =>
+      expect ctx "openai-shutdown-incomplete.runner.admission_active_before"
+        (← Exchange.Runner.admissionActive runner id)
+      let shutdownTask ← IO.asTask (Exchange.Runner.shutdown runner)
+        _root_.Task.Priority.dedicated
+      match ← waitTaskBounded shutdownTask 2000 with
+      | none =>
+          recordFailure ctx "openai-shutdown-incomplete.runner.shutdown_watchdog"
+      | some (.error taskError) =>
+          recordFailure ctx s!"openai-shutdown-incomplete.runner.task_error: {taskError}"
+      | some (.ok report) =>
+          expect ctx "openai-shutdown-incomplete.runner.report_incomplete"
+            (!report.complete)
+          expect ctx "openai-shutdown-incomplete.runner.remaining_is_admitted"
+            (report.remaining == [id])
+          expectNat ctx "openai-shutdown-incomplete.runner.remaining_count" 1
+            report.remainingCount
+          let diagnostic := Exchange.ShutdownReport.diagnostic report
+          expect ctx "openai-shutdown-incomplete.runner.diagnostic_names_incomplete"
+            (containsSubstr diagnostic "incomplete gateway shutdown")
+          expect ctx "openai-shutdown-incomplete.runner.diagnostic_names_count"
+            (containsSubstr diagnostic "1")
+          expect ctx "openai-shutdown-incomplete.runner.diagnostic_names_id"
+            (containsSubstr diagnostic (toString id))
+          expect ctx "openai-shutdown-incomplete.runner.diagnostic_bounded"
+            (!diagnostic.isEmpty && diagnostic.length < 512)
+          expect ctx "openai-shutdown-incomplete.runner.last_report_matches"
+            (match ← Exchange.Runner.lastShutdownReport runner with
+             | some stored =>
+                 stored.complete == report.complete &&
+                   stored.remaining == report.remaining
+             | none => false)
+          expect ctx "openai-shutdown-incomplete.runner.shutdown_incomplete"
+            (← Exchange.Runner.shutdownIncomplete runner)
+          expectNat ctx "openai-shutdown-incomplete.runner.incomplete_count" 1
+            (← Exchange.Runner.shutdownIncompleteCount runner)
+          expect ctx "openai-shutdown-incomplete.runner.remaining_ids"
+            ((← Exchange.Runner.shutdownRemainingIds runner) == [id])
+          expect ctx "openai-shutdown-incomplete.runner.admission_active"
+            (← Exchange.Runner.admissionActive runner id)
+          expectNat ctx "openai-shutdown-incomplete.runner.in_flight" 1
+            (← Exchange.Runner.inFlightCount runner)
+          expectNat ctx "openai-shutdown-incomplete.runner.record_count" 0
+            (← runnerRecords.get).size
+      try
+        Exchange.Runner.settleAdmittedNoObservation runner id
+        let _ ← Exchange.Runner.shutdown runner
+        pure ()
+      catch _ => pure ()
+  let routeRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let routeConfig ← makeShutdownConfigWith ctx {
+    maxInFlight := 2
+    exchangeDeadlineMs := 30000
+    onExchange := some (fun record =>
+      routeRecords.modify fun current => current.push record) } 50
+  let server ← Route.start routeConfig 0 2
+  match ← Exchange.Runner.admitStreaming server.runner with
+  | none => recordFailure ctx "openai-shutdown-incomplete.route.admit_failed"
+  | some id =>
+      expect ctx "openai-shutdown-incomplete.route.admission_active_before"
+        (← Exchange.Runner.admissionActive server.runner id)
+      let stopTask ← IO.asTask (server.stop) _root_.Task.Priority.dedicated
+      match ← waitTaskBounded stopTask 3000 with
+      | none => recordFailure ctx "openai-shutdown-incomplete.route.stop_watchdog"
+      | some (.error taskError) =>
+          recordFailure ctx s!"openai-shutdown-incomplete.route.task_error: {taskError}"
+      | some (.ok (.ok ())) =>
+          recordFailure ctx "openai-shutdown-incomplete.route.stop_returned_ok"
+      | some (.ok (.error (.userError message))) =>
+          expect ctx "openai-shutdown-incomplete.route.message_names_incomplete"
+            (containsSubstr message "incomplete gateway shutdown")
+          expect ctx "openai-shutdown-incomplete.route.message_names_count"
+            (containsSubstr message "1")
+          expect ctx "openai-shutdown-incomplete.route.message_names_id"
+            (containsSubstr message (toString id))
+      | some (.ok (.error stopError)) =>
+          recordFailure ctx
+            s!"openai-shutdown-incomplete.route.unexpected_error: {stopError}"
+      match ← Route.GatewayServer.lastShutdownReport server with
+      | some report =>
+          expect ctx "openai-shutdown-incomplete.route.report_incomplete"
+            (!report.complete)
+          expect ctx "openai-shutdown-incomplete.route.remaining_is_admitted"
+            (report.remaining == [id])
+          expectNat ctx "openai-shutdown-incomplete.route.remaining_count" 1
+            report.remainingCount
+      | none => recordFailure ctx "openai-shutdown-incomplete.route.last_report_missing"
+      expect ctx "openai-shutdown-incomplete.route.shutdown_incomplete"
+        (← Route.GatewayServer.shutdownIncomplete server)
+      expectNat ctx "openai-shutdown-incomplete.route.incomplete_count" 1
+        (← Route.GatewayServer.shutdownIncompleteCount server)
+      expect ctx "openai-shutdown-incomplete.route.remaining_ids"
+        ((← Route.GatewayServer.shutdownRemainingIds server) == [id])
+      expect ctx "openai-shutdown-incomplete.route.admission_active"
+        (← Exchange.Runner.admissionActive server.runner id)
+      expectNat ctx "openai-shutdown-incomplete.route.in_flight" 1
+        (← Exchange.Runner.inFlightCount server.runner)
+      expectNat ctx "openai-shutdown-incomplete.route.record_count" 0
+        (← routeRecords.get).size
+      try
+        Exchange.Runner.settleAdmittedNoObservation server.runner id
+        let _ ← Exchange.Runner.shutdown server.runner
+        pure ()
+      catch _ => pure ()
+
+private def scenarioOpenAIFiniteRecords (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let body ← bodyFixture ctx "openai_success_chat.json"
+  let successBody ← bodyFixture ctx "responses/openai_success.json"
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let observer : Delivery.ExchangeObserver :=
+    fun record => records.modify fun current => current.push record
+  let globalBefore ← ctx.records.get
+  withRouteServer ctx (← makeConfigWith ctx {
+      maxInFlight := 2
+      exchangeDeadlineMs := 5000
+      onExchange := some observer }) fun _server port => do
+    setScenario ctx "openai-success"
+    let before ← snapshotProviders ctx
+    let beforeRecords ← records.get
+    let response ← exchangeParsedAtPort ctx "openai-finite-records.success" port
+      (rawOpenAIRequestAtPort ctx port body) 3000
+    assertSuccess ctx "openai-finite-records.success" response successBody
+    expectOpenAIProviderSecretAbsent ctx "openai-finite-records.success" response.body
+    expectDispatchedOpenAI ctx "openai-finite-records.success" before
+    checkUpstreamRequest ctx "openai-finite-records.success"
+      (before.upstreamRequests + 1) body (expectedPath := "/v1/chat/completions")
+      (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+    let firstId? ← match ← expectLocalRecordDelta ctx "openai-finite-records.success"
+        records beforeRecords.size with
+      | some record =>
+          expect ctx "openai-finite-records.success.record_provider"
+            (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+          expect ctx "openai-finite-records.success.record_model"
+            (record.observation.observedModel == some "gpt-synthetic-gateway")
+          expect ctx "openai-finite-records.success.record_outcome_success"
+            (record.observation.outcome == .success)
+          expect ctx "openai-finite-records.success.upstream_completed"
+            record.upstreamCompleted
+          expect ctx "openai-finite-records.success.delivery_response_unconfirmed"
+            (record.delivery == .responseUnconfirmed)
+          expectRecordPayloadFree ctx "openai-finite-records.success" record
+          pure (some record.exchangeId)
+      | none => pure none
+    setScenario ctx "openai-status-400"
+    let errorBefore ← snapshotProviders ctx
+    let errorRecords ← records.get
+    let errorResponse ← exchangeParsedAtPort ctx "openai-finite-records.provider-error" port
+      (rawOpenAIRequestAtPort ctx port body) 3000
+    assertError ctx "openai-finite-records.provider-error" errorResponse 400
+      "synthetic_openai_code" "invalid_request_error" none
+    expectOpenAIProviderSecretAbsent ctx "openai-finite-records.provider-error"
+      errorResponse.body
+    expectDispatchedOpenAI ctx "openai-finite-records.provider-error" errorBefore
+    checkUpstreamRequest ctx "openai-finite-records.provider-error"
+      (errorBefore.upstreamRequests + 1) body (expectedPath := "/v1/chat/completions")
+      (expectedAuthorization := "Bearer " ++ openAIProviderSecret)
+    match ← expectLocalRecordDelta ctx "openai-finite-records.provider-error"
+        records errorRecords.size with
+    | some record =>
+        expect ctx "openai-finite-records.provider-error.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-finite-records.provider-error.record_outcome"
+          (record.observation.outcome == .providerError (some 400) none)
+        expect ctx "openai-finite-records.provider-error.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-finite-records.provider-error.delivery"
+          (record.delivery == .responseUnconfirmed)
+        expectRecordPayloadFree ctx "openai-finite-records.provider-error" record
+        match firstId? with
+        | some firstId =>
+            expect ctx "openai-finite-records.provider-error.distinct_id"
+              (record.exchangeId != firstId)
+        | none => pure ()
+    | none => pure ()
+    let headers := defaultHeadersAtPort port body
+    setScenario ctx "openai-success"
+    let refusalBeforeAuth ← snapshotProviders ctx
+    let refusalRecordsAuth ← records.get
+    let missingAuthRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (removeHeader headers "Authorization") body
+    let authResponse ← exchangeParsedAtPort ctx "openai-finite-records.no-record-auth"
+      port missingAuthRequest 3000
+    assertError ctx "openai-finite-records.no-record-auth" authResponse 401
+      "unauthorized" "authentication_error" none
+    expectNoProviderProviders ctx "openai-finite-records.no-record-auth" refusalBeforeAuth
+    expectNat ctx "openai-finite-records.no-record-auth.record_delta" 0
+      ((← records.get).size - refusalRecordsAuth.size)
+    let invalidBody ← bodyFixture ctx "invalid_json.json"
+    let invalidHeaders := defaultHeadersAtPort port invalidBody
+    let invalidRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      invalidHeaders invalidBody
+    let refusalBeforeAdmission ← snapshotProviders ctx
+    let refusalRecordsAdmission ← records.get
+    let admissionResponse ← exchangeParsedAtPort ctx "openai-finite-records.no-record-admission"
+      port invalidRequest 3000
+    assertError ctx "openai-finite-records.no-record-admission" admissionResponse 400
+      "invalid_json" "invalid_request_error" none
+    expectNoProviderProviders ctx "openai-finite-records.no-record-admission"
+      refusalBeforeAdmission
+    expectNat ctx "openai-finite-records.no-record-admission.record_delta" 0
+      ((← records.get).size - refusalRecordsAdmission.size)
+    let unknownBody :=
+      "{\"model\":\"gpt-synthetic-unknown\",\"messages\":[{\"role\":\"user\",\"content\":\"unknown\"}]}".toUTF8
+    let unknownRequest := buildRequest "POST" openAIChatCompletionsPath "HTTP/1.1"
+      (defaultHeadersAtPort port unknownBody) unknownBody
+    let refusalBeforeDeployment ← snapshotProviders ctx
+    let refusalRecordsDeployment ← records.get
+    let deploymentResponse ← exchangeParsedAtPort
+      ctx "openai-finite-records.no-record-deployment" port unknownRequest 3000
+    assertError ctx "openai-finite-records.no-record-deployment" deploymentResponse 404
+      "deployment_not_found" "invalid_request_error" none
+    expectNoProviderProviders ctx "openai-finite-records.no-record-deployment"
+      refusalBeforeDeployment
+    expectNat ctx "openai-finite-records.no-record-deployment.record_delta" 0
+      ((← records.get).size - refusalRecordsDeployment.size)
+    for mode in ["missing", "refused", "throw"] do
+      ctx.openAIStoreMode.set mode
+      setScenario ctx "openai-success"
+      let label := "openai-finite-records.no-record-credential-" ++ mode
+      let credBefore ← snapshotProviders ctx
+      let credRecords ← records.get
+      let credResponse ← exchangeParsedAtPort ctx label port
+        (rawOpenAIRequestAtPort ctx port body) 3000
+      assertError ctx label credResponse 500 "provider_credential_failed"
+        "server_error" none
+      expectNat ctx (label ++ ".deepseek_lookup_count") credBefore.deepSeekLookups
+        (← ctx.lookups.get)
+      expectNat ctx (label ++ ".openai_lookup_count")
+        (credBefore.openAILookups + 1) (← ctx.openAILookups.get)
+      expectNat ctx (label ++ ".upstream_request_count")
+        credBefore.upstreamRequests (← stubRequestCount ctx)
+      expectNat ctx (label ++ ".record_delta") 0
+        ((← records.get).size - credRecords.size)
+    ctx.openAIStoreMode.set "ok"
+  expectNat ctx "openai-finite-records.default_observer_untouched" 0
+    ((← ctx.records.get).size - globalBefore.size)
+  let timeoutRecords ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let timeoutObserver : Delivery.ExchangeObserver :=
+    fun record => timeoutRecords.modify fun current => current.push record
+  withRouteServer ctx (← makeConfigWith ctx {
+      maxInFlight := 1
+      exchangeDeadlineMs := 150
+      onExchange := some timeoutObserver }) fun _server port => do
+    setScenario ctx "openai-deadline"
+    let before ← snapshotProviders ctx
+    let beforeRecords ← timeoutRecords.get
+    let response ← exchangeParsedAtPort ctx "openai-finite-records.timeout" port
+      (rawOpenAIRequestAtPort ctx port body) 3000
+    assertError ctx "openai-finite-records.timeout" response 504
+      "upstream_deadline_exceeded" "server_error" none
+    expectOpenAIProviderSecretAbsent ctx "openai-finite-records.timeout" response.body
+    expectDispatchedOpenAI ctx "openai-finite-records.timeout" before
+    match ← expectLocalRecordDelta ctx "openai-finite-records.timeout"
+        timeoutRecords beforeRecords.size with
+    | some record =>
+        expect ctx "openai-finite-records.timeout.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-finite-records.timeout.record_outcome"
+          (record.observation.outcome == .deadline)
+        expect ctx "openai-finite-records.timeout.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-finite-records.timeout.delivery"
+          (record.delivery == .responseUnconfirmed)
+        expectRecordPayloadFree ctx "openai-finite-records.timeout" record
+    | none => pure ()
+
+private def scenarioOpenAIStreamRecords (ctx : CheckState) : IO Unit := do
+  ctx.openAIStoreMode.set "ok"
+  ctx.storeMode.set "ok"
+  let streamBody ← bodyFixture ctx "openai_stream_chat.json"
+  let successFixture ← bodyFixture ctx "responses/openai_stream_success.sse"
+  let noCompletionFixture ← bodyFixture ctx "responses/openai_stream_no_completion.sse"
+  let limitFixture ← bodyFixture ctx "responses/openai_stream_limit_pending.sse"
+  let validPrefix := limitFixture.extract 0 (limitFixture.size - 1)
+  let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
+  let observer : Delivery.ExchangeObserver :=
+    fun record => records.modify fun current => current.push record
+  let globalBefore ← ctx.records.get
+  withRouteServer ctx (← makeConfigWith ctx {
+      maxInFlight := 1
+      exchangeDeadlineMs := 5000
+      onExchange := some observer }) fun _server port => do
+    setScenario ctx "openai-stream-success"
+    let successBefore ← snapshotProviders ctx
+    let successRecords ← records.get
+    let successResponse ← sendStreamRawAtPort ctx port
+      (rawOpenAIRequestAtPort ctx port streamBody)
+    assertOpenAIStreamSuccess ctx "openai-stream-records.success" successResponse
+      successFixture (expectedRequestId? := some "synthetic-openai-request-id-stream")
+    expectDispatchedOpenAI ctx "openai-stream-records.success" successBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-records.success"
+      (successBefore.upstreamRequests + 1) streamBody
+    let firstId? ← match ← expectLocalRecordDelta ctx "openai-stream-records.success"
+        records successRecords.size with
+      | some record =>
+          expect ctx "openai-stream-records.success.record_provider"
+            (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+          expect ctx "openai-stream-records.success.record_model"
+            (record.observation.observedModel == some "gpt-synthetic-gateway")
+          expect ctx "openai-stream-records.success.record_outcome_success"
+            (record.observation.outcome == .success)
+          expect ctx "openai-stream-records.success.upstream_completed"
+            record.upstreamCompleted
+          expect ctx "openai-stream-records.success.delivery_delivered"
+            (record.delivery == .delivered)
+          expectRecordPayloadFree ctx "openai-stream-records.success" record
+          pure (some record.exchangeId)
+      | none => pure none
+    setScenario ctx "openai-stream-no-completion"
+    let eofBefore ← snapshotProviders ctx
+    let eofRecords ← records.get
+    let eofResponse ← sendStreamRawAtPort ctx port
+      (rawOpenAIRequestAtPort ctx port streamBody)
+    expect ctx "openai-stream-records.eof.head_present" eofResponse.headPresent
+    expectNat ctx "openai-stream-records.eof.status" 200 eofResponse.status
+    expect ctx "openai-stream-records.eof.chunked"
+      (containsSubstr eofResponse.transferEncoding "chunked")
+    expect ctx "openai-stream-records.eof.decoded_bytes" (eofResponse.decoded == noCompletionFixture)
+    expect ctx "openai-stream-records.eof.no_terminal_chunk" (!eofResponse.terminalChunk)
+    expect ctx "openai-stream-records.eof.incomplete" (!eofResponse.complete)
+    expectDispatchedOpenAI ctx "openai-stream-records.eof" eofBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-records.eof"
+      (eofBefore.upstreamRequests + 1) streamBody
+    match ← expectLocalRecordDelta ctx "openai-stream-records.eof" records
+        eofRecords.size with
+    | some record =>
+        expect ctx "openai-stream-records.eof.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-records.eof.record_outcome_truncated"
+          (record.observation.outcome == .truncated)
+        expect ctx "openai-stream-records.eof.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-stream-records.eof.delivery_failed"
+          (record.delivery == .failed)
+        expectRecordPayloadFree ctx "openai-stream-records.eof" record
+    | none => pure ()
+    setScenario ctx "openai-status-400"
+    let precommitBefore ← snapshotProviders ctx
+    let precommitRecords ← records.get
+    let precommitResponse ← exchangeParsedAtPort ctx "openai-stream-records.precommit"
+      port (rawOpenAIRequestAtPort ctx port streamBody) 3000
+    assertOpenAIStreamError ctx "openai-stream-records.precommit" precommitResponse 400
+      "synthetic_openai_code" "invalid_request_error" none
+    expectDispatchedOpenAI ctx "openai-stream-records.precommit" precommitBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-records.precommit"
+      (precommitBefore.upstreamRequests + 1) streamBody
+    match ← expectLocalRecordDelta ctx "openai-stream-records.precommit" records
+        precommitRecords.size with
+    | some record =>
+        expect ctx "openai-stream-records.precommit.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-records.precommit.record_outcome"
+          (record.observation.outcome == .providerError (some 400) none)
+        expect ctx "openai-stream-records.precommit.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-stream-records.precommit.delivery_pre_commit_error"
+          (record.delivery == .preCommitError)
+        expectRecordPayloadFree ctx "openai-stream-records.precommit" record
+        match firstId? with
+        | some firstId =>
+            expect ctx "openai-stream-records.precommit.distinct_id"
+              (record.exchangeId != firstId)
+        | none => pure ()
+    | none => pure ()
+  withRouteServer ctx (← makeConfigWith ctx {
+      maxInFlight := 1
+      exchangeDeadlineMs := 5000
+      streamLimits := { maxPendingEventBytes := 64, maxResponseBytes := some 1024 }
+      onExchange := some observer }) fun _server port => do
+    setScenario ctx "openai-stream-limit-single"
+    let limitBefore ← snapshotProviders ctx
+    let limitRecords ← records.get
+    let limitResponse ← sendStreamRawAtPort ctx port
+      (rawOpenAIRequestAtPort ctx port streamBody)
+    expect ctx "openai-stream-records.limit.head_present" limitResponse.headPresent
+    expectNat ctx "openai-stream-records.limit.status" 200 limitResponse.status
+    expect ctx "openai-stream-records.limit.chunked"
+      (containsSubstr limitResponse.transferEncoding "chunked")
+    expect ctx "openai-stream-records.limit.prefix_only"
+      (limitResponse.decoded == validPrefix)
+    expect ctx "openai-stream-records.limit.no_terminal_chunk"
+      (!limitResponse.terminalChunk)
+    expect ctx "openai-stream-records.limit.incomplete" (!limitResponse.complete)
+    expectOpenAIProviderSecretAbsent ctx "openai-stream-records.limit"
+      limitResponse.decoded
+    expectDispatchedOpenAI ctx "openai-stream-records.limit" limitBefore
+    checkOpenAIStreamUpstreamRequest ctx "openai-stream-records.limit"
+      (limitBefore.upstreamRequests + 1) streamBody
+    match ← expectLocalRecordDelta ctx "openai-stream-records.limit" records
+        limitRecords.size with
+    | some record =>
+        let breach := Llm.Limits.LimitBreach.pendingEventBytes 65 64
+        expect ctx "openai-stream-records.limit.record_provider"
+          (record.observation.provider == Llm.Deployment.ProviderId.openAI)
+        expect ctx "openai-stream-records.limit.record_model"
+          (record.observation.observedModel == none)
+        expect ctx "openai-stream-records.limit.observation_limit_breach"
+          (record.observation.outcome == .limitBreach breach)
+        expect ctx "openai-stream-records.limit.upstream_not_completed"
+          (!record.upstreamCompleted)
+        expect ctx "openai-stream-records.limit.delivery_limit_breach"
+          (record.delivery == Delivery.DeliveryOutcome.limitBreach breach)
+        expectRecordPayloadFree ctx "openai-stream-records.limit" record
+    | none => pure ()
+  expectNat ctx "openai-stream-records.default_observer_untouched" 0
+    ((← ctx.records.get).size - globalBefore.size)
+
 private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   emit "scenario" name
   match name with
@@ -5374,6 +7832,84 @@ private def runScenario (ctx : CheckState) (name : String) : IO Unit := do
   | "finite-record-timeout" => scenarioFiniteRecordTimeout ctx
   | "finite-record-no-dispatch" => scenarioFiniteRecordNoDispatch ctx
   | "finite-record-mixed" => scenarioFiniteRecordMixed ctx
+  | "openai-route" => scenarioOpenAIRoute ctx
+  | "openai-auth" => scenarioOpenAIAuth ctx
+  | "openai-admission" => scenarioOpenAIAdmission ctx
+  | "openai-deployment" => scenarioOpenAIDeployment ctx
+  | "openai-credential" => scenarioOpenAICredential ctx
+  | "openai-finite-success" => scenarioOpenAIFiniteSuccess ctx
+  | "openai-upstream-error" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-error" "openai-provider-error"
+        502 "upstream_failed" "server_error"
+  | "openai-upstream-status-400" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-400" "openai-status-400"
+        400 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-422" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-422" "openai-status-422"
+        422 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-429" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-429" "openai-status-429"
+        429 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-422-type-only" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-422-type-only"
+        "openai-status-422-type-only" 422 "synthetic_openai_type" "invalid_request_error"
+  | "openai-upstream-status-400-unsafe-code" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-400-unsafe-code"
+        "openai-status-400-unsafe-code" 400 "upstream_error" "invalid_request_error"
+  | "openai-upstream-status-401" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-401" "openai-status-401"
+        502 "upstream_credential_failed" "server_error"
+  | "openai-upstream-status-403" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-403" "openai-status-403"
+        502 "upstream_credential_failed" "server_error"
+  | "openai-upstream-status-500" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-500" "openai-status-500"
+        500 "synthetic_openai_code" "server_error"
+  | "openai-upstream-status-500-long-code" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-500-long-code"
+        "openai-status-500-long-code" 500 "upstream_error" "server_error"
+  | "openai-upstream-status-503" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-503" "openai-status-503"
+        503 "synthetic_openai_code" "server_error"
+  | "openai-upstream-status-429-retry" =>
+      scenarioOpenAIUpstreamErrorWithHeaders ctx "openai-upstream-status-429-retry"
+        "openai-status-429-retry" 429 "synthetic_openai_code" "invalid_request_error"
+        (some "synthetic-openai-request-id-429") (some "120")
+  | "openai-upstream-status-503-retry-date" =>
+      scenarioOpenAIUpstreamErrorWithHeaders ctx "openai-upstream-status-503-retry-date"
+        "openai-status-503-retry-date" 503 "synthetic_openai_code" "server_error"
+        (some "synthetic-openai-request-id-503")
+        (some "Wed, 21 Oct 2026 07:28:00 GMT")
+  | "openai-upstream-status-429-retry-invalid" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-429-retry-invalid"
+        "openai-status-429-retry-invalid" 429 "synthetic_openai_code" "invalid_request_error"
+  | "openai-upstream-status-429-retry-oversized" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-429-retry-oversized"
+        "openai-status-429-retry-oversized" 429 "synthetic_openai_code"
+        "invalid_request_error"
+  | "openai-upstream-status-500-retry" =>
+      scenarioOpenAIUpstreamError ctx "openai-upstream-status-500-retry"
+        "openai-status-500-retry" 500 "synthetic_openai_code" "server_error"
+  | "openai-upstream-malformed" => scenarioOpenAIUpstreamMalformed ctx
+
+  | "openai-stream-parity" => scenarioOpenAIStreamParity ctx
+  | "openai-stream-tool-usage" => scenarioOpenAIStreamToolUsage ctx
+  | "openai-stream-no-completion" => scenarioOpenAIStreamNoCompletion ctx
+  | "openai-stream-pending-limit" => scenarioOpenAIStreamPendingLimit ctx
+  | "openai-stream-observation-truncated" =>
+      scenarioOpenAIStreamObservationTruncated ctx
+  | "openai-stream-precommit-errors" => scenarioOpenAIStreamPrecommitErrors ctx
+  | "openai-unimplemented-targets" => scenarioOpenAIUnimplementedTargets ctx
+  | "openai-deadline" => scenarioOpenAIDeadline ctx
+  | "openai-capacity" => scenarioOpenAICapacity ctx
+  | "openai-handoff" => scenarioOpenAIHandoff ctx
+  | "openai-stream-late-claim" => scenarioOpenAIStreamLateClaim ctx
+  | "openai-stream-early-close" => scenarioOpenAIStreamEarlyClose ctx
+  | "openai-stream-sibling" => scenarioOpenAIStreamSibling ctx
+  | "openai-shutdown" => scenarioOpenAIBoundedShutdown ctx
+  | "openai-shutdown-incomplete" => scenarioOpenAIBoundedShutdownIncomplete ctx
+  | "openai-finite-records" => scenarioOpenAIFiniteRecords ctx
+  | "openai-stream-records" => scenarioOpenAIStreamRecords ctx
   | _ => recordFailure ctx s!"unknown scenario {name}"
 
 private def individualScenarios : List String := [
@@ -5411,7 +7947,24 @@ private def individualScenarios : List String := [
   "stream-delivery-distinction", "stream-deadline-races", "owner-expiry",
   "finite-record-success", "finite-record-provider-error", "finite-record-timeout",
   "finite-record-no-dispatch", "finite-record-mixed", "bounded-shutdown",
-  "bounded-shutdown-report", "bounded-shutdown-incomplete", "shutdown-data-capacity"
+  "bounded-shutdown-report", "bounded-shutdown-incomplete", "shutdown-data-capacity",
+  "openai-route", "openai-auth", "openai-admission", "openai-deployment",
+  "openai-credential", "openai-finite-success", "openai-upstream-error",
+  "openai-upstream-status-400", "openai-upstream-status-422",
+  "openai-upstream-status-429", "openai-upstream-status-422-type-only",
+  "openai-upstream-status-400-unsafe-code", "openai-upstream-status-401",
+  "openai-upstream-status-403", "openai-upstream-status-500",
+  "openai-upstream-status-500-long-code", "openai-upstream-status-503",
+  "openai-upstream-status-429-retry", "openai-upstream-status-503-retry-date",
+  "openai-upstream-status-429-retry-invalid", "openai-upstream-status-429-retry-oversized",
+  "openai-upstream-status-500-retry", "openai-upstream-malformed",
+  "openai-stream-parity", "openai-stream-tool-usage", "openai-stream-no-completion",
+  "openai-stream-pending-limit", "openai-stream-observation-truncated",
+  "openai-stream-precommit-errors",
+  "openai-unimplemented-targets", "openai-deadline", "openai-capacity",
+  "openai-handoff", "openai-stream-late-claim", "openai-stream-early-close",
+  "openai-stream-sibling", "openai-shutdown", "openai-shutdown-incomplete",
+  "openai-finite-records", "openai-stream-records"
 ]
 
 private def addUnique (items : List String) (item : String) : List String :=
@@ -5455,6 +8008,30 @@ private def expandScenario (name : String) : List String :=
       "bounded-shutdown-incomplete", "shutdown-data-capacity"]
   | "finite" => ["finite-record-success", "finite-record-provider-error",
       "finite-record-timeout", "finite-record-no-dispatch", "finite-record-mixed"]
+  | "openai-streaming" => ["openai-stream-parity", "openai-stream-tool-usage",
+      "openai-stream-no-completion", "openai-stream-pending-limit",
+      "openai-stream-observation-truncated", "openai-stream-precommit-errors"]
+  | "openai-runtime" => ["openai-unimplemented-targets", "openai-deadline",
+      "openai-capacity", "openai-handoff", "openai-stream-late-claim",
+      "openai-stream-early-close", "openai-stream-sibling", "openai-shutdown",
+      "openai-shutdown-incomplete", "openai-finite-records",
+      "openai-stream-records"]
+  | "openai" => ["openai-route", "openai-auth", "openai-admission", "openai-deployment",
+      "openai-credential", "openai-finite-success", "openai-upstream-error",
+      "openai-upstream-status-400", "openai-upstream-status-422",
+      "openai-upstream-status-429", "openai-upstream-status-422-type-only",
+      "openai-upstream-status-400-unsafe-code", "openai-upstream-status-401",
+      "openai-upstream-status-403", "openai-upstream-status-500",
+      "openai-upstream-status-500-long-code", "openai-upstream-status-503",
+      "openai-upstream-status-429-retry", "openai-upstream-status-503-retry-date",
+      "openai-upstream-status-429-retry-invalid", "openai-upstream-status-429-retry-oversized",
+      "openai-upstream-status-500-retry", "openai-upstream-malformed",
+      "openai-stream-parity", "openai-stream-tool-usage", "openai-stream-no-completion",
+      "openai-stream-pending-limit", "openai-stream-observation-truncated",
+      "openai-stream-precommit-errors", "openai-unimplemented-targets", "openai-deadline",
+      "openai-capacity", "openai-handoff", "openai-stream-late-claim",
+      "openai-stream-early-close", "openai-stream-sibling", "openai-shutdown",
+      "openai-shutdown-incomplete", "openai-finite-records", "openai-stream-records"]
   | "all" => individualScenarios
   | other => [other]
 
@@ -5474,6 +8051,8 @@ def run (args : List String) : IO UInt32 := do
           let clock := LeanIn.Runtime.Clock.live hooks
           let lookups ← IO.mkRef (0 : Nat)
           let storeMode ← IO.mkRef "ok"
+          let openAILookups ← IO.mkRef (0 : Nat)
+          let openAIStoreMode ← IO.mkRef "ok"
           let failures ← IO.mkRef (#[] : Array String)
           let records ← IO.mkRef (#[] : Array Delivery.GatewayExchangeRecord)
           let config ← makeConfig {
@@ -5484,6 +8063,8 @@ def run (args : List String) : IO UInt32 := do
             syncDir := syncDir
             lookups := lookups
             storeMode := storeMode
+            openAILookups := openAILookups
+            openAIStoreMode := openAIStoreMode
             failures := failures
             records := records
             hooks := hooks
@@ -5499,6 +8080,8 @@ def run (args : List String) : IO UInt32 := do
             syncDir := syncDir
             lookups := lookups
             storeMode := storeMode
+            openAILookups := openAILookups
+            openAIStoreMode := openAIStoreMode
             failures := failures
             records := records
             hooks := hooks

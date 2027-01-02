@@ -19,10 +19,13 @@ import LlmGatewayLeanin.Exchange
 /-!
 # `LlmGatewayLeanin.Route`
 
-The pinned loopback HTTP/1.1 route `POST /deepseek/v1/chat/completions`. The handler checks the
-HTTP version, method, exact target, ingress headers and static bearer before pulling any body
-byte; it then accumulates the body within the configured bound, admits and plans the native
-request through the pure core, and serves the planned mode.
+The pinned loopback HTTP/1.1 routes `POST /deepseek/v1/chat/completions` and
+`POST /openai/v1/chat/completions`, each selecting its provider from the exact ingress target.
+The handler checks the HTTP version, method, exact target, ingress headers and static bearer
+before pulling any body byte; it then accumulates the body within the configured bound, admits
+and plans the native request through provider-dispatched core admission and planning, and serves
+the planned mode. Non-200 provider status errors extract a bounded safe code-or-type through the
+DeepSeek or OpenAI classification selected by the planned or observed provider.
 
 A finite plan performs one bounded finite exchange through the direct client and returns a finite
 response plan. A streaming plan starts its absolute exchange budget before permit queueing,
@@ -100,29 +103,31 @@ private def isValidStreamHead (headers : List (String × String)) : Bool :=
   | [value] => Headers.isEventStreamMediaType value
   | _ => false
 
-private def providerErrorForStatus (status : Nat) (body : ByteArray) : GatewayError :=
+private def providerErrorForStatus (provider : Llm.Deployment.ProviderId) (status : Nat)
+    (body : ByteArray) : GatewayError :=
   if status == 401 || status == 403 then
     .upstreamCredentialFailed
   else if Exchange.isSafeProviderStatus status then
-    let code :=
-      match Llm.DeepSeek.parseFiniteSnapshot body with
-      | .ok snapshot =>
-          Llm.DeepSeek.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
-      | .error _ => none
+    let code := Exchange.providerErrorCodeOrType provider body
     .upstreamProviderError status (GatewayError.safeProviderCode code)
   else
     .upstreamFailed
 
-private def mapHeadStatusError (status : Nat) (body : ByteArray)
-    (observation? : Option Llm.Lifecycle.Observation) : GatewayError :=
+private def mapHeadStatusError (provider : Llm.Deployment.ProviderId) (status : Nat)
+    (body : ByteArray) (observation? : Option Llm.Lifecycle.Observation) : GatewayError :=
+  let effectiveProvider :=
+    match observation? with
+    | some observation => observation.provider
+    | none => provider
   match observation? with
   | some observation =>
       match observation.outcome with
       | .deadline => .upstreamDeadlineExceeded
-      | .providerError (some observedStatus) _ => providerErrorForStatus observedStatus body
-      | .providerError none _ => providerErrorForStatus status body
+      | .providerError (some observedStatus) _ =>
+          providerErrorForStatus effectiveProvider observedStatus body
+      | .providerError none _ => providerErrorForStatus effectiveProvider status body
       | _ => .upstreamFailed
-  | none => providerErrorForStatus status body
+  | none => providerErrorForStatus effectiveProvider status body
 
 private def mapNonSse200Error (observation? : Option Llm.Lifecycle.Observation) : GatewayError :=
   match observation? with
@@ -242,7 +247,8 @@ private def streamProducer (runner : Exchange.Runner) (handoffId : Handoff.Hando
         (Exchange.Runner.markAdmittedHandoffClaimed runner entry.exchangeId)
       deliverClaimed runner entry sink
 
-private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInput) :
+private def handleStreaming (ctx : RouteContext) (provider : Llm.Deployment.ProviderId)
+    (input : Llm.Request.RequestInput) :
     LeanIn.Runtime.Pinned HttpServerLeanin.ResponsePlan := do
   let config := ctx.config
   let runner := ctx.runner
@@ -306,7 +312,7 @@ private def handleStreaming (ctx : RouteContext) (input : Llm.Request.RequestInp
                       | none =>
                           LeanIn.Runtime.Pinned.liftIO
                             (Exchange.Runner.settleAdmittedNoObservation runner exchangeId)
-                      let mapped := mapHeadStatusError head.status body observation?
+                      let mapped := mapHeadStatusError provider head.status body observation?
                       pure (errorPlanWithHeaders mapped (some head.headers))
                   else if !isValidStreamHead head.headers then
                       let _ ← drainStreamPinned runner handle config.maxResponseBytes
@@ -384,25 +390,26 @@ private def handleRequest (ctx : RouteContext)
     LeanIn.Runtime.Pinned HttpServerLeanin.ResponsePlan := do
   match Policy.checkHead ctx.config request.head with
   | .error error => pure (errorPlan error)
-  | .ok () =>
+  | .ok provider =>
       match ← Body.readBounded request.body ctx.config.requestLimits.maxBodyBytes with
       | .error bodyError => pure (errorPlan (Body.toGatewayError bodyError))
       | .ok bodyBytes =>
-          match Policy.admitAndPlan ctx.config bodyBytes with
+          match Policy.admitAndPlan ctx.config provider bodyBytes with
           | .error error => pure (errorPlan error)
           | .ok plan =>
+              let summary := Llm.Request.planSummary plan
               let input : Llm.Request.RequestInput := {
-                provider := Llm.Deployment.ProviderId.deepSeek
+                provider := summary.provider
                 operation := .chatCompletions
                 body := bodyBytes
                 nativeHeaders := []
               }
-              match Llm.DeepSeek.mode plan with
+              match Llm.Request.planMode plan with
               | .finite =>
                   let result ← Exchange.Runner.exchange ctx.runner input
                   pure (resultPlan result)
               | .stream =>
-                  handleStreaming ctx input
+                  handleStreaming ctx summary.provider input
 
 private def handler (_ctx : RouteContext) :
     HttpServerLeanin.PinnedResponsePlanHandler RouteContext :=

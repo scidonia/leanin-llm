@@ -1,0 +1,2 @@
+data: {"id":"chatcmpl-syn-openai-hold-1","object":"chat.completion.chunk","created":1700000205,"model":"gpt-synthetic-gateway","choices":[{"index":0,"delta":{"role":"assistant","content":"held "},"finish_reason":null}],"usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}}
+

@@ -2,6 +2,7 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import Llm.Deployment
 import Llm.DeepSeek.Plan
+import Llm.OpenAI.Plan
 import Llm.Limits
 import LlmClientLeanin.Config
 import LlmGatewayLeanin.Error
@@ -11,15 +12,22 @@ import LlmGatewayLeanin.Delivery
 # `LlmGatewayLeanin.Config`
 
 The immutable gateway configuration: the static ingress bearer verifier, the validated deployment
-registry, the request and exchange bounds, and the provider credential lookup. Duplicate
-deployment keys are refused at construction by the core registry, before any route is started.
-The bearer secret is held in an opaque value and never projected into a `Repr`, error or response.
+registry, the request and exchange bounds, and the provider-selected credential lookups. The
+route constants name the DeepSeek and OpenAI Chat Completions ingress paths; each provider
+resolves its credential only from its own store (`credentialStore` for DeepSeek, defaulted
+`openAICredentialStore` for OpenAI), and a refusing or throwing store maps to a closed refusal.
+Duplicate deployment keys are refused at construction by the core registry, before any route is
+started. The bearer secret is held in an opaque value and never projected into a `Repr`, error or
+response.
 -/
 
 namespace LlmGatewayLeanin
 
 /-- The exact ingress path of the DeepSeek Chat Completions route. -/
 def chatCompletionsPath : String := "/deepseek/v1/chat/completions"
+
+/-- The exact ingress path of the OpenAI Chat Completions route. -/
+def openAIChatCompletionsPath : String := "/openai/v1/chat/completions"
 
 private structure StaticBearerImpl where
   secretBytes : ByteArray
@@ -68,8 +76,8 @@ def verifyHeaderValue (bearer : StaticBearer) (headerValue : String) : Bool :=
 
 end StaticBearer
 
-/-- The immutable gateway configuration. Every field is a pure value except the provider
-credential lookup function, which runs only at exchange dispatch. -/
+/-- The immutable gateway configuration. Every field is a pure value except the provider-selected
+credential lookup functions, which run only at exchange dispatch. -/
 structure GatewayConfig where
   /-- The validated deployment registry; built once and immutable for the server's lifetime. -/
   deployments : Llm.Deployment.DeploymentRegistry
@@ -85,8 +93,8 @@ structure GatewayConfig where
   exchangeDeadlineMs : Nat := 30000
   /-- Per-read deadline for connection reads, in milliseconds. -/
   readDeadlineMs : Nat := 30000
-  /-- The provider credential lookup, consulted only at dispatch after authentication, admission,
-  deployment selection and permit reservation. -/
+  /-- The DeepSeek provider credential lookup, consulted only at dispatch after authentication,
+  admission, deployment selection and permit reservation. -/
   credentialStore : Llm.Deployment.CredentialRef →
     IO (Except LlmClientLeanin.CredentialError Llm.DeepSeek.Credential)
   /-- The caller's runtime hooks. -/
@@ -127,6 +135,10 @@ structure GatewayConfig where
   spawn failure and admission, credential or other pre-dispatch refusal emit no record and make
   no provider call. -/
   onExchange : Delivery.ExchangeObserver := fun _ => pure ()
+  /-- The OpenAI credential lookup, consulted only at dispatch after authentication, admission,
+  deployment selection and permit reservation. Defaults to closed refusal. -/
+  openAICredentialStore : Llm.Deployment.CredentialRef →
+    IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) := fun _ => pure (.error .refused)
 
 namespace GatewayConfig
 
@@ -150,7 +162,10 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     (handoffDeadlineMs : Nat := 5000)
     (maxPendingHandoffs : Nat := 4)
     (onExchange : Delivery.ExchangeObserver := fun _ => pure ())
-    (shutdownDeadlineMs : Nat := 5000) :
+    (shutdownDeadlineMs : Nat := 5000)
+    (openAICredentialStore : Llm.Deployment.CredentialRef →
+      IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) :=
+        fun _ => pure (.error .refused)) :
     Except GatewayError GatewayConfig := do
   let registry ← match Llm.Deployment.DeploymentRegistry.ofList deployments with
     | .ok registry => pure registry
@@ -189,6 +204,7 @@ def create (deployments : List Llm.Deployment.Deployment) (bearer : StaticBearer
     maxPendingHandoffs := maxPendingHandoffs
     shutdownDeadlineMs := shutdownDeadlineMs
     onExchange := onExchange
+    openAICredentialStore := openAICredentialStore
   }
 
 end GatewayConfig
