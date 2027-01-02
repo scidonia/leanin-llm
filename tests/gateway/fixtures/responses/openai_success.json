@@ -1,0 +1,1 @@
+{"id":"chatcmpl-syn-openai-gateway-1","object":"chat.completion","created":1700000201,"model":"gpt-synthetic-gateway","choices":[{"index":0,"message":{"role":"assistant","content":"Synthetic OpenAI gateway answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}}

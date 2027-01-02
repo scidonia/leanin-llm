@@ -36,9 +36,26 @@
 # stall-after-chunk, stall-waiting-headers, stall-downstream-writes, stall-cancelled,
 # bounded-shutdown,
 # bounded-shutdown-report, bounded-shutdown-incomplete, shutdown-data-capacity,
+# openai-route, openai-auth, openai-admission, openai-deployment, openai-credential,
+# openai-finite-success, openai-upstream-error, openai-upstream-status-400,
+# openai-upstream-status-422, openai-upstream-status-429,
+# openai-upstream-status-422-type-only, openai-upstream-status-400-unsafe-code,
+# openai-upstream-status-401, openai-upstream-status-403,
+# openai-upstream-status-500, openai-upstream-status-500-long-code,
+# openai-upstream-status-503, openai-upstream-status-429-retry,
+# openai-upstream-status-503-retry-date, openai-upstream-status-429-retry-invalid,
+# openai-upstream-status-429-retry-oversized, openai-upstream-status-500-retry,
+# openai-upstream-malformed, openai-stream-parity, openai-stream-tool-usage,
+# openai-stream-no-completion, openai-stream-pending-limit,
+# openai-stream-observation-truncated, openai-stream-precommit-errors,
+# openai-unimplemented-targets, openai-deadline, openai-capacity, openai-handoff,
+# openai-stream-late-claim, openai-stream-early-close, openai-stream-sibling,
+# openai-shutdown, openai-shutdown-incomplete, openai-finite-records,
+# openai-stream-records,
 # or the groups
 # route, auth, admission, deployment, forwarding, headers, upstream-errors, credential,
-# expect, body-deadline, streaming, runtime, finite, all);
+# expect, body-deadline, streaming, runtime, finite, openai, openai-streaming,
+# openai-runtime, all);
 # `closure` selects only the closure check.
 set -euo pipefail
 export LC_ALL=C

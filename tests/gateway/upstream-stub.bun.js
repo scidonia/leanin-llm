@@ -32,6 +32,21 @@ const longCodeErrorResponse = fs.readFileSync(
   path.join(fixturesDir, "responses", "provider_error_long_code.json"),
 );
 const malformedResponse = fs.readFileSync(path.join(fixturesDir, "responses", "malformed.json"));
+const openaiSuccessResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_success.json"),
+);
+const openaiProviderErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error.json"),
+);
+const openaiTypeOnlyErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error_type_only.json"),
+);
+const openaiBadCodeErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error_bad_code.json"),
+);
+const openaiLongCodeErrorResponse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_provider_error_long_code.json"),
+);
 const streamSuccessSse = fs.readFileSync(
   path.join(fixturesDir, "responses", "stream_success.sse"),
 );
@@ -54,6 +69,21 @@ const streamNoCompletionSse = fs.readFileSync(
 );
 const streamObservationSiblingSse = fs.readFileSync(
   path.join(fixturesDir, "responses", "stream_observation_sibling.sse"),
+);
+const openaiStreamSuccessSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_stream_success.sse"),
+);
+const openaiStreamToolUsageSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_stream_tool_usage.sse"),
+);
+const openaiStreamNoCompletionSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_stream_no_completion.sse"),
+);
+const openaiStreamLimitPendingSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_stream_limit_pending.sse"),
+);
+const openaiStreamHoldSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_stream_hold.sse"),
 );
 
 const state = {
@@ -344,6 +374,319 @@ function handleRequest(socket, request) {
   socket.requestRecord = record;
   writeReports();
 
+  if (scenario === "openai-success") {
+    sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+    return;
+  }
+  if (scenario === "openai-provider-error") {
+    sendResponse(socket, 200, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-400") {
+    sendResponse(socket, 400, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-422") {
+    sendResponse(socket, 422, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-422-type-only") {
+    sendResponse(socket, 422, [], "application/json", openaiTypeOnlyErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-400-unsafe-code") {
+    sendResponse(socket, 400, [], "application/json", openaiBadCodeErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-429") {
+    sendResponse(socket, 429, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-429-retry") {
+    sendResponse(
+      socket,
+      429,
+      [["X-Request-Id", "synthetic-openai-request-id-429"], ["Retry-After", "120"]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-429-retry-invalid") {
+    sendResponse(
+      socket,
+      429,
+      [["Retry-After", "soon"]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-429-retry-oversized") {
+    sendResponse(
+      socket,
+      429,
+      [["Retry-After", "9".repeat(100)]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-500") {
+    sendResponse(socket, 500, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-500-long-code") {
+    sendResponse(socket, 500, [], "application/json", openaiLongCodeErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-500-retry") {
+    sendResponse(
+      socket,
+      500,
+      [["Retry-After", "120"]],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-503") {
+    sendResponse(socket, 503, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-503-retry-date") {
+    sendResponse(
+      socket,
+      503,
+      [
+        ["X-Request-Id", "synthetic-openai-request-id-503"],
+        ["Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"],
+      ],
+      "application/json",
+      openaiProviderErrorResponse,
+    );
+    return;
+  }
+  if (scenario === "openai-status-401") {
+    sendResponse(socket, 401, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-status-403") {
+    sendResponse(socket, 403, [], "application/json", openaiProviderErrorResponse);
+    return;
+  }
+  if (scenario === "openai-stream-success") {
+    sendStreamFixture(
+      socket,
+      openaiStreamSuccessSse,
+      [
+        ...forbiddenHeaders(),
+        ["X-Request-Id", "synthetic-openai-request-id-stream"],
+        ["Retry-After", "120"],
+      ],
+      [openaiStreamSuccessSse.length],
+    );
+    return;
+  }
+  if (scenario === "openai-stream-tool-fragments") {
+    sendStreamFixture(
+      socket,
+      openaiStreamToolUsageSse,
+      [...forbiddenHeaders()],
+      [1, 3, 5, 11, 17, 31, 47, 13, 29, 7, 97],
+    );
+    return;
+  }
+  if (scenario === "openai-stream-no-completion") {
+    sendStreamFixture(
+      socket,
+      openaiStreamNoCompletionSse,
+      [],
+      [openaiStreamNoCompletionSse.length],
+    );
+    return;
+  }
+  if (scenario === "openai-stream-limit-single") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    writeStreamChunk(socket, openaiStreamLimitPendingSse);
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "openai-stream-limit-crossing") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    const prefix = openaiStreamLimitPendingSse.subarray(
+      0,
+      openaiStreamLimitPendingSse.length - 1,
+    );
+    const offending = openaiStreamLimitPendingSse.subarray(
+      openaiStreamLimitPendingSse.length - 1,
+    );
+    writeStreamChunk(socket, prefix);
+    (async () => {
+      try {
+        const released = await waitFileOrClose(
+          "openai-limit-crossing-release",
+          socket,
+          2000,
+        );
+        if (!released || socket.destroyed) return;
+        writeStreamChunk(socket, offending);
+        await waitSocketClose(socket, 8000);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "openai-stream-non-sse-error") {
+    sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+    return;
+  }
+  if (scenario === "openai-stream-malformed-head") {
+    if (!socket.destroyed && socket.writable) {
+      socket.write("not-an-http-response\r\n\r\n");
+    }
+    endSocket(socket);
+    return;
+  }
+  if (scenario === "openai-stream-slow-head") {
+    setTimeout(() => {
+      try {
+        sendStreamFixture(socket, openaiStreamSuccessSse, [], [openaiStreamSuccessSse.length]);
+      } catch (_) {
+        socket.destroy();
+      }
+    }, 5000);
+    return;
+  }
+  if (scenario === "openai-deadline") {
+    setTimeout(() => {
+      try {
+        sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+      } catch (_) {
+        socket.destroy();
+      }
+    }, 5000);
+    return;
+  }
+  if (scenario === "openai-stream-hold") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    writeStreamChunk(socket, openaiStreamHoldSse);
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "openai-stream-late-claim") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "openai-stream-sibling") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("sibling request")) {
+      fs.writeFileSync(path.join(syncDir, "osib-a-request"), "a\n");
+      (async () => {
+        try {
+          const released = await waitForFile("osib-a-head-release", 4000);
+          if (!released) {
+            socket.destroy();
+            return;
+          }
+          sendStreamHead(socket, [], "text/event-stream");
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    (async () => {
+      try {
+        if (!sendStreamHead(
+          socket,
+          [
+            ...forbiddenHeaders(),
+            ["X-Request-Id", "synthetic-openai-request-id-sibling"],
+          ],
+          "text/event-stream",
+        )) return;
+        const split = Math.max(1, Math.floor(openaiStreamSuccessSse.length / 2));
+        writeStreamChunk(socket, openaiStreamSuccessSse.subarray(0, split));
+        fs.writeFileSync(path.join(syncDir, "osib-b-first-chunk-sent"), "b\n");
+        const released = await waitForFile("osib-b-release", 8000);
+        if (!released || socket.destroyed) {
+          socket.destroy();
+          return;
+        }
+        writeStreamChunk(socket, openaiStreamSuccessSse.subarray(split));
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "openai-shutdown-phases") {
+    const role = (() => {
+      try {
+        return fs.readFileSync(path.join(syncDir, "openai-shutdown-role"), "utf8").trim();
+      } catch (_) {
+        return "";
+      }
+    })();
+    if (role === "finite") {
+      fs.writeFileSync(path.join(syncDir, "openai-shutdown-finite-request"), "finite\n");
+      (async () => {
+        try {
+          const released = await waitFileOrClose("openai-release-finite", socket, 6000);
+          if (!released || socket.destroyed) return;
+          sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    if (role === "claimed") {
+      fs.writeFileSync(path.join(syncDir, "openai-shutdown-claimed-request"), "claimed\n");
+      if (!sendStreamHead(socket, [], "text/event-stream")) return;
+      writeStreamChunk(socket, openaiStreamHoldSse);
+      fs.writeFileSync(
+        path.join(syncDir, "openai-shutdown-claimed-first-chunk-sent"),
+        "sent\n",
+      );
+      (async () => {
+        try {
+          await waitSocketClose(socket, 8000);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+    return;
+  }
+  if (scenario === "openai-slow-success") {
+    (async () => {
+      try {
+        const released = await waitForFile("openai-capacity-release", 4000);
+        if (released) sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+        else sendResponse(socket, 503, [], "application/json", openaiProviderErrorResponse);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "openai-malformed") {
+    sendResponse(socket, 200, [], "application/json", malformedResponse);
+    return;
+  }
   if (scenario === "provider-error") {
     sendResponse(socket, 200, [], "application/json", providerErrorResponse);
     return;

@@ -2,6 +2,7 @@ import Http.H1
 import Http.Value
 import Llm.DeepSeek
 import Llm.DeepSeek.Plan
+import Llm.OpenAI
 import Llm.Request
 import LlmGatewayLeanin.Config
 import LlmGatewayLeanin.Error
@@ -10,10 +11,11 @@ import LlmGatewayLeanin.Headers
 /-!
 # `LlmGatewayLeanin.Policy`
 
-Pure gateway decisions over the parsed request head and the buffered native body: route identity,
-ingress header policy, static bearer authentication, core admission and explicit deployment
-planning. No function here reads a body byte, resolves a provider credential or performs an
-exchange; every refusal is a closed gateway error with no payload, URL, header value or secret.
+Pure gateway decisions over the parsed request head and the buffered native body: route identity
+and provider selection, ingress header policy, static bearer authentication, provider-dispatched
+core admission and explicit deployment planning. No function here reads a body byte, resolves a
+provider credential or performs an exchange; every refusal is a closed gateway error with no
+payload, URL, header value or secret.
 -/
 
 namespace LlmGatewayLeanin
@@ -36,42 +38,60 @@ def verifyBearer (bearer : StaticBearer) (headers : Array Http.Header) :
       else throw .unauthorized
   | _ => throw .unauthorized
 
-/-- Check the route boundary in order: HTTP/1.1, `POST`, exact target, ingress headers and
-Content-Type, then the static bearer. This runs before any body pull. -/
+/-- Check the route boundary in order: HTTP/1.1, `POST`, exact target of the DeepSeek or OpenAI
+Chat Completions ingress route, ingress headers and Content-Type, then the static bearer. This
+runs before any body pull and returns the provider selected by the exact ingress target. -/
 def checkHead (config : GatewayConfig) (head : Http.H1.RequestHead) :
-    Except GatewayError Unit := do
+    Except GatewayError Llm.Deployment.ProviderId := do
   if head.version != Http.Version.http11 then
     throw (.invalidRequest (some "version"))
   if head.method != .post then
     throw .methodNotAllowed
-  if head.target != chatCompletionsPath then
-    throw .routeNotFound
+  let provider ←
+    if head.target == chatCompletionsPath then
+      pure Llm.Deployment.ProviderId.deepSeek
+    else if head.target == openAIChatCompletionsPath then
+      pure Llm.Deployment.ProviderId.openAI
+    else
+      throw .routeNotFound
   Headers.validateIngressHeaders head.headers
   verifyBearer config.bearer head.headers
+  pure provider
 
 /-- Admit the buffered native body through the pure core and plan one explicit deployment. The
 core checks strict bounded JSON, duplicate keys, routing overrides, privileged modes and the
 deployment selector; the gateway requires the planned requested and upstream models to be equal
 and admits both finite and streaming plans. -/
-def admitAndPlan (config : GatewayConfig) (body : ByteArray) :
-    Except GatewayError Llm.DeepSeek.ExchangePlan := do
+def admitAndPlan (config : GatewayConfig)
+    (provider : Llm.Deployment.ProviderId) (body : ByteArray) :
+    Except GatewayError Llm.Request.ExchangePlan := do
   if body.size == 0 then
     throw (.core { code := .emptyBody })
   if config.requestLimits.exceedsBodyBytes body.size then
     throw (.core { code := .requestTooLarge })
   let input : Llm.Request.RequestInput := {
-    provider := Llm.Deployment.ProviderId.deepSeek
+    provider := provider
     operation := .chatCompletions
     body := body
     nativeHeaders := []
   }
-  let validated ← match Llm.DeepSeek.admit config.requestLimits input with
+  let validated ← match Llm.Request.admit config.requestLimits input with
     | .ok validated => pure validated
     | .error error => throw (.core error)
-  let plan ← match Llm.DeepSeek.plan config.deployments validated with
-    | .ok plan => pure plan
-    | .error error => throw (.core error)
-  if Llm.DeepSeek.requestedModel plan != Llm.DeepSeek.upstreamModel plan then
+  let summary := Llm.Request.summary validated
+  if summary.provider != provider then
+    throw (.core { code := .unsupportedParameter, param := some "provider" })
+  let plan ← match summary.provider.value with
+    | "deepseek" =>
+        match Llm.DeepSeek.plan config.deployments validated with
+        | .ok plan => pure plan
+        | .error error => throw (.core error)
+    | "openai" =>
+        match Llm.OpenAI.plan config.deployments validated with
+        | .ok plan => pure plan
+        | .error error => throw (.core error)
+    | _ => throw (.core { code := .unsupportedParameter, param := some "provider" })
+  if Llm.Request.planRequestedModel plan != Llm.Request.planUpstreamModel plan then
     throw (.core { code := .modelRewriteUnsupported })
   pure plan
 

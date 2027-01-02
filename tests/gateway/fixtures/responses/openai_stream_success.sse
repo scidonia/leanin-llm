@@ -1,0 +1,7 @@
+: synthetic openai stream comment
+data: {"id":"chatcmpl-syn-openai-stream-1","object":"chat.completion.chunk","created":1700000202,"model":"gpt-synthetic-gateway","choices":[{"index":0,"delta":{"role":"assistant","content":"Synthetic "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-syn-openai-stream-1","object":"chat.completion.chunk","created":1700000202,"model":"gpt-synthetic-gateway","choices":[{"index":0,"delta":{"content":"OpenAI stream answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":5,"total_tokens":18}}
+
+data: [DONE]
+
