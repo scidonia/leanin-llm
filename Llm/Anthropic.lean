@@ -6,8 +6,8 @@ import Llm.Request
 /-!
 # `Llm.Anthropic`
 
-The Anthropic provider entry point: request inspection, admission and exchange planning. Provider
-finite classification and observation are added alongside as their modules land.
+The Anthropic Messages provider entry point: request inspection and admission, deployment
+planning, prepared upstream requests and finite response classification.
 -/
 
 namespace Llm.Anthropic
