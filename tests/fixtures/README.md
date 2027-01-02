@@ -36,9 +36,15 @@ They are not captured exchanges or records from a live provider.
   accumulation, missing usage and explicit zero usage. They cover the accepted
   provider order DeepSeek Chat Completions → OpenAI Chat Completions → OpenAI Responses →
   Anthropic Messages → Azure hosting variants; the pure core implements DeepSeek and OpenAI Chat
-  Completions while OpenAI Responses, Anthropic Messages and Azure remain counterexample-only
-  and no provider route or protocol is implemented beyond those pure-core surfaces. The
-  counterexample conventions are
+  Completions, and implements OpenAI Responses request admission, deployment planning and
+  finite-response classification (`Llm.OpenAI.Responses.Inspect` and
+  `Llm.OpenAI.Responses.Finite`). The synthetic `openai_responses/` group
+  (`request.json`, `options.txt`, `stream_named_events.sse`) is used for that pure-core
+  Responses admission and planning surface, while its named-event stream remains a
+  shared-scanner counterexample for unimplemented OpenAI Responses streaming observation.
+  Anthropic Messages and Azure remain counterexample-only, and no Responses client, streaming
+  observation or gateway route is implemented; no provider route or protocol is implemented
+  beyond those pure-core surfaces. The counterexample conventions are
   named SSE events with no unnamed data event, streams without `[DONE]`, completion in named
   terminal events, usage in first/last/intermediate frames, and provider-specific options or
   deployment/query selection outside the JSON body (`options.txt` carries provider, path,

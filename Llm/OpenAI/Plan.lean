@@ -97,10 +97,10 @@ def credentialRef (plan : ExchangePlan) : CredentialRef :=
   Llm.Request.planCredentialRef plan
 
 /-- Plan an OpenAI exchange by delegating to the sealed plan builder in `Llm.Request`: it requires
-the OpenAI provider and Chat Completions operation, looks up the deployment by
-`(provider, operation, requestedModel)`, refuses a missing deployment or a rewritten upstream
-model, and resolves an absent `upstreamModel` to `requestedModel`. No credential is touched by
-planning. -/
+the OpenAI provider and a supported OpenAI operation (Chat Completions or Responses), looks up
+the deployment by `(provider, operation, requestedModel)`, refuses a missing deployment or a
+rewritten upstream model, and resolves an absent `upstreamModel` to `requestedModel`. No
+credential is touched by planning. -/
 def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
     Except Error ExchangePlan := do
   if (Llm.Request.summary request).provider != ProviderId.openAI then
@@ -109,8 +109,9 @@ def plan (registry : DeploymentRegistry) (request : ValidatedRequest) :
 
 /-- Build a fresh opaque upstream request for a planned OpenAI exchange. Every call validates the
 credential and delegates to `Llm.Request.buildPreparedUpstream`, which fixes the method, planned
-origin, provider-owned path `/v1/chat/completions`, empty query and ordered five-header allowlist
-with the admitted body bytes unchanged; the credential is never stored in the plan or an error. -/
+origin, provider-owned path (`/v1/chat/completions` for Chat Completions, `/v1/responses` for
+Responses), empty query and ordered five-header allowlist with the admitted body bytes unchanged;
+the credential is never stored in the plan or an error. -/
 def buildUpstreamRequest (plan : ExchangePlan) (credential : Credential) :
     Except Error UpstreamRequest := do
   if (Llm.Request.planSummary plan).provider != ProviderId.openAI then

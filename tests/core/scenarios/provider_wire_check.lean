@@ -327,6 +327,8 @@ def expectedLlmFiles : List String := [
   "OpenAI/Inspect.lean",
   "OpenAI/Observe.lean",
   "OpenAI/Plan.lean",
+  "OpenAI/Responses/Finite.lean",
+  "OpenAI/Responses/Inspect.lean",
   "Pricing.lean",
   "Request.lean",
   "Snapshot.lean",
@@ -656,14 +658,20 @@ def main : IO Unit := do
         body := "not json".toUTF8
         nativeHeaders := []
       }) .unsupportedParameter (some "provider")
-  for operation in [Operation.responses, Operation.messages] do
-    expectRefusal s!"openai unsupported operation {repr operation}"
-      (Llm.Request.admit RequestLimits.default {
-        provider := openaiProvider
-        operation := operation
-        body := "not json".toUTF8
-        nativeHeaders := []
-      }) .unsupportedParameter (some "operation")
+  expectRefusal "openai messages unsupported operation"
+    (Llm.Request.admit RequestLimits.default {
+      provider := openaiProvider
+      operation := .messages
+      body := "not json".toUTF8
+      nativeHeaders := []
+    }) .unsupportedParameter (some "operation")
+  expectRefusal "openai responses reaches strict JSON parsing"
+    (Llm.Request.admit RequestLimits.default {
+      provider := openaiProvider
+      operation := .responses
+      body := "not json".toUTF8
+      nativeHeaders := []
+    }) .invalidJson none
   for operation in [Operation.responses, Operation.messages] do
     expectRefusal s!"deepseek unsupported operation {repr operation}"
       (Llm.Request.admit RequestLimits.default {

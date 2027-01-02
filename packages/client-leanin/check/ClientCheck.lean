@@ -1,13 +1,14 @@
 /-
   Behavior check for the direct LeanIn client (`client-check`), covering DeepSeek and OpenAI
-  Chat Completions exchanges.
+  Chat Completions exchanges plus direct-client refusal of OpenAI Responses.
 
   A LeanIn program with no HTTP server drives the public `LlmClientLeanin.Client` and
   `ExchangeHandle` boundary against a scripted loopback TLS stub. It constructs a synthetic
   deployment registry (origin `https://127.0.0.1:<port>`) with `deepseek-synthetic`
-  (requested model `deepseek-chat`, optional `apiVersion`) and `openai-synthetic` (requested
-  model `gpt-synthetic-chat`) entries, usage role `.owner`, and provider credential stores that
-  count lookups and return synthetic `sk-synthetic-client-test` or
+  (requested model `deepseek-chat`, optional `apiVersion`), `openai-synthetic` (requested
+  model `gpt-synthetic-chat`) and `openai-responses-synthetic` (requested model
+  `gpt-synthetic-responses`, operation `.responses`) entries, usage role `.owner`, and provider
+  credential stores that count lookups and return synthetic `sk-synthetic-client-test` or
   `sk-synthetic-openai-client-test` values. Structured observations are printed as `name=value`
   lines; the process exits nonzero on any failed assertion.
 
@@ -200,6 +201,14 @@ def openAIRequestInput (body : ByteArray) : Llm.Request.RequestInput :=
     nativeHeaders := []
   }
 
+def openAIResponsesRequestInput (body : ByteArray) : Llm.Request.RequestInput :=
+  {
+    provider := Llm.Deployment.ProviderId.openAI
+    operation := .responses
+    body := body
+    nativeHeaders := []
+  }
+
 def makeOpenAIStore (scenario : String) (lookups : IO.Ref Nat) :
     Llm.Deployment.CredentialRef → IO (Except CredentialError Llm.OpenAI.Credential) :=
   fun _ => do
@@ -256,6 +265,7 @@ structure CheckInput where
   openAIStreamErrorResponse : ByteArray
   openAIRoutingOverrideRequest : ByteArray
   openAIUnknownModelRequest : ByteArray
+  openAIResponsesRequest : ByteArray
   lookups : IO.Ref Nat
   openAILookups : IO.Ref Nat
 
@@ -364,7 +374,22 @@ def makeRegistry (port : Nat) : Except Llm.Error.Error Llm.Deployment.Deployment
     apiVersion := none
     credentialRef := openaiCredentialRef
     usageRole := .owner }
-  Llm.Deployment.DeploymentRegistry.ofList [deployment, openaiDeployment]
+  let openAIResponsesId ← Llm.Deployment.DeploymentId.ofString
+    "openai-responses-synthetic"
+  let openAIResponsesCredentialRef ← Llm.Deployment.CredentialRef.ofString
+    "synthetic-openai-responses-client"
+  let openAIResponsesDeployment : Llm.Deployment.Deployment := {
+    id := openAIResponsesId
+    provider := Llm.Deployment.ProviderId.openAI
+    operation := .responses
+    requestedModel := "gpt-synthetic-responses"
+    upstreamModel := none
+    origin := origin
+    apiVersion := none
+    credentialRef := openAIResponsesCredentialRef
+    usageRole := .owner }
+  Llm.Deployment.DeploymentRegistry.ofList
+    [deployment, openaiDeployment, openAIResponsesDeployment]
 
 namespace Scenario
 
@@ -1925,6 +1950,8 @@ def runOpenAIBeforeLookupRefusalScenario (client : Client 256) (input : CheckInp
         pure (openAIRequestInput input.openAIRoutingOverrideRequest)
     | "openai-planning-refusal" =>
         pure (openAIRequestInput input.openAIUnknownModelRequest)
+    | "openai-responses-refusal" =>
+        pure (openAIResponsesRequestInput input.openAIResponsesRequest)
     | "unknown-provider-refusal" =>
         match Llm.Deployment.ProviderId.ofString "synthetic-unknown-provider" with
         | .error error =>
@@ -1940,6 +1967,10 @@ def runOpenAIBeforeLookupRefusalScenario (client : Client 256) (input : CheckInp
     | _ => pure (openAIRequestInput input.openAIFiniteRequest)
   match ← Client.openExchange client refusedInput with
   | .ok _ =>
+      let afterOpenAI ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let afterDeepSeek ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "credential_lookup_count" (toString afterOpenAI)
+      emit "deepseek_credential_lookup_count" (toString afterDeepSeek)
       emit "open_result" "ok:handle"
       emit "handle_count" "1"
       noteFailure failures s!"{input.scenario} open returned a handle"
@@ -1986,6 +2017,12 @@ def runOpenAIBeforeLookupRefusalScenario (client : Client 256) (input : CheckInp
              | .refused inner =>
                  inner.code == .unsupportedParameter && inner.param == some "provider"
              | _ => false)
+      | "openai-responses-refusal" =>
+          quiet failures "openai-responses-refusal refused unsupportedParameter operation"
+            (match error with
+             | .refused inner =>
+                 inner.code == .unsupportedParameter && inner.param == some "operation"
+             | _ => false)
       | _ => pure ()
       let entries :=
         match input.scenario with
@@ -1998,6 +2035,13 @@ def runOpenAIBeforeLookupRefusalScenario (client : Client 256) (input : CheckInp
             markerEntriesForInput input.port input ++ [
               ("unknown_model", "gpt-synthetic-missing",
                 (String.fromUTF8? input.openAIUnknownModelRequest).getD "")
+            ]
+        | "openai-responses-refusal" =>
+            let responsesText := (String.fromUTF8? input.openAIResponsesRequest).getD ""
+            markerEntriesForInput input.port input ++ [
+              ("responses_request_body", "Synthetic OpenAI Responses client request.",
+                responsesText),
+              ("responses_model", "gpt-synthetic-responses", responsesText)
             ]
         | _ => markerEntriesForInput input.port input
       emitMarkerChecks failures (renderErrorText error) entries
@@ -2080,7 +2124,7 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         | "openai-credential-refusal" =>
             Scenario.runCredentialRefusalScenario client input failures
         | "openai-refused-admission" | "openai-planning-refusal" |
-            "unknown-provider-refusal" =>
+            "openai-responses-refusal" | "unknown-provider-refusal" =>
             Scenario.runOpenAIBeforeLookupRefusalScenario client input failures
         | "finite" => Scenario.runFiniteScenario client input failures
         | "finite-no-usage" | "finite-tool-call-no-text" | "finite-error-object" |
@@ -2179,6 +2223,8 @@ def main (args : List String) : IO UInt32 := do
               (fixturesDir ++ "/openai/requests/routing_override.json")
             let openAIUnknownModelRequest ← readBytes
               (fixturesDir ++ "/openai/requests/unknown_model.json")
+            let openAIResponsesRequest ← readBytes
+              (fixturesDir ++ "/openai/requests/responses.json")
             let lookups ← IO.mkRef (0 : Nat)
             let openAILookups ← IO.mkRef (0 : Nat)
             runScenario {
@@ -2211,6 +2257,7 @@ def main (args : List String) : IO UInt32 := do
               openAIStreamErrorResponse := openAIStreamErrorResponse
               openAIRoutingOverrideRequest := openAIRoutingOverrideRequest
               openAIUnknownModelRequest := openAIUnknownModelRequest
+              openAIResponsesRequest := openAIResponsesRequest
               lookups := lookups
               openAILookups := openAILookups }
           catch error =>

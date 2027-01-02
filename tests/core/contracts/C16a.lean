@@ -265,9 +265,11 @@ def main : IO Unit := do
     let res ← admitString providerName .chatCompletions "not json"
     expectRefusal s!"unsupported provider {providerName}" res
       .unsupportedParameter (some "provider")
-  for operation in [Operation.responses, Operation.messages] do
-    let res ← admitString "openai" operation "not json"
-    expectRefusal s!"openai unsupported operation {repr operation}" res
-      .unsupportedParameter (some "operation")
+  let messagesRes ← admitString "openai" .messages "not json"
+  expectRefusal "openai messages unsupported operation" messagesRes
+    .unsupportedParameter (some "operation")
+  let responsesRes ← admitString "openai" .responses "not json"
+  expectRefusal "openai responses reaches strict JSON parsing" responsesRes
+    .invalidJson none
 
   IO.println "C16a: PASS"
