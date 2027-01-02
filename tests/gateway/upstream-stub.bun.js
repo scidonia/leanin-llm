@@ -82,6 +82,9 @@ const openaiStreamNoCompletionSse = fs.readFileSync(
 const openaiStreamLimitPendingSse = fs.readFileSync(
   path.join(fixturesDir, "responses", "openai_stream_limit_pending.sse"),
 );
+const openaiStreamHoldSse = fs.readFileSync(
+  path.join(fixturesDir, "responses", "openai_stream_hold.sse"),
+);
 
 const state = {
   scenario: "success",
@@ -556,6 +559,128 @@ function handleRequest(socket, request) {
         socket.destroy();
       }
     }, 5000);
+    return;
+  }
+  if (scenario === "openai-deadline") {
+    setTimeout(() => {
+      try {
+        sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+      } catch (_) {
+        socket.destroy();
+      }
+    }, 5000);
+    return;
+  }
+  if (scenario === "openai-stream-hold") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    writeStreamChunk(socket, openaiStreamHoldSse);
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "openai-stream-late-claim") {
+    if (!sendStreamHead(socket, [], "text/event-stream")) return;
+    (async () => {
+      await waitSocketClose(socket, 8000);
+    })();
+    return;
+  }
+  if (scenario === "openai-stream-sibling") {
+    const bodyText = request.body.toString("utf8");
+    if (bodyText.includes("sibling request")) {
+      fs.writeFileSync(path.join(syncDir, "osib-a-request"), "a\n");
+      (async () => {
+        try {
+          const released = await waitForFile("osib-a-head-release", 4000);
+          if (!released) {
+            socket.destroy();
+            return;
+          }
+          sendStreamHead(socket, [], "text/event-stream");
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    (async () => {
+      try {
+        if (!sendStreamHead(
+          socket,
+          [
+            ...forbiddenHeaders(),
+            ["X-Request-Id", "synthetic-openai-request-id-sibling"],
+          ],
+          "text/event-stream",
+        )) return;
+        const split = Math.max(1, Math.floor(openaiStreamSuccessSse.length / 2));
+        writeStreamChunk(socket, openaiStreamSuccessSse.subarray(0, split));
+        fs.writeFileSync(path.join(syncDir, "osib-b-first-chunk-sent"), "b\n");
+        const released = await waitForFile("osib-b-release", 8000);
+        if (!released || socket.destroyed) {
+          socket.destroy();
+          return;
+        }
+        writeStreamChunk(socket, openaiStreamSuccessSse.subarray(split));
+        endStreamChunks(socket);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
+    return;
+  }
+  if (scenario === "openai-shutdown-phases") {
+    const role = (() => {
+      try {
+        return fs.readFileSync(path.join(syncDir, "openai-shutdown-role"), "utf8").trim();
+      } catch (_) {
+        return "";
+      }
+    })();
+    if (role === "finite") {
+      fs.writeFileSync(path.join(syncDir, "openai-shutdown-finite-request"), "finite\n");
+      (async () => {
+        try {
+          const released = await waitFileOrClose("openai-release-finite", socket, 6000);
+          if (!released || socket.destroyed) return;
+          sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    if (role === "claimed") {
+      fs.writeFileSync(path.join(syncDir, "openai-shutdown-claimed-request"), "claimed\n");
+      if (!sendStreamHead(socket, [], "text/event-stream")) return;
+      writeStreamChunk(socket, openaiStreamHoldSse);
+      fs.writeFileSync(
+        path.join(syncDir, "openai-shutdown-claimed-first-chunk-sent"),
+        "sent\n",
+      );
+      (async () => {
+        try {
+          await waitSocketClose(socket, 8000);
+        } catch (_) {
+          socket.destroy();
+        }
+      })();
+      return;
+    }
+    sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+    return;
+  }
+  if (scenario === "openai-slow-success") {
+    (async () => {
+      try {
+        const released = await waitForFile("openai-capacity-release", 4000);
+        if (released) sendResponse(socket, 200, [], "application/json", openaiSuccessResponse);
+        else sendResponse(socket, 503, [], "application/json", openaiProviderErrorResponse);
+      } catch (_) {
+        socket.destroy();
+      }
+    })();
     return;
   }
   if (scenario === "openai-malformed") {
