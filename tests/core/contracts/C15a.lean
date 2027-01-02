@@ -319,6 +319,9 @@ def groupFixtureNames (spec : GroupSpec) : List String :=
     else if spec.group == "openai_responses" then
       ["stream_text_tool_deltas.sse", "stream_missing_usage.sse", "stream_usage_zeros.sse",
        "stream_failed_error.sse", "stream_incomplete.sse", "stream_no_terminal.sse"]
+    else if spec.group == "anthropic_messages" then
+      ["response_text.json", "response_tool_use.json", "response_missing_usage.json",
+       "response_error.json"]
     else [])
 
 def readGroupDescriptor (root : System.FilePath) (spec : GroupSpec) :
@@ -348,6 +351,7 @@ partial def listLeanFiles (dir : System.FilePath) (pre : String) : IO (List Stri
 
 def expectedLlmFiles : List String := [
   "Anthropic.lean",
+  "Anthropic/Finite.lean",
   "Anthropic/Inspect.lean",
   "Anthropic/Plan.lean",
   "DeepSeek.lean",

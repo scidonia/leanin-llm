@@ -1,5 +1,6 @@
 import Llm.Anthropic.Inspect
 import Llm.Anthropic.Plan
+import Llm.Anthropic.Finite
 import Llm.Request
 
 /-!

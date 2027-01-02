@@ -1,0 +1,1 @@
+{"id":"msg-syn-tool","type":"message","role":"assistant","model":"claude-syn-messages","content":[{"type":"tool_use","id":"toolu-syn-1","name":"synthetic_tool","input":{"query":"synthetic"}}],"stop_reason":"tool_use","usage":{"input_tokens":15,"output_tokens":9,"cache_read_input_tokens":4,"cache_creation_input_tokens":6}}
