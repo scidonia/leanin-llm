@@ -22,7 +22,9 @@ inductive GatewayError where
   | unauthorized
   /-- The request method is not `POST` (405). -/
   | methodNotAllowed
-  /-- The request target is not the exact chat-completions path (404). -/
+  /-- The request target is not one of the exact supported ingress paths
+  (`/deepseek/v1/chat/completions`, `/openai/v1/chat/completions`, `/openai/v1/responses`)
+  (404). -/
   | routeNotFound
   /-- The request media type is not `application/json` (415). -/
   | unsupportedMediaType

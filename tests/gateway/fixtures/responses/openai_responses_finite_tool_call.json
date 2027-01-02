@@ -1,0 +1,1 @@
+{"id":"resp_syn_gateway_tool_1","object":"response","status":"completed","model":"gpt-synthetic-responses","output":[{"type":"function_call","name":"synthetic_responses_tool","arguments":"{\"q\":\"synthetic\"}","call_id":"call_syn_resp_gw_1"}]}

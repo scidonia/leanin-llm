@@ -1,0 +1,1 @@
+{"error":{"message":"Synthetic OpenAI Responses unsafe-code marker provider-secret-marker https://provider.invalid/account-9876","type":"synthetic_openai_responses_type","code":"bad code <script> marker","param":null}}

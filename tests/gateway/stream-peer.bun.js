@@ -3,7 +3,8 @@
 // Usage: bun stream-peer.bun.js <mode> <port> <fixturesDir> <syncDir> [targetPath]
 //
 // The optional target path defaults to `/deepseek/v1/chat/completions` so existing modes keep
-// their bytes unchanged; an OpenAI mode can pass `/openai/v1/chat/completions`.
+// their bytes unchanged; an OpenAI mode can pass `/openai/v1/chat/completions` or
+// `/openai/v1/responses`.
 //
 // Modes:
 //   openai-sibling
@@ -11,6 +12,12 @@
 //     SSE chunk arrives, then opens connection A with the OpenAI sibling request, resets A with
 //     RST once the stub records it, releases A's upstream head, and releases B's remaining body.
 //     B's complete raw response wire bytes are written to <syncDir>/osib-b-capture.
+//   openai-responses-sibling
+//     Opens connection B with the OpenAI Responses streaming request and waits until its first
+//     decoded SSE chunk arrives, then opens connection A with the OpenAI Responses sibling
+//     request, resets A with RST once the stub records it, releases A's upstream head, and
+//     releases B's remaining body. B's complete raw response wire bytes are written to
+//     <syncDir>/orsib-b-capture.
 //   sibling
 //     Opens connection B with the streaming chat request and waits until its first decoded SSE
 //     chunk arrives, then opens connection A with the streaming reasoner request, resets A with
@@ -77,6 +84,7 @@ const targetPath = targetArg || "/deepseek/v1/chat/completions";
 const modes = [
   "sibling",
   "openai-sibling",
+  "openai-responses-sibling",
   "cross-lane-capacity",
   "cancel-queued-data",
   "shutdown-pending",
@@ -88,7 +96,7 @@ const modes = [
 ];
 if (!modes.includes(mode) || !portText || !fixturesDir || !syncDir) {
   console.error(
-    "usage: bun stream-peer.bun.js <sibling|openai-sibling|cross-lane-capacity|cancel-queued-data|shutdown-pending|shutdown-data-capacity|stall-after-chunk|stall-waiting-headers|stall-downstream-writes|stall-cancelled> <port> <fixturesDir> <syncDir> [targetPath]",
+    "usage: bun stream-peer.bun.js <sibling|openai-sibling|openai-responses-sibling|cross-lane-capacity|cancel-queued-data|shutdown-pending|shutdown-data-capacity|stall-after-chunk|stall-waiting-headers|stall-downstream-writes|stall-cancelled> <port> <fixturesDir> <syncDir> [targetPath]",
   );
   process.exit(2);
 }
@@ -231,6 +239,53 @@ async function runOpenAISibling() {
   }
   if (bError) throw bError;
   fs.writeFileSync(path.join(syncDir, "osib-b-capture"), Buffer.concat(bChunks));
+  sockB.destroy();
+}
+
+async function runOpenAIResponsesSibling() {
+  const streamBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "openai_responses_stream.json"),
+  );
+  const siblingBody = fs.readFileSync(
+    path.join(fixturesDir, "requests", "openai_responses_stream_sibling.json"),
+  );
+  const sockB = await connect();
+  let bError = null;
+  const bChunks = [];
+  let bEnded = false;
+  sockB.on("error", (error) => {
+    bError = error;
+  });
+  sockB.on("data", (chunk) => bChunks.push(chunk));
+  sockB.on("end", () => {
+    bEnded = true;
+  });
+  sockB.write(requestBytes(streamBody, targetPath));
+  const firstDeadline = Date.now() + 5000;
+  while (!firstChunkComplete(Buffer.concat(bChunks))) {
+    if (bError) throw bError;
+    if (Date.now() > firstDeadline) throw new Error("timed out waiting for B first chunk");
+    await Bun.sleep(5);
+  }
+  fs.writeFileSync(path.join(syncDir, "orsib-b-first-chunk"), "ready\n");
+
+  const sockA = await connect();
+  sockA.on("error", () => {});
+  sockA.write(requestBytes(siblingBody, targetPath));
+  await waitFile(path.join(syncDir, "orsib-a-request"), 5000);
+  await resetAndWaitClose(sockA);
+  fs.writeFileSync(path.join(syncDir, "orsib-a-reset"), "reset\n");
+  await Bun.sleep(100);
+  fs.writeFileSync(path.join(syncDir, "orsib-a-head-release"), "release\n");
+
+  await waitFile(path.join(syncDir, "orsib-b-release"), 10000);
+  const endDeadline = Date.now() + 5000;
+  while (!bEnded && !bError) {
+    if (Date.now() > endDeadline) throw new Error("timed out waiting for B completion");
+    await Bun.sleep(5);
+  }
+  if (bError) throw bError;
+  fs.writeFileSync(path.join(syncDir, "orsib-b-capture"), Buffer.concat(bChunks));
   sockB.destroy();
 }
 
@@ -521,6 +576,7 @@ async function runCancelQueuedData() {
 try {
   if (mode === "sibling") await runSibling();
   else if (mode === "openai-sibling") await runOpenAISibling();
+  else if (mode === "openai-responses-sibling") await runOpenAIResponsesSibling();
   else if (mode === "cross-lane-capacity") await runCrossLaneCapacity();
   else if (mode === "shutdown-pending") await runShutdownPending();
   else if (mode === "shutdown-data-capacity") await runShutdownDataCapacity();

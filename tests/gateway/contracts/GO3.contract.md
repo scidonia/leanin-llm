@@ -94,23 +94,30 @@ mere token presence in concatenated text, and no scenario writes to the shared `
 observer list except through its own local observer ref; the default-observer-untouched
 assertions compare global deltas against a snapshot. The relations are:
 
-1. **Unimplemented-provider targets and supported-route control (`openai-unimplemented-targets`).**
+1. **Unimplemented-provider targets and supported-route controls (`openai-unimplemented-targets`).**
    With OpenAI store and DeepSeek store `ok`, a valid `POST /openai/v1/chat/completions` with
    `requests/openai_success_chat.json` returns status `200` with body bytes equal to
    `responses/openai_success.json`, provider secret and caller bearer absent with same-run
    detector controls, DeepSeek lookup `+0`, OpenAI lookup `+1`, stub request count `+1`, and one
    upstream `POST /v1/chat/completions` with the OpenAI `Authorization`, `Content-Type:
    application/json`, `Content-Length` equal to the request fixture size and request body bytes
-   equal to the fixture. Then each of `POST /openai/v1/responses`, `POST /anthropic/v1/messages`,
+   equal to the fixture. A valid `POST /openai/v1/responses` with
+   `requests/openai_responses_finite.json` returns status `200` with body bytes equal to
+   `responses/openai_responses_finite.json`, provider secret and caller bearer absent with
+   same-run detector controls, DeepSeek lookup `+0`, OpenAI lookup `+1`, stub request count
+   `+1`, and one upstream `POST /v1/responses` with the OpenAI `Authorization`, `Content-Type:
+   application/json`, `Content-Length` equal to the request fixture size and request body bytes
+   equal to the fixture. Then each of `POST /anthropic/v1/messages`,
    `POST /azure/openai/deployments/synthetic/chat/completions`, `POST /v1/responses`,
    `POST /openai/v1/completions`, `POST /openai/v1/embeddings` and
-   `POST /openai/v1/audio/speech` with the same valid headers and body returns status `404`,
-   error code `route_not_found`, error type `invalid_request_error`, param `null`, with DeepSeek
-   lookup `+0`, OpenAI lookup `+0`, stub request count `+0` relative to each probe's snapshot;
-   no observer record is added by the refusal probes (`record_count_delta == 0` against the
-   snapshot taken after the supported-route request); response bodies contain neither secret
-   nor caller bearer (detector controls on the synthetic probe text). No Responses, Anthropic or
-   Azure route is accepted.
+   `POST /openai/v1/audio/speech` with the same valid headers and Responses body returns status
+   `404`, error code `route_not_found`, error type `invalid_request_error`, param `null`, with
+   DeepSeek lookup `+0`, OpenAI lookup `+0`, stub request count `+0` relative to each probe's
+   snapshot; no observer record is added by the refusal probes (`record_count_delta == 0`
+   against the snapshot taken after both supported controls); response bodies contain neither
+   secret nor caller bearer (detector controls on the synthetic probe text). `/openai/v1/responses`
+   is removed from the refused-target list because it is the supported control, and no
+   Anthropic or Azure route is accepted.
 1. **Deadlines (`openai-deadline`).** With `exchangeDeadlineMs := 150`, `maxInFlight := 1` and a
    local observer: (a) a finite request against stub `openai-deadline` (5s delayed head) returns
    status `504`, code `upstream_deadline_exceeded`, type `server_error`, param `null`, secret
@@ -270,12 +277,52 @@ assertions compare global deltas against a snapshot. The relations are:
    `gateway-leanin import closure check: all assertions passed`; the selected scenario run exits
    `0` and prints `PASS gateway`, with `failed_assertions=0` and `check_passed=true`.
 
-**Why.** The loopback service accepts only the supported OpenAI Chat and DeepSeek targets,
-admits OpenAI exchanges under capacity and deadline limits, owns handoff tickets and expiry,
+**Why.** The loopback service accepts only the three supported DeepSeek, OpenAI Chat and
+OpenAI Responses targets, admits OpenAI exchanges under capacity and deadline limits, owns
+handoff tickets and expiry,
 cancels upstream work cleanly on downstream early close, keeps siblings isolated when one
 requests resets, bounds shutdown while settling every admitted exchange, emits exactly one
 payload-free terminal record per dispatched exchange with the correct outcome, completion and
 delivery, and leaves refusal paths free of lookups, upstream calls and records.
+
+**Reachability and Base observation.** At base revision
+`0142b047405d63f80f97b94ac69ff15bba2c2495`, `Reachability` for the revised
+`openai-unimplemented-targets` row is `new surface`: the changed assertion accepting
+`POST /openai/v1/responses` drives an ingress boundary genuinely absent at base under any
+name. Base `LlmGatewayLeanin/Config.lean` defines only
+`chatCompletionsPath := "/deepseek/v1/chat/completions"` and
+`openAIChatCompletionsPath := "/openai/v1/chat/completions"` (no `openAIResponsesPath`); base
+`Policy.checkHead` accepts only those two exact targets and throws `.routeNotFound` for every
+other target before any body read; base `admitAndPlan` hardcodes `operation :=
+.chatCompletions`; base `tests/core/scenarios/openai_chat_check.lean` guards gateway sources
+against `openai_responses`, `openai-responses`, `openairesponses` and `/v1/responses`.
+Absence evidence observed on an isolated `git archive` copy of the base revision outside the
+repository (the base archive's own `openai-unimplemented-targets`, `openai-finite-success` and
+`openai-route` scenarios exited `0`): base `openai-unimplemented-targets` drives
+`POST /openai/v1/responses` with the base's available valid synthetic JSON body and observes
+status `404` with `error.code == "route_not_found"`, `error.type == "invalid_request_error"`,
+`error.param == null`, zero lookups, zero upstream requests and zero records, and the prior
+base scenario pinned that refusal as `openai-unimplemented-targets`. The base archive has no
+Responses fixture; because base `Policy.checkHead` refuses the target before any body read,
+the base's available valid JSON body suffices to observe absence. Detector-validity control (a
+separate role, same raw loopback response/header/body and counter detector): on the same
+isolated base archive, the base revision's own `openai-finite-success` and `openai-route`
+scenarios exited `0` and observe the byte-pinned existing supported operation
+`POST /openai/v1/chat/completions` with `requests/openai_success_chat.json` returning status
+`200` with response body bytes byte-equal to `responses/openai_success.json`, OpenAI lookup
+`+1`, DeepSeek lookup `+0`, stub request `+1` and one upstream `POST /v1/chat/completions`
+with the request fixture bytes; the same detector observes the existing operation green, so
+the base `404` on `/openai/v1/responses` is absence of the Responses boundary rather than a
+broken detector. Equivalent-exposure check: base routes no operation to `Operation.responses`
+under any name (only DeepSeek and OpenAI Chat targets; gateway error mapping has no Responses
+arm; the core guard rejects Responses route tokens), so no equivalent Responses gateway
+exposure exists. Because this is a `new surface`, no pre-fix assertion red is reconstructed or
+manufactured, no staged cut and no waiver substitute; the retained Chat and refusal assertions
+already hold at base, and the approved revised bytes are pinned and green on the final bytes.
+Deviation note: the base archive lacks a Responses fixture, so the base absence observation
+used the base's own `openai-unimplemented-targets`, `openai-finite-success` and
+`openai-route` scenarios and base source evidence rather than a raw Responses-body probe; the
+shared evidence roles are unchanged.
 
 **Scenarios and group.** `openai-unimplemented-targets`, `openai-deadline`,
 `openai-capacity`, `openai-stream-late-claim`, `openai-stream-early-close`,

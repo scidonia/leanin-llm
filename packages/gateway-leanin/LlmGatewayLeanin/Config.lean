@@ -13,9 +13,10 @@ import LlmGatewayLeanin.Delivery
 
 The immutable gateway configuration: the static ingress bearer verifier, the validated deployment
 registry, the request and exchange bounds, and the provider-selected credential lookups. The
-route constants name the DeepSeek and OpenAI Chat Completions ingress paths; each provider
-resolves its credential only from its own store (`credentialStore` for DeepSeek, defaulted
-`openAICredentialStore` for OpenAI), and a refusing or throwing store maps to a closed refusal.
+route constants name the three exact ingress paths: DeepSeek Chat Completions, OpenAI Chat
+Completions and OpenAI Responses; each provider resolves its credential only from its own store
+(`credentialStore` for DeepSeek, defaulted `openAICredentialStore` shared by OpenAI Chat and
+OpenAI Responses), and a refusing or throwing store maps to a closed refusal.
 Duplicate deployment keys are refused at construction by the core registry, before any route is
 started. The bearer secret is held in an opaque value and never projected into a `Repr`, error or
 response.
@@ -28,6 +29,9 @@ def chatCompletionsPath : String := "/deepseek/v1/chat/completions"
 
 /-- The exact ingress path of the OpenAI Chat Completions route. -/
 def openAIChatCompletionsPath : String := "/openai/v1/chat/completions"
+
+/-- The exact ingress path of the OpenAI Responses route. -/
+def openAIResponsesPath : String := "/openai/v1/responses"
 
 private structure StaticBearerImpl where
   secretBytes : ByteArray
@@ -135,8 +139,9 @@ structure GatewayConfig where
   spawn failure and admission, credential or other pre-dispatch refusal emit no record and make
   no provider call. -/
   onExchange : Delivery.ExchangeObserver := fun _ => pure ()
-  /-- The OpenAI credential lookup, consulted only at dispatch after authentication, admission,
-  deployment selection and permit reservation. Defaults to closed refusal. -/
+  /-- The OpenAI credential lookup shared by OpenAI Chat and OpenAI Responses, consulted only at
+  dispatch after authentication, admission, deployment selection and permit reservation. Defaults
+  to closed refusal. -/
   openAICredentialStore : Llm.Deployment.CredentialRef →
     IO (Except LlmClientLeanin.CredentialError Llm.OpenAI.Credential) := fun _ => pure (.error .refused)
 

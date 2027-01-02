@@ -1,0 +1,6 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_syn_gateway_noterm_1","model":"gpt-synthetic-responses","status":"in_progress"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Synthetic Responses without terminal event"}
+

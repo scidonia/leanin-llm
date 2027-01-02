@@ -1,0 +1,9 @@
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Synthetic Responses truncated observation"}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"model":"gpt-synthetic-responses","status":"in_progress","usage":{"input_tokens":12,"output_tokens":6,"total_tokens":18}}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"model":"gpt-synthetic-responses","status":"completed"}}
+
