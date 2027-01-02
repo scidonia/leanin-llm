@@ -319,6 +319,9 @@ def groupFixtureNames (spec : GroupSpec) : List String :=
     else if spec.group == "openai_responses" then
       ["stream_text_tool_deltas.sse", "stream_missing_usage.sse", "stream_usage_zeros.sse",
        "stream_failed_error.sse", "stream_incomplete.sse", "stream_no_terminal.sse"]
+    else if spec.group == "anthropic_messages" then
+      ["response_text.json", "response_tool_use.json", "response_missing_usage.json",
+       "response_error.json"]
     else [])
 
 def readGroupDescriptor (root : System.FilePath) (spec : GroupSpec) :
@@ -347,6 +350,10 @@ partial def listLeanFiles (dir : System.FilePath) (pre : String) : IO (List Stri
   go names []
 
 def expectedLlmFiles : List String := [
+  "Anthropic.lean",
+  "Anthropic/Finite.lean",
+  "Anthropic/Inspect.lean",
+  "Anthropic/Plan.lean",
   "DeepSeek.lean",
   "DeepSeek/Finite.lean",
   "DeepSeek/Inspect.lean",
@@ -863,7 +870,7 @@ def main : IO Unit := do
   | .ok _ =>
       throw <| IO.userError "refusal detector control: expected refused provider, got ok"
 
-  for providerName in ["anthropic", "azure", "other"] do
+  for providerName in ["azure", "other"] do
     let provider ← expectOk s!"provider {providerName}"
       (ProviderId.ofString providerName)
     expectRefusal s!"absent provider {providerName}"
@@ -873,6 +880,30 @@ def main : IO Unit := do
         body := "not json".toUTF8
         nativeHeaders := []
       }) .unsupportedParameter (some "provider")
+  let anthropicProvider ← expectOk "provider anthropic" (ProviderId.ofString "anthropic")
+  ensure (ProviderId.value anthropicProvider == "anthropic")
+    "anthropic provider wire name control failed"
+  expectRefusal "anthropic chatCompletions unsupported operation"
+    (Llm.Request.admit RequestLimits.default {
+      provider := anthropicProvider
+      operation := .chatCompletions
+      body := "not json".toUTF8
+      nativeHeaders := []
+    }) .unsupportedParameter (some "operation")
+  expectRefusal "anthropic responses unsupported operation"
+    (Llm.Request.admit RequestLimits.default {
+      provider := anthropicProvider
+      operation := .responses
+      body := "not json".toUTF8
+      nativeHeaders := []
+    }) .unsupportedParameter (some "operation")
+  expectRefusal "anthropic messages reaches strict JSON parsing"
+    (Llm.Request.admit RequestLimits.default {
+      provider := anthropicProvider
+      operation := .messages
+      body := "not json".toUTF8
+      nativeHeaders := []
+    }) .invalidJson none
   expectRefusal "openai messages unsupported operation"
     (Llm.Request.admit RequestLimits.default {
       provider := openaiProvider
@@ -903,27 +934,30 @@ def main : IO Unit := do
       && llmFiles.contains "DeepSeek/Observe.lean"
       && llmFiles.contains "Request.lean")
     "Llm module walker control: listed files lack existing DeepSeek or Request modules"
-  let moduleTokens := ["Anthropic", "Azure", "anthropic", "azure"]
-  ensure (moduleTokens.any (fun token => containsSubstr "Anthropic/Messages.lean" token))
-    "module-name detector control did not match Anthropic/Messages.lean"
+  let moduleTokens := ["Azure", "azure"]
+  ensure (moduleTokens.any (fun token => containsSubstr "Azure/Messages.lean" token))
+    "module-name detector control did not match Azure/Messages.lean"
   ensure (!(moduleTokens.any (fun token => containsSubstr "OpenAI/Inspect.lean" token)))
     "module-name detector control false-positive on OpenAI/Inspect.lean"
+  ensure (!(moduleTokens.any (fun token => containsSubstr "Anthropic/Inspect.lean" token)))
+    "module-name detector control false-positive on Anthropic/Inspect.lean"
   for name in llmFiles do
     for token in moduleTokens do
       ensure (!containsSubstr name token)
         s!"Llm module boundary: unexpected provider module {name}"
   let forbiddenImports := [
-    "LeanIn", "Http", "Gateway", "Otel", "Telemetry",
-    "Anthropic", "Azure", "anthropic", "azure"
+    "LeanIn", "Http", "Gateway", "Otel", "Telemetry", "Azure", "azure"
   ]
   ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Gateway" token))
     "import detector control did not match import Llm.Gateway"
   ensure (containsSubstr "import Llm.Gateway" "Gateway")
     "import detector control did not match Gateway in import Llm.Gateway"
-  ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Anthropic" token))
-    "import detector control did not match Anthropic in import Llm.Anthropic"
   ensure (forbiddenImports.any (fun token => containsSubstr "import Llm.Azure" token))
     "import detector control did not match Azure in import Llm.Azure"
+  ensure (!(forbiddenImports.any (fun token => containsSubstr "import Llm.Anthropic" token)))
+    "import detector control false-positive on import Llm.Anthropic"
+  ensure (!(forbiddenImports.any (fun token => containsSubstr "import Llm.Anthropic.Inspect" token)))
+    "import detector control false-positive on import Llm.Anthropic.Inspect"
   ensure (!(forbiddenImports.any (fun token => containsSubstr "import Llm.Limits" token)))
     "import detector control false-positive on import Llm.Limits"
   for name in llmFiles do

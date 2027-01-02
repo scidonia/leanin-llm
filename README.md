@@ -19,12 +19,13 @@ nix develop "path:$PWD" -c lake build
 
 ## Layout
 
-- `Llm.lean`, `Llm/`: the dependency-free core library: strict DeepSeek and OpenAI Chat
-  Completions request admission and deployment planning, provider-prepared upstream requests,
-  bounded SSE observation, pure finite-response classification (`Llm.DeepSeek.Finite`,
-  `Llm.OpenAI.Finite`, `Llm.OpenAI.Responses.Finite`), versioned pricing, first-wins exchange
-  lifecycle and terminal observation. The accepted provider order is DeepSeek Chat Completions
-  → OpenAI Chat Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants.
+- `Llm.lean`, `Llm/`: the dependency-free core library: strict request admission and deployment
+  planning for DeepSeek Chat Completions, OpenAI Chat Completions, OpenAI Responses and Anthropic
+  Messages, provider-prepared upstream requests, bounded SSE observation, pure finite-response
+  classification (`Llm.DeepSeek.Finite`, `Llm.OpenAI.Finite`, `Llm.OpenAI.Responses.Finite`,
+  `Llm.Anthropic.Finite`), versioned pricing, first-wins exchange lifecycle and terminal
+  observation. The accepted provider order is DeepSeek Chat Completions → OpenAI Chat
+  Completions → OpenAI Responses → Anthropic Messages → Azure hosting variants.
   DeepSeek and OpenAI Chat Completions (request admission, deployment planning, provider-prepared
   upstream requests, finite-response classification and streaming observation) are implemented
   in the pure core. OpenAI Responses request admission, deployment planning, provider-prepared
@@ -37,9 +38,29 @@ nix develop "path:$PWD" -c lake build
   index, model, status and usage are extracted (input/output/total plus cached and reasoning
   detail tokens, with missing usage distinct from known zero), and the hard pending-event and
   observation-only response limits preserve the accepted prefix and previously observed facts.
-  The direct client and the gateway support DeepSeek Chat Completions, OpenAI Chat Completions
-  and OpenAI Responses finite and streaming exchanges through operation-aware provider dispatch.
-  Anthropic Messages and Azure remain counterexample-only. The gateway serves those three
+  Anthropic Messages request admission (provider wire name `anthropic`, operation `messages`,
+  strict bounded JSON with a non-empty string `model`, non-empty `messages`, required positive
+  integer `max_tokens` and optional boolean `stream`, rejection of routing/authority override
+  and privileged mode fields, preserved native bytes, and refusal of native headers,
+  unsupported operations and unknown providers before parsing), deployment planning over the
+  validated registry (the deployment-selected `apiVersion` is required as `anthropic-version`,
+  and an optional `Deployment.betaVersion` is emitted as `anthropic-beta`), provider-prepared
+  upstream requests (`POST /v1/messages` with the ordered allowlist `Host`, `x-api-key`
+  carrying the raw credential without a `Bearer ` prefix, `anthropic-version`, optional
+  `anthropic-beta`, `Content-Type`, `Content-Length` and mode-selected `Accept`, with sealed
+  body bytes unchanged), and finite-response classification (`Llm.Anthropic.Finite`,
+  namespace `Llm.Anthropic`) are implemented in the pure core: a non-200 status yields a
+  status-only provider error; a 200 top-level `error` object yields a provider error carrying
+  only the bounded code-or-type (code preferred, type fallback, up to 256 characters, message
+  not retained) before any success-shape check; success requires a top-level `type` of
+  `"message"` and a non-empty `content` array of objects with a recognized `text` or
+  `tool_use` block; model and raw `stop_reason` are retained; usage maps `input_tokens`,
+  `output_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens` with missing
+  distinct from known zero; malformed, empty and non-object bodies classify as malformed.
+  Anthropic Messages streaming observation, direct client dispatch and gateway routes remain
+  unimplemented, and Azure remains counterexample-only. The direct client and the gateway
+  support DeepSeek Chat Completions, OpenAI Chat Completions and OpenAI Responses finite and
+  streaming exchanges through operation-aware provider dispatch. The gateway serves those three
   routes over the exact ingress targets `POST /deepseek/v1/chat/completions`,
   `POST /openai/v1/chat/completions` and `POST /openai/v1/responses`: the shared SSE framing
   preserves named `event:` names without applying DeepSeek `[DONE]` or final-usage assumptions
@@ -52,8 +73,13 @@ nix develop "path:$PWD" -c lake build
   `stream_failed_error.sse`, `stream_incomplete.sse` and `stream_no_terminal.sse`. It is used
   for pure-core Responses admission and planning, and its streams are exercised by
   `tests/core/scenarios/openai_responses_stream_check.lean` and pinned by contracts `C19a` and
-  `C19b`, while the shared scanner remains the counterexample framing for named events versus
-  DeepSeek and OpenAI Chat `[DONE]` assumptions.
+  `C19b`; the `anthropic_messages/` group holds `request.json`, `options.txt`,
+  `stream_named_events.sse` and the four finite response fixtures `response_text.json`,
+  `response_tool_use.json`, `response_missing_usage.json` and `response_error.json`, is
+  exercised by `tests/core/scenarios/anthropic_messages_check.lean` and pinned by contracts
+  `C20a`, `C20b` and `C20c` (`tests/core/contracts/c20.contract.md`), while the shared scanner
+  remains the counterexample framing for named events versus DeepSeek and OpenAI Chat `[DONE]`
+  assumptions.
 - `packages/client-leanin/`: the direct LeanIn client package (`LlmClientLeanin.Client`), pinned to
   LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`. The direct client dispatches DeepSeek Chat
   Completions, OpenAI Chat Completions and OpenAI Responses finite and streaming exchanges

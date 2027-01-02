@@ -261,10 +261,13 @@ def main : IO Unit := do
       expectRefusal "refusal detector control" otherRes .unsupportedParameter (some "provider")
   | .ok _ =>
       throw <| IO.userError "refusal detector control: expected refused provider, got ok"
-  for providerName in ["anthropic", "azure", "other"] do
+  for providerName in ["azure", "other"] do
     let res ← admitString providerName .chatCompletions "not json"
     expectRefusal s!"unsupported provider {providerName}" res
       .unsupportedParameter (some "provider")
+  let anthropicRes ← admitString "anthropic" .chatCompletions "not json"
+  expectRefusal "anthropic chatCompletions unsupported operation" anthropicRes
+    .unsupportedParameter (some "operation")
   let messagesRes ← admitString "openai" .messages "not json"
   expectRefusal "openai messages unsupported operation" messagesRes
     .unsupportedParameter (some "operation")

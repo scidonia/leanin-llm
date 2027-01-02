@@ -1,0 +1,1 @@
+{"id":"msg-syn-text","type":"message","role":"assistant","model":"claude-syn-messages","content":[{"type":"text","text":"synthetic response text"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":7}}
