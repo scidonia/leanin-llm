@@ -2,9 +2,9 @@ import Lake
 open System Lake DSL
 
 /-!
-The `gateway-leanin` package: a loopback HTTP/1.1 gateway for native DeepSeek and OpenAI Chat
-Completions requests over the pinned LeanIn `v0.37.0` and `http-server-leanin` `v0.37.0` server
-packages.
+The `gateway-leanin` package: a loopback HTTP/1.1 gateway for native DeepSeek Chat Completions,
+OpenAI Chat Completions and OpenAI Responses requests over the pinned LeanIn `v0.37.0` and
+`http-server-leanin` `v0.37.0` server packages.
 
 The library `LlmGatewayLeanin` is the default target and depends on the repository's root `Llm`
 core, the direct `client-leanin` package, LeanIn `v0.37.0`, and the pinned `http-server-leanin`
@@ -14,7 +14,7 @@ from `transport-leanin`. Check executables are non-default targets built by name
 
 package «gateway-leanin» where
   version := v!"0.1.0"
-  description := "A loopback HTTP/1.1 gateway for native DeepSeek and OpenAI Chat Completions requests."
+  description := "A loopback HTTP/1.1 gateway for native DeepSeek Chat Completions, OpenAI Chat Completions and OpenAI Responses requests."
   keywords := #["llm", "inference", "deepseek", "openai", "gateway", "leanin", "lean4"]
   license := "Apache-2.0"
   fixedToolchain := true

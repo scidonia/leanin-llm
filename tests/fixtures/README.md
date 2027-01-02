@@ -49,9 +49,10 @@ They are not captured exchanges or records from a live provider.
   fixtures) is used for that pure-core Responses admission, planning and streaming observation
   surface, while its named-event stream remains a shared-scanner counterexample for named
   events versus DeepSeek and OpenAI Chat `[DONE]` assumptions.
-  Anthropic Messages and Azure remain counterexample-only, and no Responses client or gateway
-  route is implemented; no provider route or protocol is implemented
-  beyond those pure-core surfaces. The counterexample conventions are
+  Anthropic Messages and Azure remain counterexample-only. The direct client supports OpenAI
+  Responses finite and streaming exchanges, and the gateway serves OpenAI Responses over
+  `POST /openai/v1/responses`; no Anthropic Messages or Azure route is implemented. The
+  counterexample conventions are
   named SSE events with no unnamed data event, streams without `[DONE]`, completion in named
   terminal events, usage in first/last/intermediate frames, and provider-specific options or
   deployment/query selection outside the JSON body (`options.txt` carries provider, path,

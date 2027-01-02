@@ -1,0 +1,6 @@
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Synthetic Responses incomplete"}
+
+event: response.incomplete
+data: {"type":"response.incomplete","response":{"model":"gpt-synthetic-responses","status":"incomplete","usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}
+

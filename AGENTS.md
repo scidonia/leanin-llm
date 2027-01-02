@@ -41,9 +41,11 @@
   (`Llm.OpenAI.Responses.Finite`) and streaming observation
   (`Llm.OpenAI.Responses.Observe`), looking up each provider's credential once from its
   provider-selected store (the OpenAI store for both OpenAI Chat and Responses); Anthropic
-  Messages and Azure remain counterexample-only. The gateway serves DeepSeek and OpenAI Chat
-  Completions while adding no OpenAI Responses or other provider route. It imports no LeanIn,
-  HTTP transport, server or telemetry package.
+  Messages and Azure remain counterexample-only. The gateway serves DeepSeek Chat Completions,
+  OpenAI Chat Completions and OpenAI Responses over the exact ingress targets
+  `POST /deepseek/v1/chat/completions`, `POST /openai/v1/chat/completions` and
+  `POST /openai/v1/responses` while adding no Anthropic Messages or Azure route. It imports no
+  LeanIn, HTTP transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/client-leanin` is the direct LeanIn client package
   (`LlmClientLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`; it dispatches
@@ -60,20 +62,26 @@
   through the same shared exchange machinery. `packages/gateway-leanin` is the loopback
   HTTP/1.1 gateway package (`LlmGatewayLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean`
   `v0.37.0` `http-server-leanin` with no OpenTelemetry requirement. It serves finite and
-  streaming (`"stream": true`, native SSE over server-owned chunked framing) DeepSeek and OpenAI
-  Chat Completions requests over the exact ingress targets
-  `POST /deepseek/v1/chat/completions` and `POST /openai/v1/chat/completions`: exact-target
-  provider dispatch selects the provider, static bearer authentication precedes any body byte,
-  allowlisted ingress headers and media type, bounded native body, provider-dispatched core
-  admission and one explicit deployment whose requested and upstream models match apply to both,
-  each provider resolves its credential from its own store (`GatewayConfig.credentialStore` for
-  DeepSeek, defaulted `openAICredentialStore` for OpenAI, with missing/refused/throwing lookups
-  returning `provider_credential_failed`) with no cross-store lookup, and one direct-client
-  exchange is performed per admitted request with per-exchange handoff ownership and a
-  payload-free observer for streaming exchanges and dispatched finite exchange attempts (finite
-  delivery `responseUnconfirmed`). Both providers share the limits, headers, error envelopes,
-  handoff, terminal records and instrumentation, and no other provider route is accepted
-  (`route_not_found` with no credential lookup or provider call); the root core and
+  streaming (`"stream": true`, native SSE over server-owned chunked framing) DeepSeek Chat
+  Completions, OpenAI Chat Completions and OpenAI Responses requests over the exact ingress
+  targets `POST /deepseek/v1/chat/completions`, `POST /openai/v1/chat/completions` and
+  `POST /openai/v1/responses`: exact-target provider and operation dispatch selects the provider
+  and operation, static bearer authentication precedes any body byte, allowlisted ingress
+  headers and media type, bounded native body, provider-dispatched core admission and one
+  explicit deployment keyed by `(provider, operation, requestedModel)` whose requested and
+  upstream models match apply to all three, each provider resolves its credential from its own
+  store (`GatewayConfig.credentialStore` for DeepSeek, defaulted `openAICredentialStore` shared
+  by OpenAI Chat and OpenAI Responses, with missing/refused/throwing lookups returning
+  `provider_credential_failed`) with no cross-store lookup, and one direct-client exchange is
+  performed per admitted request with per-exchange handoff ownership and a payload-free observer
+  for streaming exchanges and dispatched finite exchange attempts (finite delivery
+  `responseUnconfirmed`). Both providers share the limits, headers, error envelopes, handoff,
+  terminal records and instrumentation; non-200 provider errors are classified by operation,
+  with OpenAI Responses finite bodies parsed through
+  `Llm.OpenAI.Responses.parseFiniteSnapshot` and bounded `Llm.OpenAI.errorCodeOrType`. No
+  Anthropic Messages or Azure route is accepted: every other target, including bare
+  `/v1/responses`, query or trailing-slash variants, and Anthropic or Azure paths, is refused
+  with `route_not_found` with no credential lookup or provider call; the root core and
   `packages/client-leanin` keep no HTTP-server or gateway dependency.
 - `tests/`: executed behavior checks, kept outside the default library target. `tests/client`
   holds the direct-client checks driven by `tests/client/run.sh` against the scripted Bun
@@ -115,13 +123,29 @@
   record scenarios `openai-unimplemented-targets`, `openai-deadline`, `openai-capacity`,
   `openai-handoff`, `openai-stream-late-claim`, `openai-stream-early-close`,
   `openai-stream-sibling`, `openai-shutdown`, `openai-shutdown-incomplete`,
-  `openai-finite-records` and `openai-stream-records`; `closure` runs only the closure check).
+  `openai-finite-records` and `openai-stream-records`; `openai-responses` selects all
+  forty-two OpenAI Responses scenarios combining the 23 admission and finite dispatch scenarios,
+  the nine streaming scenarios and the ten runtime scenarios; `openai-responses-streaming`
+  selects the nine OpenAI Responses streaming scenarios `openai-responses-stream-parity`,
+  `openai-responses-stream-tool-usage`, `openai-responses-stream-error`,
+  `openai-responses-stream-failed`, `openai-responses-stream-incomplete`,
+  `openai-responses-stream-no-completion`, `openai-responses-stream-pending-limit`,
+  `openai-responses-stream-observation-truncated` and
+  `openai-responses-stream-precommit-errors`; `openai-responses-runtime` selects the ten OpenAI
+  Responses deadline, capacity, handoff, early-close, sibling, shutdown and record scenarios
+  `openai-responses-deadline`, `openai-responses-capacity`, `openai-responses-handoff`,
+  `openai-responses-stream-late-claim`, `openai-responses-stream-early-close`,
+  `openai-responses-stream-sibling`, `openai-responses-shutdown`,
+  `openai-responses-shutdown-incomplete`, `openai-responses-finite-records` and
+  `openai-responses-stream-records`; `closure` runs only the closure check).
   Pinned gateway behavior contracts live under `tests/gateway/contracts/`, including
-  `gateway-runtime.contract.md`, `gateway-shutdown.contract.md`, and the OpenAI contracts `GO1`,
-  `GO2` and `GO3`. The core guard in `tests/core/scenarios/openai_chat_check.lean` scans gateway
-  library sources (`LlmGatewayLeanin.lean` and `LlmGatewayLeanin/**/*.lean`, excluding `check/`
-  and `lakefile.lean`) for the case-insensitive still-unimplemented-provider tokens
-  `openai_responses`, `openai-responses`, `openairesponses`, `/v1/responses`, `anthropic` and
+  `gateway-runtime.contract.md`, `gateway-shutdown.contract.md`, the OpenAI contracts `GO1`,
+  `GO2` and `GO3` (with its revised `openai-unimplemented-targets` row accepting
+  `/openai/v1/responses` while refusing the remaining unimplemented targets), and the OpenAI
+  Responses contracts `GO4`, `GO5` and `GO6`. The core guard in
+  `tests/core/scenarios/openai_chat_check.lean` scans gateway library sources
+  (`LlmGatewayLeanin.lean` and `LlmGatewayLeanin/**/*.lean`, excluding `check/` and
+  `lakefile.lean`) for the case-insensitive still-unimplemented-provider tokens `anthropic` and
   `azure`.
 - Gateway runtime bounds and shutdown semantics:
   - The runner owns one dedicated upstream carrier executor (`LeanIn.Runtime.Executor 256` with
@@ -212,8 +236,8 @@
   Completions and OpenAI Responses request admission, deployment planning, finite-response
   classification and streaming observation (`Llm.OpenAI.Responses.Observe`), while Anthropic
   Messages and Azure remain counterexample-only; the direct client supports OpenAI Responses
-  exchanges through that pure-core surface, and the gateway adds no Responses route. The
-  `openai_responses/` group
+  exchanges through that pure-core surface, and the gateway serves OpenAI Responses requests
+  over `POST /openai/v1/responses`. The `openai_responses/` group
   (`request.json`, `options.txt`, `stream_named_events.sse` plus the six streaming observation
   fixtures) is used for pure-core Responses admission and planning, while its named-event
   stream remains a shared-scanner counterexample for named events versus DeepSeek and OpenAI
@@ -256,8 +280,25 @@
   `openai_provider_error_bad_code.json` and `openai_provider_error_long_code.json`, and SSE
   responses `openai_stream_success.sse`, `openai_stream_tool_usage.sse`,
   `openai_stream_no_completion.sse`, `openai_stream_limit_pending.sse` and
-  `openai_stream_hold.sse`, using synthetic bearer/provider credentials, model names and payloads.
-  Runtime TLS certificates and
+  `openai_stream_hold.sse`, and synthetic OpenAI Responses request and response data with
+  synthetic model `gpt-synthetic-responses` and credential `sk-synthetic-gateway-openai-key`:
+  request bodies `openai_responses_finite.json`, `openai_responses_unknown.json`,
+  `openai_responses_rewrite.json`, `openai_responses_routing_override.json`,
+  `openai_responses_privileged_mode.json`, `openai_responses_invalid_input.json`,
+  `openai_responses_stream.json`, `openai_responses_stream_unknown.json` and
+  `openai_responses_stream_sibling.json`, finite responses `openai_responses_finite.json`,
+  `openai_responses_finite_no_usage.json`, `openai_responses_finite_tool_call.json`,
+  `openai_responses_provider_error.json`, `openai_responses_provider_error_type_only.json`,
+  `openai_responses_provider_error_bad_code.json`,
+  `openai_responses_provider_error_long_code.json` and `openai_responses_malformed.json`, and
+  SSE responses `openai_responses_stream_success.sse`,
+  `openai_responses_stream_tool_usage.sse`, `openai_responses_stream_error.sse`,
+  `openai_responses_stream_failed.sse`, `openai_responses_stream_incomplete.sse`,
+  `openai_responses_stream_no_terminal.sse`,
+  `openai_responses_stream_limit_pending.sse`,
+  `openai_responses_stream_observation_limit.sse` and
+  `openai_responses_stream_hold.sse`, using synthetic bearer/provider credentials, model names
+  and payloads. Runtime TLS certificates and
   upstream-stub state (scenario selector, sync gates, request records) are created in a
   temporary directory outside the repository and removed on exit; never commit generated
   certificates, stub state or real provider responses.

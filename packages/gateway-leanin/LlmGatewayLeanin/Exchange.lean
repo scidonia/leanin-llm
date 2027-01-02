@@ -19,8 +19,9 @@ import LlmGatewayLeanin.Handoff
 The bounded exchange runner over the direct LeanIn client. It owns one dedicated carrier
 executor, a bounded FIFO permit pool (`maxInFlight`), one `LlmClientLeanin.Client` built from the
 immutable deployment registry, gateway request limits and the provider-selected DeepSeek and
-OpenAI credential lookups, and the per-exchange handoff owner. A permit is reserved before a job
-is submitted; a full or stopped runner refuses before any credential lookup or provider call.
+OpenAI credential lookups (the OpenAI store serves both OpenAI Chat and OpenAI Responses), and
+the per-exchange handoff owner. A permit is reserved before a job is submitted; a full or stopped
+runner refuses before any credential lookup or provider call.
 
 The finite path opens exactly one client exchange under the absolute exchange deadline, awaits its
 head, drains the bounded body and reads its single terminal observation, then publishes its single
@@ -41,9 +42,12 @@ exposed separately on the record's `observation`. Exchange failures map to the c
 gateway rows: credential-store failures to `provider_credential_failed`, deadlines to
 `upstream_deadline_exceeded`, and every other failure to `upstream_failed`. A finite provider error
 at a safe 4xx/5xx status other than 401/403 preserves only that status and a bounded safe
-provider code-or-type extracted through the planned or observed provider's classification,
-upstream 401/403 map to the gateway-side `upstream_credential_failed` row, and every other
-non-success finite outcome stays `upstream_failed`.
+provider code-or-type extracted through the operation-aware classification selected by the
+planned or observed provider and operation: `Llm.DeepSeek.parseFiniteSnapshot` /
+`Llm.OpenAI.parseFiniteSnapshot` for Chat Completions and
+`Llm.OpenAI.Responses.parseFiniteSnapshot` with `Llm.OpenAI.errorCodeOrType` for OpenAI
+Responses; upstream 401/403 map to the gateway-side `upstream_credential_failed` row, and every
+other non-success finite outcome stays `upstream_failed`.
 -/
 
 namespace LlmGatewayLeanin
@@ -61,27 +65,34 @@ def isSafeProviderStatus (status : Nat) : Bool :=
   (400 ≤ status && status < 600) && status != 401 && status != 403
 
 /-- Extract the bounded provider error code-or-type from a non-200 finite response body,
-dispatching on the planned or observed provider. Unknown providers yield `none`. -/
-def providerErrorCodeOrType (provider : Llm.Deployment.ProviderId) (body : ByteArray) :
-    Option String :=
-  match provider.value with
-  | "deepseek" =>
+dispatching on the planned or observed provider and operation. Unknown combinations yield
+`none`. -/
+def providerErrorCodeOrType (provider : Llm.Deployment.ProviderId)
+    (operation : Llm.Deployment.Operation) (body : ByteArray) : Option String :=
+  match provider.value, operation with
+  | "deepseek", .chatCompletions =>
       match Llm.DeepSeek.parseFiniteSnapshot body with
       | .ok snapshot =>
           Llm.DeepSeek.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
       | .error _ => none
-  | "openai" =>
+  | "openai", .chatCompletions =>
       match Llm.OpenAI.parseFiniteSnapshot body with
       | .ok snapshot =>
           Llm.OpenAI.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
       | .error _ => none
-  | _ => none
+  | "openai", .responses =>
+      match Llm.OpenAI.Responses.parseFiniteSnapshot body with
+      | .ok snapshot =>
+          Llm.OpenAI.errorCodeOrType snapshot.errorEventCode snapshot.errorEventType
+      | .error _ => none
+  | _, _ => none
 
 private def providerCode? (finite : LlmClientLeanin.FiniteResult) : Option String :=
   match finite.observation.outcome with
   | .providerError _ (some code) => some code
   | .providerError (some _) none =>
-      providerErrorCodeOrType finite.observation.provider finite.body
+      providerErrorCodeOrType finite.observation.provider finite.observation.operation
+        finite.body
   | _ => none
 
 /-- Map a finite client result to either the success to relay or a closed sanitised gateway

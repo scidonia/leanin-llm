@@ -116,10 +116,6 @@ def lowercaseAscii (s : String) : String :=
     if 65 ≤ n && n ≤ 90 then Char.ofNat (n + 32) else c))
 
 def guardedProviderTokens : List String := [
-  "openai_responses",
-  "openai-responses",
-  "openairesponses",
-  "/v1/responses",
   "anthropic",
   "azure"
 ]
@@ -322,24 +318,28 @@ def main : IO Unit := do
     (Llm.OpenAI.buildUpstreamRequest deepseekPlan openaiCredential)
     .unsupportedParameter (some "provider")
 
-  -- 5. The gateway library sources carry only DeepSeek and OpenAI Chat Completions; the
-  -- still-unimplemented providers are guarded in `LlmGatewayLeanin.lean` and
-  -- `LlmGatewayLeanin/**/*.lean` (excluding `check/` and `lakefile.lean`).
-  ensure (containsGuardedProviderToken "Provider OpenAi_Responses Route")
-    "package route detector control: did not match openai_responses"
-  ensure (containsGuardedProviderToken "provider-openai-responses-route")
-    "package route detector control: did not match openai-responses"
-  ensure (containsGuardedProviderToken "OpenAiResponses route")
-    "package route detector control: did not match openairesponses"
-  ensure (containsGuardedProviderToken "POST /v1/responses HTTP/1.1")
-    "package route detector control: did not match /v1/responses"
+  -- 5. The gateway library sources guard the still-unimplemented Anthropic and Azure provider
+  -- tokens in `LlmGatewayLeanin.lean` and `LlmGatewayLeanin/**/*.lean` (excluding `check/` and
+  -- `lakefile.lean`).
   ensure (containsGuardedProviderToken "Anthropic route")
     "package route detector control: did not match anthropic"
   ensure (containsGuardedProviderToken "Azure route")
     "package route detector control: did not match azure"
+  ensure (guardedProviderTokens == ["anthropic", "azure"])
+    "package route detector token list: expected only anthropic and azure"
   ensure (guardedProviderTokens.all fun token =>
       containsGuardedProviderToken s!"synthetic prefix {token} suffix")
     "package route detector positive controls: every guarded token must match"
+  ensure (!containsGuardedProviderToken "POST /openai/v1/responses")
+    "package route detector negative control: OpenAI Responses ingress path must pass"
+  ensure (!containsGuardedProviderToken "POST /v1/responses")
+    "package route detector negative control: bare responses target must pass"
+  ensure (!containsGuardedProviderToken "Provider OpenAi_Responses Route")
+    "package route detector negative control: openai_responses must pass"
+  ensure (!containsGuardedProviderToken "provider-openai-responses-route")
+    "package route detector negative control: openai-responses must pass"
+  ensure (!containsGuardedProviderToken "OpenAiResponses route")
+    "package route detector negative control: openairesponses must pass"
   ensure (!containsGuardedProviderToken "POST /openai/v1/chat/completions")
     "package route detector negative control: OpenAI Chat ingress path must pass"
   ensure (!containsGuardedProviderToken "POST /deepseek/v1/chat/completions")
