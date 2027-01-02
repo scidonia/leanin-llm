@@ -1,0 +1,4 @@
+data: {"id":"chatcmpl-syn-openai-no-done","object":"chat.completion.chunk","created":1700000204,"model":"gpt-synthetic-gateway","choices":[{"index":0,"delta":{"role":"assistant","content":"synthetic openai without completion marker"}}]}
+
+data: {"id":"chatcmpl-syn-openai-no-done","object":"chat.completion.chunk","created":1700000204,"model":"gpt-synthetic-gateway","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
+

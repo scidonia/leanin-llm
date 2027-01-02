@@ -1,0 +1,1 @@
+{"model":"gpt-synthetic-gateway","stream":true,"messages":[{"role":"user","content":"Synthetic OpenAI gateway stream request."}],"temperature":0.25}

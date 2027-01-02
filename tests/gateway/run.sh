@@ -45,10 +45,12 @@
 # openai-upstream-status-503, openai-upstream-status-429-retry,
 # openai-upstream-status-503-retry-date, openai-upstream-status-429-retry-invalid,
 # openai-upstream-status-429-retry-oversized, openai-upstream-status-500-retry,
-# openai-upstream-malformed,
+# openai-upstream-malformed, openai-stream-parity, openai-stream-tool-usage,
+# openai-stream-no-completion, openai-stream-pending-limit,
+# openai-stream-observation-truncated, openai-stream-precommit-errors,
 # or the groups
 # route, auth, admission, deployment, forwarding, headers, upstream-errors, credential,
-# expect, body-deadline, streaming, runtime, finite, openai, all);
+# expect, body-deadline, streaming, runtime, finite, openai, openai-streaming, all);
 # `closure` selects only the closure check.
 set -euo pipefail
 export LC_ALL=C
