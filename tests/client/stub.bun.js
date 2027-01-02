@@ -34,6 +34,22 @@ const openaiFiniteResponse =
   fs.readFileSync(path.join(fixturesDir, "openai", "responses", "finite.json"));
 const openaiStreamResponse =
   fs.readFileSync(path.join(fixturesDir, "openai", "responses", "stream_usage.sse"));
+const openaiFiniteNoUsageResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "finite_no_usage.json"));
+const openaiFiniteToolCallResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "finite_tool_call.json"));
+const openaiFiniteErrorObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "finite_error_object.json"));
+const openaiFiniteEmptyObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "finite_empty_object.json"));
+const openaiFiniteInvalidResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "finite_invalid.json"));
+const openaiErrorResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "error.json"));
+const openaiStreamToolUsageResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "stream_tool_usage.sse"));
+const openaiStreamErrorResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai", "responses", "stream_error.sse"));
 
 const pendingLimit = 160;
 const streamUsageEvent =
@@ -186,16 +202,16 @@ async function waitForSync(syncDir, name, attempts = 1000) {
   return false;
 }
 
-function sendHeadAndChunk(socket) {
+function sendHeadAndChunk(socket, response = streamResponse) {
   const head =
     "HTTP/1.1 200 OK\r\n" +
     "Content-Type: text/event-stream\r\n" +
     "Transfer-Encoding: chunked\r\n" +
     "Connection: close\r\n\r\n";
   writeSocket(socket, head);
-  const lineEnd = streamResponse.indexOf("\n\n");
-  const firstEnd = lineEnd >= 0 ? lineEnd + 2 : streamResponse.length;
-  writeSocket(socket, chunkFrame(streamResponse.subarray(0, firstEnd)));
+  const lineEnd = response.indexOf("\n\n");
+  const firstEnd = lineEnd >= 0 ? lineEnd + 2 : response.length;
+  writeSocket(socket, chunkFrame(response.subarray(0, firstEnd)));
   state.head_sent = true;
   writeReports();
 }
@@ -255,6 +271,56 @@ function handleRequest(socket, request) {
   }
   if (scenario === "openai-stream") {
     sendStream(socket, openaiStreamResponse).catch(() => socket.destroy());
+    return;
+  }
+  const openaiFiniteResponses = {
+    "openai-finite-no-usage": [200, openaiFiniteNoUsageResponse],
+    "openai-finite-tool-call-no-text": [200, openaiFiniteToolCallResponse],
+    "openai-finite-error-object": [200, openaiFiniteErrorObjectResponse],
+    "openai-finite-malformed-empty": [200, openaiFiniteEmptyObjectResponse],
+    "openai-finite-malformed-invalid": [200, openaiFiniteInvalidResponse],
+    "openai-finite-non-200-error": [503, openaiFiniteErrorObjectResponse],
+  };
+  if (scenario in openaiFiniteResponses) {
+    const [status, body] = openaiFiniteResponses[scenario];
+    sendSimple(socket, status, "application/json", body);
+    return;
+  }
+  if (scenario === "openai-stream-tool-usage") {
+    sendStream(socket, openaiStreamToolUsageResponse).catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "openai-stream-error") {
+    sendStream(socket, openaiStreamErrorResponse).catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "openai-tls-unknown-ca" || scenario === "openai-tls-wrong-host") {
+    return;
+  }
+  if (scenario === "openai-cancel-opening") {
+    return;
+  }
+  if (scenario === "openai-deadline-race") {
+    if (number === 1) return;
+    sendSimple(socket, 200, "application/json", openaiFiniteResponse);
+    return;
+  }
+  if (scenario === "openai-one-post") {
+    if (number === 1) {
+      sendSimple(socket, 503, "application/json", openaiErrorResponse);
+    } else {
+      const location = `http://127.0.0.1:${state.port}/redirected`;
+      sendResponse(socket, 302, [["Location", location]], "application/json",
+        openaiErrorResponse);
+    }
+    return;
+  }
+  if (
+    scenario === "openai-cancel-pending-head" ||
+    scenario === "openai-early-scope-exit" ||
+    scenario === "openai-cleanup-once"
+  ) {
+    sendHeadAndChunk(socket, openaiStreamResponse);
     return;
   }
   if (scenario === "stream-pair") {

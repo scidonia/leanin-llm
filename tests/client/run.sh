@@ -5,7 +5,15 @@
 #   nix develop "path:$PWD" -c bash tests/client/run.sh [scenario ...]
 #
 # With no arguments it runs every scenario plus the compiler-resolved import closure check.
-# Scenarios: openai-finite, openai-stream, finite, finite-no-usage,
+# Scenarios: openai-finite, openai-stream, openai-finite-no-usage,
+# openai-finite-tool-call-no-text, openai-finite-error-object,
+# openai-finite-malformed-empty, openai-finite-malformed-invalid,
+# openai-finite-non-200-error, openai-stream-tool-usage, openai-stream-error,
+# openai-tls-unknown-ca, openai-tls-wrong-host, openai-cancel-opening,
+# openai-cancel-pending-head, openai-early-scope-exit, openai-deadline-race,
+# openai-one-post, openai-cleanup-once, openai-credential-refusal,
+# openai-refused-admission, openai-planning-refusal, unknown-provider-refusal,
+# finite, finite-no-usage,
 # finite-tool-call-no-text, finite-error-object,
 # finite-malformed-empty, finite-malformed-invalid, finite-non-200-error,
 # stream-pending-limit-exact-plus-one, stream-pending-limit-crossing-chunk,
@@ -41,7 +49,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-all_scenarios=(openai-finite openai-stream finite finite-no-usage finite-tool-call-no-text
+all_scenarios=(openai-finite openai-stream openai-finite-no-usage
+  openai-finite-tool-call-no-text openai-finite-error-object
+  openai-finite-malformed-empty openai-finite-malformed-invalid openai-finite-non-200-error
+  openai-stream-tool-usage openai-stream-error openai-tls-unknown-ca openai-tls-wrong-host
+  openai-cancel-opening openai-cancel-pending-head openai-early-scope-exit
+  openai-deadline-race openai-one-post openai-cleanup-once openai-credential-refusal
+  openai-refused-admission openai-planning-refusal unknown-provider-refusal
+  finite finite-no-usage finite-tool-call-no-text
   finite-error-object
   finite-malformed-empty finite-malformed-invalid finite-non-200-error
   stream-pending-limit-exact-plus-one stream-pending-limit-crossing-chunk
@@ -59,7 +74,14 @@ needs_check=no
 needs_closure=no
 for scenario in "${scenarios[@]}"; do
   case "$scenario" in
-    openai-finite|openai-stream|finite|finite-no-usage|finite-tool-call-no-text|\
+    openai-finite|openai-stream|openai-finite-no-usage|openai-finite-tool-call-no-text|\
+      openai-finite-error-object|openai-finite-malformed-empty|\
+      openai-finite-malformed-invalid|openai-finite-non-200-error|\
+      openai-stream-tool-usage|openai-stream-error|openai-tls-unknown-ca|\
+      openai-tls-wrong-host|openai-cancel-opening|openai-cancel-pending-head|\
+      openai-early-scope-exit|openai-deadline-race|openai-one-post|openai-cleanup-once|\
+      openai-credential-refusal|openai-refused-admission|openai-planning-refusal|\
+      unknown-provider-refusal|finite|finite-no-usage|finite-tool-call-no-text|\
       finite-error-object|\
       finite-malformed-empty|finite-malformed-invalid|finite-non-200-error|\
       stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
@@ -231,8 +253,8 @@ run_scenario() {
 
   local cert_name="leaf"
   case "$scenario" in
-    tls-unknown-ca) cert_name="unknown-leaf" ;;
-    tls-wrong-host) cert_name="wrong" ;;
+    tls-unknown-ca|openai-tls-unknown-ca) cert_name="unknown-leaf" ;;
+    tls-wrong-host|openai-tls-wrong-host) cert_name="wrong" ;;
   esac
 
   bun "$client_dir/stub.bun.js" \
@@ -264,8 +286,11 @@ run_scenario() {
   fi
 
   case "$scenario" in
-    tls-unknown-ca|tls-wrong-host)
+    tls-unknown-ca|tls-wrong-host|openai-tls-unknown-ca|openai-tls-wrong-host)
       wait_stub "$sync" tls_handshake_failures 1 ;;
+    openai-cancel-opening|openai-cancel-pending-head|openai-early-scope-exit|\
+      openai-deadline-race|openai-cleanup-once)
+      wait_stub "$sync" peer_closed true ;;
     cancel-opening|cancel-pending-head|early-scope-exit|deadline-race|cleanup-once|finite-limit|\
       stream-pending-limit-exact-plus-one|stream-pending-limit-crossing-chunk|\
       stream-observation-pending-limit|stream-observation-cap)
@@ -342,6 +367,428 @@ run_scenario() {
       check_eq "$report" "tls_handshake_failures" "0"
       check_openai_request "$report" "$sync" "$port" 1 "text/event-stream" \
         "$fixtures_dir/openai/requests/stream.json"
+      ;;
+    openai-finite-no-usage|openai-finite-tool-call-no-text)
+      local fixture_name="finite_no_usage.json"
+      local observed_model="gpt-synthetic-chat"
+      if [[ "$scenario" == "openai-finite-tool-call-no-text" ]]; then
+        fixture_name="finite_tool_call.json"
+      fi
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" "success"
+      check_eq "$report" "usage_availability" "unknown"
+      check_eq "$report" "usage_input" "missing"
+      check_eq "$report" "usage_output" "missing"
+      check_eq "$report" "usage_total" "missing"
+      check_eq "$report" "usage_cache_read" "missing"
+      check_eq "$report" "usage_reasoning" "missing"
+      check_eq "$report" "observed_model" "$observed_model"
+      check_eq "$report" "sse_events" "0"
+      check_eq "$report" "trailing_usage" "false"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/$fixture_name")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      ;;
+    openai-finite-error-object)
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" \
+        "providerError:none:synthetic_openai_finite_error"
+      check_eq "$report" "usage_availability" "unknown"
+      check_eq "$report" "usage_input" "missing"
+      check_eq "$report" "usage_output" "missing"
+      check_eq "$report" "usage_total" "missing"
+      check_eq "$report" "usage_cache_read" "missing"
+      check_eq "$report" "usage_reasoning" "missing"
+      check_eq "$report" "observed_model" "none"
+      check_eq "$report" "sse_events" "0"
+      check_eq "$report" "trailing_usage" "false"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/finite_error_object.json")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_provider_message_absent" "true"
+      check_eq "$report" "control_provider_message_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      ;;
+    openai-finite-malformed-empty|openai-finite-malformed-invalid)
+      local fixture_name="finite_empty_object.json"
+      if [[ "$scenario" == "openai-finite-malformed-invalid" ]]; then
+        fixture_name="finite_invalid.json"
+      fi
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" "malformedStream"
+      check_eq "$report" "usage_availability" "unknown"
+      check_eq "$report" "usage_input" "missing"
+      check_eq "$report" "usage_output" "missing"
+      check_eq "$report" "usage_total" "missing"
+      check_eq "$report" "usage_cache_read" "missing"
+      check_eq "$report" "usage_reasoning" "missing"
+      check_eq "$report" "observed_model" "none"
+      check_eq "$report" "sse_events" "0"
+      check_eq "$report" "trailing_usage" "false"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/$fixture_name")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      ;;
+    openai-finite-non-200-error)
+      check_eq "$report" "head_status" "503"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" "providerError:503"
+      check_eq "$report" "usage_availability" "unknown"
+      check_eq "$report" "usage_input" "missing"
+      check_eq "$report" "usage_output" "missing"
+      check_eq "$report" "usage_total" "missing"
+      check_eq "$report" "usage_cache_read" "missing"
+      check_eq "$report" "usage_reasoning" "missing"
+      check_eq "$report" "observed_model" "none"
+      check_eq "$report" "sse_events" "0"
+      check_eq "$report" "trailing_usage" "false"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/finite_error_object.json")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_provider_message_absent" "true"
+      check_eq "$report" "control_provider_message_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      ;;
+    openai-stream-tool-usage)
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" "success"
+      check_eq "$report" "usage_availability" "complete"
+      check_eq "$report" "usage_input" "14"
+      check_eq "$report" "usage_output" "8"
+      check_eq "$report" "usage_total" "22"
+      check_eq "$report" "usage_cache_read" "missing"
+      check_eq "$report" "usage_reasoning" "missing"
+      check_eq "$report" "observed_model" "gpt-synthetic-chat"
+      check_eq "$report" "sse_events" "4"
+      check_eq "$report" "trailing_usage" "true"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/stream_tool_usage.sse")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_openai_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/openai/requests/stream.json"
+      ;;
+    openai-stream-error)
+      check_eq "$report" "head_status" "200"
+      check_eq "$report" "body_match" "true"
+      check_eq "$report" "observation_provider" "openai"
+      check_eq "$report" "requested_model" "gpt-synthetic-chat"
+      check_eq "$report" "observation_outcome" \
+        "providerError:none:synthetic_openai_stream_error"
+      check_eq "$report" "usage_availability" "unknown"
+      check_eq "$report" "usage_input" "missing"
+      check_eq "$report" "usage_output" "missing"
+      check_eq "$report" "usage_total" "missing"
+      check_eq "$report" "usage_cache_read" "missing"
+      check_eq "$report" "usage_reasoning" "missing"
+      check_eq "$report" "observed_model" "none"
+      check_eq "$report" "sse_events" "2"
+      check_eq "$report" "trailing_usage" "false"
+      check_eq "$report" "response_bytes" \
+        "$(stat -c%s "$fixtures_dir/openai/responses/stream_error.sse")"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_provider_message_absent" "true"
+      check_eq "$report" "control_provider_message_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      check_openai_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/openai/requests/stream.json"
+      ;;
+    openai-tls-unknown-ca|openai-tls-wrong-host)
+      check_eq "$report" "head_result" "error:tlsFailure"
+      check_eq "$report" "observation_outcome" "transportFailure"
+      check_eq "$report" "success_observations" "0"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "1"
+      ;;
+    openai-cancel-opening)
+      check_eq "$report" "observed_request" "true"
+      check_eq "$report" "cancel_calls" "2"
+      check_eq "$report" "head_result" "error:cancelled"
+      check_eq "$report" "next_result" "error:cancelled"
+      check_eq "$report" "observation_outcome" "cancelled"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "cleanup_count_repeat" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "peer_closed" "true"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      ;;
+    openai-cancel-pending-head)
+      check_eq "$report" "observed_head_sent" "true"
+      check_eq "$report" "head_sent" "true"
+      check_eq "$report" "cancel_calls" "2"
+      check_eq "$report" "head_result" "error:cancelled"
+      check_eq "$report" "next_result" "error:cancelled"
+      check_eq "$report" "observation_outcome" "cancelled"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "peer_closed" "true"
+      check_openai_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/openai/requests/stream.json"
+      ;;
+    openai-early-scope-exit)
+      check_eq "$report" "callback_result" "early-return"
+      check_eq "$report" "head_result" "ok:200"
+      check_eq "$report" "first_chunk_nonempty" "true"
+      check_eq "$report" "first_chunk_prefix" "true"
+      check_eq "$report" "observation_outcome" "cancelled"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "peer_closed" "true"
+      check_eq "$report" "bytes_after_close" "0"
+      check_openai_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/openai/requests/stream.json"
+      ;;
+    openai-deadline-race)
+      check_eq "$report" "deadline_head_result" "error:deadline"
+      check_eq "$report" "deadline_observation_outcome" "deadline"
+      check_eq "$report" "deadline_terminal_observations" "1"
+      check_eq "$report" "deadline_result_calls" "2"
+      check_eq "$report" "deadline_cleanup_count" "1"
+      check_eq "$report" "deadline_signalled" "true"
+      check_eq "$report" "control_head_status" "200"
+      check_eq "$report" "control_body_match" "true"
+      check_eq "$report" "control_observation_outcome" "success"
+      check_eq "$report" "control_later_outcome" "success"
+      check_eq "$report" "control_terminal_observations" "1"
+      check_eq "$report" "control_cleanup_count" "1"
+      check_eq "$report" "credential_lookup_count" "2"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "2"
+      check_eq "$report" "peer_closed" "true"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      check_openai_request "$report" "$sync" "$port" 2 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      ;;
+    openai-one-post)
+      check_eq "$report" "head_status_1" "503"
+      check_eq "$report" "body_match_1" "true"
+      check_eq "$report" "observation_outcome_1" "providerError:503"
+      check_eq "$report" "terminal_observations_1" "1"
+      check_eq "$report" "cleanup_count_1" "1"
+      check_eq "$report" "head_status_2" "302"
+      check_eq "$report" "body_match_2" "true"
+      check_eq "$report" "observation_outcome_2" "providerError:302"
+      check_eq "$report" "terminal_observations_2" "1"
+      check_eq "$report" "cleanup_count_2" "1"
+      check_eq "$report" "credential_lookup_count" "2"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "2"
+      check_openai_request "$report" "$sync" "$port" 1 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      check_openai_request "$report" "$sync" "$port" 2 "application/json" \
+        "$fixtures_dir/openai/requests/finite.json"
+      if grep -q '"/redirected"' "$sync/stub.json"; then
+        failures+=("stub observed a /redirected request")
+      fi
+      ;;
+    openai-cleanup-once)
+      check_eq "$report" "head_result" "ok:200"
+      check_eq "$report" "first_chunk_nonempty" "true"
+      check_eq "$report" "first_chunk_prefix" "true"
+      check_eq "$report" "cancel_calls" "2"
+      check_eq "$report" "observation_outcome" "cancelled"
+      check_eq "$report" "terminal_observations" "1"
+      check_eq "$report" "result_calls" "2"
+      check_eq "$report" "cleanup_count" "1"
+      check_eq "$report" "cleanup_count_repeat" "1"
+      check_eq "$report" "credential_lookup_count" "1"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "request_count" "1"
+      check_eq "$report" "peer_closed" "true"
+      check_openai_request "$report" "$sync" "$port" 1 "text/event-stream" \
+        "$fixtures_dir/openai/requests/stream.json"
+      ;;
+    openai-credential-refusal)
+      check_eq "$report" "open_result_1" "error:credential:missing"
+      check_eq "$report" "open_result_2" "error:credential:refused"
+      check_eq "$report" "credential_lookup_count_1" "1"
+      check_eq "$report" "credential_lookup_count_2" "2"
+      check_eq "$report" "credential_lookup_count" "2"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "handle_obtained_1" "false"
+      check_eq "$report" "handle_obtained_2" "false"
+      check_eq "$report" "handle_count" "0"
+      check_eq "$report" "cleanup_count" "0"
+      check_eq "$report" "connection_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      ;;
+    openai-refused-admission)
+      check_eq "$report" "credential_lookup_count_before_open" "0"
+      check_eq "$report" "deepseek_credential_lookup_count_before_open" "0"
+      check_eq "$report" "open_result" \
+        "error:refused:routing_override_forbidden"
+      check_eq "$report" "refused_error_code" "routing_override_forbidden"
+      check_eq "$report" "refused_error_param" "base_url"
+      check_eq "$report" "handle_count" "0"
+      check_eq "$report" "cleanup_count" "0"
+      check_eq "$report" "result_calls" "0"
+      check_eq "$report" "credential_lookup_count" "0"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "connection_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "error_text_routing_override_url_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "control_routing_override_url_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      ;;
+    openai-planning-refusal)
+      check_eq "$report" "credential_lookup_count_before_open" "0"
+      check_eq "$report" "deepseek_credential_lookup_count_before_open" "0"
+      check_eq "$report" "open_result" "error:refused:deployment_not_found"
+      check_eq "$report" "refused_error_code" "deployment_not_found"
+      check_eq "$report" "refused_error_param" "none"
+      check_eq "$report" "handle_count" "0"
+      check_eq "$report" "cleanup_count" "0"
+      check_eq "$report" "result_calls" "0"
+      check_eq "$report" "credential_lookup_count" "0"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "connection_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "error_text_unknown_model_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "control_unknown_model_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
+      ;;
+    unknown-provider-refusal)
+      check_eq "$report" "credential_lookup_count_before_open" "0"
+      check_eq "$report" "deepseek_credential_lookup_count_before_open" "0"
+      check_eq "$report" "open_result" "error:refused:unsupported_parameter"
+      check_eq "$report" "refused_error_code" "unsupported_parameter"
+      check_eq "$report" "refused_error_param" "provider"
+      check_eq "$report" "handle_count" "0"
+      check_eq "$report" "cleanup_count" "0"
+      check_eq "$report" "result_calls" "0"
+      check_eq "$report" "credential_lookup_count" "0"
+      check_eq "$report" "deepseek_credential_lookup_count" "0"
+      check_eq "$report" "connection_count" "0"
+      check_eq "$report" "request_count" "0"
+      check_eq "$report" "tls_handshake_failures" "0"
+      check_eq "$report" "error_text_url_absent" "true"
+      check_eq "$report" "error_text_secret_absent" "true"
+      check_eq "$report" "error_text_request_body_absent" "true"
+      check_eq "$report" "error_text_response_payload_absent" "true"
+      check_eq "$report" "error_text_provider_prose_absent" "true"
+      check_eq "$report" "control_url_detector" "true"
+      check_eq "$report" "control_secret_detector" "true"
+      check_eq "$report" "control_request_body_detector" "true"
+      check_eq "$report" "control_response_payload_detector" "true"
+      check_eq "$report" "control_provider_prose_detector" "true"
+      check_eq "$report" "prose_markers_absent" "true"
+      check_eq "$report" "prose_marker_controls" "true"
       ;;
     finite)
       check_eq "$report" "head_status" "200"

@@ -1,0 +1,1 @@
+{"id":"chatcmpl-syn-openai-tool-1","object":"chat.completion","created":1700000211,"model":"gpt-synthetic-chat","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_synthetic_openai_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}

@@ -1,0 +1,4 @@
+data: {"error":{"message":"Synthetic OpenAI stream provider error prose.","type":"server_error","code":"synthetic_openai_stream_error"}}
+
+data: [DONE]
+
