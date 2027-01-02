@@ -50,6 +50,32 @@ const openaiStreamToolUsageResponse =
   fs.readFileSync(path.join(fixturesDir, "openai", "responses", "stream_tool_usage.sse"));
 const openaiStreamErrorResponse =
   fs.readFileSync(path.join(fixturesDir, "openai", "responses", "stream_error.sse"));
+const responsesFiniteResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "finite.json"));
+const responsesFiniteNoUsageResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "finite_no_usage.json"));
+const responsesFiniteToolCallResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "finite_tool_call.json"));
+const responsesFiniteErrorObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "finite_error_object.json"));
+const responsesFiniteEmptyObjectResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "finite_empty_object.json"));
+const responsesFiniteInvalidResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "finite_invalid.json"));
+const responsesErrorResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "error.json"));
+const responsesStreamUsageResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "stream_usage.sse"));
+const responsesStreamToolUsageResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "stream_tool_usage.sse"));
+const responsesStreamErrorResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "stream_error.sse"));
+const responsesStreamNoTerminalResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "stream_no_terminal.sse"));
+const responsesStreamObservationCapResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "stream_observation_cap.sse"));
+const responsesStreamPendingLimitResponse =
+  fs.readFileSync(path.join(fixturesDir, "openai_responses", "responses", "stream_pending_limit.sse"));
 
 const pendingLimit = 160;
 const streamUsageEvent =
@@ -265,6 +291,79 @@ function handleRequest(socket, request) {
   state.requests.push(record);
   writeReports();
 
+  if (scenario === "openai-responses-finite") {
+    sendSimple(socket, 200, "application/json", responsesFiniteResponse);
+    return;
+  }
+  if (scenario === "openai-responses-stream") {
+    sendStream(socket, responsesStreamUsageResponse).catch(() => socket.destroy());
+    return;
+  }
+  const responsesFiniteResponses = {
+    "openai-responses-finite-no-usage": [200, responsesFiniteNoUsageResponse],
+    "openai-responses-finite-tool-call-no-text": [200, responsesFiniteToolCallResponse],
+    "openai-responses-finite-error-object": [200, responsesFiniteErrorObjectResponse],
+    "openai-responses-finite-malformed-empty": [200, responsesFiniteEmptyObjectResponse],
+    "openai-responses-finite-malformed-invalid": [200, responsesFiniteInvalidResponse],
+    "openai-responses-finite-non-200-error": [503, responsesFiniteErrorObjectResponse],
+  };
+  if (scenario in responsesFiniteResponses) {
+    const [status, body] = responsesFiniteResponses[scenario];
+    sendSimple(socket, status, "application/json", body);
+    return;
+  }
+  if (scenario === "openai-responses-stream-tool-usage") {
+    sendStream(socket, responsesStreamToolUsageResponse).catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "openai-responses-stream-error") {
+    sendStream(socket, responsesStreamErrorResponse).catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "openai-responses-stream-no-terminal") {
+    sendStream(socket, responsesStreamNoTerminalResponse).catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "openai-responses-stream-observation-cap") {
+    sendStream(socket, responsesStreamObservationCapResponse).catch(() => socket.destroy());
+    return;
+  }
+  if (scenario === "openai-responses-stream-pending-limit") {
+    sendChunkedHead(socket);
+    writeSocket(socket, chunkFrame(responsesStreamPendingLimitResponse));
+    writeReports();
+    return;
+  }
+  if (scenario === "openai-responses-tls-unknown-ca" ||
+    scenario === "openai-responses-tls-wrong-host") {
+    return;
+  }
+  if (scenario === "openai-responses-cancel-opening") {
+    return;
+  }
+  if (scenario === "openai-responses-deadline-race") {
+    if (number === 1) return;
+    sendSimple(socket, 200, "application/json", responsesFiniteResponse);
+    return;
+  }
+  if (scenario === "openai-responses-one-post") {
+    if (number === 1) {
+      sendSimple(socket, 503, "application/json", responsesErrorResponse);
+    } else {
+      const location = `http://127.0.0.1:${state.port}/redirected`;
+      sendResponse(socket, 302, [["Location", location]], "application/json",
+        responsesErrorResponse);
+    }
+    return;
+  }
+  if (
+    scenario === "openai-responses-cancel-pending-head" ||
+    scenario === "openai-responses-early-scope-exit" ||
+    scenario === "openai-responses-cleanup-once"
+  ) {
+    sendHeadAndChunk(socket, responsesStreamUsageResponse);
+    return;
+  }
   if (scenario === "openai-finite") {
     sendSimple(socket, 200, "application/json", openaiFiniteResponse);
     return;

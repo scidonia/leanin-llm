@@ -16,12 +16,14 @@ import LlmClientLeanin.Exchange
 
 The owner-bound client value and its exchange entry points. A client holds only the caller's
 executor and the trusted `ClientConfig`; no connection, credential or mutable exchange state is
-shared between exchanges. `openExchange` admits the request through the core provider dispatch,
-plans with the admitted request's provider, looks up the provider-selected credential exactly
-once at dispatch, builds a fresh provider-prepared upstream request, converts it with `Wire` and
-starts one exchange with its own fresh standalone and controls. `runFinite` reads a bounded
-finite response to its one terminal observation, and `withExchange` brackets a streaming exchange
-with cancellation.
+shared between exchanges. `openExchange` admits the request through the core provider dispatch
+and dispatches on the admitted provider and operation: DeepSeek Chat Completions and both OpenAI
+Chat Completions and OpenAI Responses are supported, so an admitted OpenAI Responses request is
+planned and sent rather than refused locally. Dispatch plans with the admitted request's
+provider, looks up the provider-selected credential exactly once, builds a fresh
+provider-prepared upstream request, converts it with `Wire` and starts one exchange with its own
+fresh standalone and controls. `runFinite` reads a bounded finite response to its one terminal
+observation, and `withExchange` brackets a streaming exchange with cancellation.
 -/
 
 namespace LlmClientLeanin
@@ -110,35 +112,41 @@ private def openOpenAI {cap : Nat} (impl : ClientImpl cap)
                         deploymentId usageRole mode origin request options
                       pure (.ok handle)
 
-/-- Open one exchange: the direct client supports DeepSeek and OpenAI Chat Completions. An OpenAI
-Responses request is refused with the closed unsupported-operation refusal before admission,
-planning, credential lookup or any upstream request. Otherwise admit the request, dispatch on
-the admitted provider, plan, look up the provider-selected credential once at dispatch, build a
-fresh prepared upstream request, convert it to `Http.Request` and start one exchange with fresh
-per-exchange controls. An unknown provider is refused at admission before any credential
-lookup. -/
+/-- Open one exchange: the direct client supports DeepSeek Chat Completions and OpenAI Chat
+Completions and Responses. Admit the request, dispatch on the admitted provider and operation,
+plan, look up the provider-selected credential once at dispatch, build a fresh prepared upstream
+request, convert it to `Http.Request` and start one exchange with fresh per-exchange controls.
+An unknown provider is refused at admission before any credential lookup. -/
 def openExchange {cap : Nat} (client : Client cap) (input : Llm.Request.RequestInput)
     (options : ExchangeOptions := {}) :
     LeanIn.Task.Async (Except ExchangeError ExchangeHandle) := do
   let impl := clientImpl client
   let config := impl.config
-  if input.provider == Llm.Deployment.ProviderId.openAI && input.operation == .responses then
-    pure (.error (.refused
-      ({ code := Llm.Error.ErrorCode.unsupportedParameter, param := some "operation" } :
-        Llm.Error.Error)))
-  else
-    match Llm.Request.admit config.requestLimits input with
-    | .error error => pure (.error (.refused error))
-    | .ok admitted =>
-        let provider := (Llm.Request.summary admitted).provider
-        if provider == Llm.Deployment.ProviderId.deepSeek then
-          openDeepSeek impl admitted options
-        else if provider == Llm.Deployment.ProviderId.openAI then
-          openOpenAI impl admitted options
-        else
-          pure (.error (.refused
-            ({ code := Llm.Error.ErrorCode.unsupportedParameter, param := some "provider" } :
-              Llm.Error.Error)))
+  match Llm.Request.admit config.requestLimits input with
+  | .error error => pure (.error (.refused error))
+  | .ok admitted =>
+      let summary := Llm.Request.summary admitted
+      let provider := summary.provider
+      let operation := summary.operation
+      if provider == Llm.Deployment.ProviderId.deepSeek then
+        match operation with
+        | .chatCompletions => openDeepSeek impl admitted options
+        | _ =>
+            pure (.error (.refused
+              ({ code := Llm.Error.ErrorCode.unsupportedParameter,
+                 param := some "operation" } : Llm.Error.Error)))
+      else if provider == Llm.Deployment.ProviderId.openAI then
+        match operation with
+        | .chatCompletions => openOpenAI impl admitted options
+        | .responses => openOpenAI impl admitted options
+        | _ =>
+            pure (.error (.refused
+              ({ code := Llm.Error.ErrorCode.unsupportedParameter,
+                 param := some "operation" } : Llm.Error.Error)))
+      else
+        pure (.error (.refused
+          ({ code := Llm.Error.ErrorCode.unsupportedParameter, param := some "provider" } :
+            Llm.Error.Error)))
 
 private partial def drainFinite (handle : ExchangeHandle) (acc : ByteArray) :
     LeanIn.Task.Async (Except ExchangeError ByteArray) := do
