@@ -27,13 +27,19 @@
   and OpenAI Chat Completions (OpenAI Chat request admission, deployment planning,
   provider-prepared upstream request, finite-response classification and streaming
   observation), and OpenAI Responses request admission, deployment planning, provider-prepared
-  upstream request (`/v1/responses`) and finite-response classification
-  (`Llm.OpenAI.Responses.Finite`); OpenAI Responses streaming observation and the gateway remain
-  unimplemented for Responses, while the direct client supports DeepSeek and OpenAI Chat
-  Completions and refuses OpenAI Responses requests before admission, planning, credential lookup
-  or any upstream request; Anthropic Messages and Azure remain counterexample-only. The gateway
-  serves DeepSeek and OpenAI Chat Completions while adding no other provider route. It imports no
-  LeanIn, HTTP transport, server or telemetry package.
+  upstream request (`/v1/responses`), finite-response classification
+  (`Llm.OpenAI.Responses.Finite`) and streaming observation with usage extraction
+  (`Llm/OpenAI/Responses/Observe.lean`, namespace `Llm.OpenAI.Responses`), with named SSE
+  `event:` names authoritative, terminal and error events `response.completed`,
+  `response.failed`, `response.incomplete` and `error`, text and tool item delta accumulation by
+  output index, model/status/usage extraction with missing distinct from known zero, and hard
+  pending-event and observation-only response limits preserving the accepted prefix and
+  retained facts. The direct client supports DeepSeek and OpenAI Chat Completions and refuses
+  OpenAI Responses requests before admission, planning, credential lookup or any upstream
+  request, keeping no OpenAI Responses exchange, observation or classification; Anthropic
+  Messages and Azure remain counterexample-only. The gateway serves DeepSeek and OpenAI Chat
+  Completions while adding no OpenAI Responses or other provider route. It imports no LeanIn,
+  HTTP transport, server or telemetry package.
 - `packages/`: separate Lake packages for runtime composition and optional integrations, added as
   their interfaces are decided. `packages/client-leanin` is the direct LeanIn client package
   (`LlmClientLeanin`), pinned to LeanIn `v0.37.0` and `sc-http-lean` `v0.37.0`; it dispatches
@@ -176,7 +182,10 @@
   files grouped by provider convention (`openai_chat/`, `openai_responses/`,
   `anthropic_messages/`, `azure/`): each group holds `options.txt`, `request.json` and a small
   synthetic `.sse` stream; `openai_chat/` also holds the streaming observation fixtures
-  `stream_text_tool_deltas.sse`, `stream_missing_usage.sse` and `stream_usage_zeros.sse`. The
+  `stream_text_tool_deltas.sse`, `stream_missing_usage.sse` and `stream_usage_zeros.sse`, and
+  `openai_responses/` also holds the six streaming observation fixtures
+  `stream_text_tool_deltas.sse`, `stream_missing_usage.sse`, `stream_usage_zeros.sse`,
+  `stream_failed_error.sse`, `stream_incomplete.sse` and `stream_no_terminal.sse`. The
   pure core check `tests/core/scenarios/provider_wire_check.lean`
   exercises the counterexample streams through the shared SSE scanner and observer framing,
   generic upstream assembly and admission refusals, covering named SSE
@@ -184,17 +193,20 @@
   events, usage in first/last/intermediate frames, and provider options/deployment/query
   selection outside the JSON body. The `openai_chat/` streaming observation fixtures are
   exercised by `tests/core/scenarios/openai_stream_check.lean` and pinned by contracts `C17a`
-  and `C17b`, and the whole provider fixture corpus is pinned for inventory, encoding and
+  and `C17b`; the `openai_responses/` streaming observation fixtures are exercised by
+  `tests/core/scenarios/openai_responses_stream_check.lean` and pinned by contracts `C19a` and
+  `C19b`; and the whole provider fixture corpus is pinned for inventory, encoding and
   privacy by `C15a`. They implement no provider route or protocol beyond the
   pure-core surfaces; the pure core implements DeepSeek and OpenAI Chat Completions, with OpenAI
   Chat Completions streaming observation, and also implements OpenAI Responses request
-  admission, deployment planning and finite-response classification, while OpenAI Responses
-  streaming observation, Anthropic Messages and Azure remain counterexample-only; the direct
-  client refuses OpenAI Responses requests and no Responses client exchange, streaming
-  observation or gateway route is implemented. The `openai_responses/` group (`request.json`,
-  `options.txt`, `stream_named_events.sse`) is used for pure-core Responses admission and
-  planning, while its named-event stream remains a shared-scanner counterexample for
-  unimplemented Responses streaming observation.
+  admission, deployment planning, finite-response classification and streaming observation
+  (`Llm.OpenAI.Responses.Observe`), while Anthropic Messages and Azure remain
+  counterexample-only; the direct client refuses OpenAI Responses requests and no Responses
+  client exchange or gateway route is implemented. The `openai_responses/` group
+  (`request.json`, `options.txt`, `stream_named_events.sse` plus the six streaming observation
+  fixtures) is used for pure-core Responses admission and planning, while its named-event
+  stream remains a shared-scanner counterexample for named events versus DeepSeek and OpenAI
+  Chat `[DONE]` assumptions.
 - Client fixtures are synthetic request and response data under `tests/client/fixtures`:
   DeepSeek request bodies under `requests/` (`finite.json`, `stream.json`) and response bytes
   under `responses/` (finite, no-usage, tool-call, error-object, malformed and streaming SSE

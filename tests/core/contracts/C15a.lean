@@ -316,6 +316,9 @@ def groupFixtureNames (spec : GroupSpec) : List String :=
   ["options.txt", "request.json", spec.stream] ++
     (if spec.group == "openai_chat" then
       ["stream_text_tool_deltas.sse", "stream_missing_usage.sse", "stream_usage_zeros.sse"]
+    else if spec.group == "openai_responses" then
+      ["stream_text_tool_deltas.sse", "stream_missing_usage.sse", "stream_usage_zeros.sse",
+       "stream_failed_error.sse", "stream_incomplete.sse", "stream_no_terminal.sse"]
     else [])
 
 def readGroupDescriptor (root : System.FilePath) (spec : GroupSpec) :
@@ -364,6 +367,7 @@ def expectedLlmFiles : List String := [
   "OpenAI/Plan.lean",
   "OpenAI/Responses/Finite.lean",
   "OpenAI/Responses/Inspect.lean",
+  "OpenAI/Responses/Observe.lean",
   "Pricing.lean",
   "Request.lean",
   "Snapshot.lean",

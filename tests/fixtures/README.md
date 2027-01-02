@@ -33,17 +33,24 @@ They are not captured exchanges or records from a live provider.
   `openai_chat`, `stream_named_events.sse` for the other three). The `openai_chat` group also
   holds the streaming observation fixtures `stream_text_tool_deltas.sse`,
   `stream_missing_usage.sse` and `stream_usage_zeros.sse`, covering text and tool-call delta
-  accumulation, missing usage and explicit zero usage. They cover the accepted
+  accumulation, missing usage and explicit zero usage; the `openai_responses` group also holds
+  the six streaming observation fixtures `stream_text_tool_deltas.sse`,
+  `stream_missing_usage.sse`, `stream_usage_zeros.sse`, `stream_failed_error.sse`,
+  `stream_incomplete.sse` and `stream_no_terminal.sse`, covering text and tool-call delta
+  accumulation, missing usage, explicit zero usage, failed/error, incomplete and
+  no-terminal streams. They cover the accepted
   provider order DeepSeek Chat Completions → OpenAI Chat Completions → OpenAI Responses →
   Anthropic Messages → Azure hosting variants; the pure core implements DeepSeek and OpenAI Chat
-  Completions, and implements OpenAI Responses request admission, deployment planning and
+  Completions, and implements OpenAI Responses request admission, deployment planning,
   finite-response classification (`Llm.OpenAI.Responses.Inspect` and
-  `Llm.OpenAI.Responses.Finite`). The synthetic `openai_responses/` group
-  (`request.json`, `options.txt`, `stream_named_events.sse`) is used for that pure-core
-  Responses admission and planning surface, while its named-event stream remains a
-  shared-scanner counterexample for unimplemented OpenAI Responses streaming observation.
-  Anthropic Messages and Azure remain counterexample-only, and no Responses client, streaming
-  observation or gateway route is implemented; no provider route or protocol is implemented
+  `Llm.OpenAI.Responses.Finite`) and streaming observation with usage extraction
+  (`Llm.OpenAI.Responses.Observe`). The synthetic `openai_responses/` group
+  (`request.json`, `options.txt`, `stream_named_events.sse` plus the six streaming observation
+  fixtures) is used for that pure-core Responses admission, planning and streaming observation
+  surface, while its named-event stream remains a shared-scanner counterexample for named
+  events versus DeepSeek and OpenAI Chat `[DONE]` assumptions.
+  Anthropic Messages and Azure remain counterexample-only, and no Responses client or gateway
+  route is implemented; no provider route or protocol is implemented
   beyond those pure-core surfaces. The counterexample conventions are
   named SSE events with no unnamed data event, streams without `[DONE]`, completion in named
   terminal events, usage in first/last/intermediate frames, and provider-specific options or
@@ -51,7 +58,9 @@ They are not captured exchanges or records from a live provider.
   query and headers separately from `request.json`). The `openai_chat` `stream_final_usage.sse`
   stream is the unnamed-data `[DONE]` final-usage comparison; the three `openai_chat` streaming
   observation fixtures are exercised by `tests/core/scenarios/openai_stream_check.lean` and
-  pinned by contracts `C17a` and `C17b`. The counterexample fixtures are exercised by the pure
+  pinned by contracts `C17a` and `C17b`; the six `openai_responses` streaming observation
+  fixtures are exercised by `tests/core/scenarios/openai_responses_stream_check.lean` and
+  pinned by contracts `C19a` and `C19b`. The counterexample fixtures are exercised by the pure
   core check `tests/core/scenarios/provider_wire_check.lean`, and the whole provider corpus is
   pinned for inventory, encoding and privacy by contract `C15a`. All are hand-written synthetic
   fixtures with no customer data, credential, token, connection string, full provider URL or

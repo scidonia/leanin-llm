@@ -1,0 +1,12 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_syn_fe_1","model":"gpt-syn-responses","status":"in_progress"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"partial "}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"before failure"}
+
+event: response.failed
+data: {"type":"response.failed","response":{"id":"resp_syn_fe_1","model":"gpt-syn-responses","status":"failed","error":{"type":"server_error","code":"synthetic_failure_code","message":"synthetic provider failure payload"}}}
+
