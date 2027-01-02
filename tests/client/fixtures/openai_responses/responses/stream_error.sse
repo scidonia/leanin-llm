@@ -1,0 +1,6 @@
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Synthetic partial"}
+
+event: response.failed
+data: {"type":"response.failed","response":{"model":"gpt-synthetic-responses","status":"failed","error":{"message":"Synthetic OpenAI Responses stream provider error prose.","type":"server_error","code":"synthetic_openai_responses_stream_error"}}}
+

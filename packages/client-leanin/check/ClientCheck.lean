@@ -1,6 +1,6 @@
 /-
-  Behavior check for the direct LeanIn client (`client-check`), covering DeepSeek and OpenAI
-  Chat Completions exchanges plus direct-client refusal of OpenAI Responses.
+  Behavior check for the direct LeanIn client (`client-check`), covering DeepSeek Chat
+  Completions, OpenAI Chat Completions and OpenAI Responses exchanges.
 
   A LeanIn program with no HTTP server drives the public `LlmClientLeanin.Client` and
   `ExchangeHandle` boundary against a scripted loopback TLS stub. It constructs a synthetic
@@ -87,6 +87,17 @@ def errorReprOfResult : Except ExchangeError (Option ByteArray) → String
 def pendingStreamLimit : Nat := 160
 
 def observationCapLimit : Nat := 520
+
+def responsesObservationCapLimit : Nat := 160
+
+def responsesPendingEventLimit : Nat := 160
+
+def responsesPendingAcceptedBytes : Nat := 318
+
+def operationText : Llm.Deployment.Operation → String
+  | .chatCompletions => "chatCompletions"
+  | .responses => "responses"
+  | .messages => "messages"
 
 def streamUsageEventText : String :=
   "data: {\"model\":\"deepseek-chat\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
@@ -215,7 +226,8 @@ def makeOpenAIStore (scenario : String) (lookups : IO.Ref Nat) :
     let current ← lookups.get
     let attempt := current + 1
     lookups.set attempt
-    if scenario == "openai-credential-refusal" then
+    if scenario == "openai-credential-refusal" ||
+        scenario == "openai-responses-credential-refusal" then
       if attempt == 1 then pure (.error .missing) else pure (.error .refused)
     else
       match Llm.OpenAI.Credential.ofSecret "sk-synthetic-openai-client-test" with
@@ -265,34 +277,78 @@ structure CheckInput where
   openAIStreamErrorResponse : ByteArray
   openAIRoutingOverrideRequest : ByteArray
   openAIUnknownModelRequest : ByteArray
-  openAIResponsesRequest : ByteArray
+  openAIResponsesFiniteRequest : ByteArray
+  openAIResponsesStreamRequest : ByteArray
+  openAIResponsesUnknownModelRequest : ByteArray
+  openAIResponsesRoutingOverrideRequest : ByteArray
+  openAIResponsesFiniteResponse : ByteArray
+  openAIResponsesFiniteNoUsageResponse : ByteArray
+  openAIResponsesFiniteToolCallResponse : ByteArray
+  openAIResponsesFiniteErrorObjectResponse : ByteArray
+  openAIResponsesFiniteEmptyObjectResponse : ByteArray
+  openAIResponsesFiniteInvalidResponse : ByteArray
+  openAIResponsesErrorResponse : ByteArray
+  openAIResponsesStreamUsageResponse : ByteArray
+  openAIResponsesStreamToolUsageResponse : ByteArray
+  openAIResponsesStreamErrorResponse : ByteArray
+  openAIResponsesStreamNoTerminalResponse : ByteArray
+  openAIResponsesStreamObservationCapResponse : ByteArray
+  openAIResponsesStreamPendingLimitResponse : ByteArray
   lookups : IO.Ref Nat
   openAILookups : IO.Ref Nat
 
+def isOpenAIResponsesScenario (input : CheckInput) : Bool :=
+  input.scenario.startsWith "openai-responses-"
+
 def isOpenAIScenario (input : CheckInput) : Bool :=
-  input.scenario.startsWith "openai-"
+  !isOpenAIResponsesScenario input && input.scenario.startsWith "openai-"
+
+def usesOpenAICredentialStore (input : CheckInput) : Bool :=
+  isOpenAIScenario input || isOpenAIResponsesScenario input
+
+private def emitResponsesObservationIdentity (input : CheckInput)
+    (observation : Llm.Lifecycle.Observation) : LeanIn.Task.Async Unit := do
+  if isOpenAIResponsesScenario input then
+    emit "observation_provider" observation.provider.value
+    emit "observation_operation" (operationText observation.operation)
+    emit "requested_model" observation.requestedModel
 
 def scenarioRequestInput (input : CheckInput) (body : ByteArray) :
     Llm.Request.RequestInput :=
-  if isOpenAIScenario input then openAIRequestInput body else requestInput body
+  if isOpenAIResponsesScenario input then
+    openAIResponsesRequestInput body
+  else if isOpenAIScenario input then
+    openAIRequestInput body
+  else
+    requestInput body
 
 def scenarioFiniteRequest (input : CheckInput) : ByteArray :=
-  if isOpenAIScenario input then input.openAIFiniteRequest else input.finiteRequest
+  if isOpenAIResponsesScenario input then input.openAIResponsesFiniteRequest
+  else if isOpenAIScenario input then input.openAIFiniteRequest
+  else input.finiteRequest
 
 def scenarioStreamRequest (input : CheckInput) : ByteArray :=
-  if isOpenAIScenario input then input.openAIStreamRequest else input.streamRequest
+  if isOpenAIResponsesScenario input then input.openAIResponsesStreamRequest
+  else if isOpenAIScenario input then input.openAIStreamRequest
+  else input.streamRequest
 
 def scenarioFiniteResponse (input : CheckInput) : ByteArray :=
-  if isOpenAIScenario input then input.openAIFiniteResponse else input.finiteResponse
+  if isOpenAIResponsesScenario input then input.openAIResponsesFiniteResponse
+  else if isOpenAIScenario input then input.openAIFiniteResponse
+  else input.finiteResponse
 
 def scenarioStreamResponse (input : CheckInput) : ByteArray :=
-  if isOpenAIScenario input then input.openAIStreamResponse else input.streamResponse
+  if isOpenAIResponsesScenario input then input.openAIResponsesStreamUsageResponse
+  else if isOpenAIScenario input then input.openAIStreamResponse
+  else input.streamResponse
 
 def scenarioErrorResponse (input : CheckInput) : ByteArray :=
-  if isOpenAIScenario input then input.openAIErrorResponse else input.errorResponse
+  if isOpenAIResponsesScenario input then input.openAIResponsesErrorResponse
+  else if isOpenAIScenario input then input.openAIErrorResponse
+  else input.errorResponse
 
 def credentialLookupCount (input : CheckInput) : LeanIn.Task.Async Nat :=
-  if isOpenAIScenario input then
+  if usesOpenAICredentialStore input then
     LeanIn.Task.Async.ofIO input.openAILookups.get
   else
     LeanIn.Task.Async.ofIO input.lookups.get
@@ -303,7 +359,7 @@ def deepSeekCredentialLookupCount (input : CheckInput) : LeanIn.Task.Async Nat :
 def emitCredentialLookupCount (input : CheckInput) : LeanIn.Task.Async Unit := do
   let count ← credentialLookupCount input
   emit "credential_lookup_count" (toString count)
-  if isOpenAIScenario input then
+  if usesOpenAICredentialStore input then
     let deepSeekCount ← deepSeekCredentialLookupCount input
     emit "deepseek_credential_lookup_count" (toString deepSeekCount)
 
@@ -313,7 +369,7 @@ def assertCredentialLookupCount (input : CheckInput)
   let labelPrefix := if label.isEmpty then "" else label ++ " "
   let count ← credentialLookupCount input
   expect failures s!"{labelPrefix}credential_lookup_count={expected}" (count == expected)
-  if isOpenAIScenario input then
+  if usesOpenAICredentialStore input then
     let deepSeekCount ← deepSeekCredentialLookupCount input
     expect failures s!"{labelPrefix}deepseek_credential_lookup_count=0"
       (deepSeekCount == 0)
@@ -333,7 +389,19 @@ def baseMarkerEntries (port : Nat) (input : CheckInput) :
 
 def markerEntriesForInput (port : Nat) (input : CheckInput) :
     List (String × String × String) :=
-  if isOpenAIScenario input then
+  if isOpenAIResponsesScenario input then
+    let requestText := (String.fromUTF8? input.openAIResponsesFiniteRequest).getD ""
+    let responseText := (String.fromUTF8? input.openAIResponsesFiniteResponse).getD ""
+    let url := s!"https://127.0.0.1:{port}"
+    [
+      ("url", url, url),
+      ("secret", "sk-synthetic-openai-client-test",
+        "Authorization: Bearer sk-synthetic-openai-client-test"),
+      ("request_body", "Synthetic OpenAI Responses client request.", requestText),
+      ("response_payload", "resp_syn_openai_responses_finite_1", responseText),
+      ("provider_prose", "Synthetic OpenAI Responses finite answer.", responseText)
+    ]
+  else if isOpenAIScenario input then
     let requestText := (String.fromUTF8? input.openAIFiniteRequest).getD ""
     let responseText := (String.fromUTF8? input.openAIFiniteResponse).getD ""
     let url := s!"https://127.0.0.1:{port}"
@@ -687,6 +755,7 @@ def runTlsRefusalScenario (client : Client 256) (input : CheckInput)
       let first ← ExchangeHandle.result handle
       let second ← ExchangeHandle.result handle
       let cleanup ← ExchangeHandle.cleanupCount handle
+      emitResponsesObservationIdentity input first
       emit "head_result" (headResultText headResult)
       emit "observation_outcome" (outcomeText first.outcome)
       emit "terminal_observations" (toString (distinctObservations first second))
@@ -725,6 +794,7 @@ def runCancelOpeningScenario (client : Client 256) (input : CheckInput)
       let second ← ExchangeHandle.result handle
       let cleanup ← ExchangeHandle.cleanupCount handle
       let cleanupAgain ← ExchangeHandle.cleanupCount handle
+      emitResponsesObservationIdentity input first
       emit "cancel_calls" "2"
       emit "head_result" (headResultText headResult)
       emit "next_result" (nextResultText nextResult)
@@ -763,6 +833,7 @@ def runCancelPendingHeadScenario (client : Client 256) (input : CheckInput)
       let first ← ExchangeHandle.result handle
       let second ← ExchangeHandle.result handle
       let cleanup ← ExchangeHandle.cleanupCount handle
+      emitResponsesObservationIdentity input first
       emit "cancel_calls" "2"
       emit "head_result" (headResultText headResult)
       emit "next_result" (nextResultText nextResult)
@@ -839,6 +910,7 @@ def runEarlyScopeExitScenario (client : Client 256) (input : CheckInput)
       let first ← ExchangeHandle.result handle
       let second ← ExchangeHandle.result handle
       let cleanup ← ExchangeHandle.cleanupCount handle
+      emitResponsesObservationIdentity input first
       emit "observation_outcome" (outcomeText first.outcome)
       emit "terminal_observations" (toString (distinctObservations first second))
       emit "result_calls" "2"
@@ -867,6 +939,7 @@ def runDeadlineRaceScenario (client : Client 256) (input : CheckInput)
         match headResult with
         | .error .deadline => true
         | _ => first.outcome == .deadline
+      emitResponsesObservationIdentity input first
       emit "deadline_head_result" (headResultText headResult)
       emit "deadline_observation_outcome" (outcomeText first.outcome)
       emit "deadline_terminal_observations" (toString (distinctObservations first second))
@@ -922,6 +995,7 @@ def runOnePostScenario (client : Client 256) (input : CheckInput)
   | .error error =>
       noteFailure failures s!"one-post first exchange error: {reprStr error}"
   | .ok (head, body, first, second, cleanup) =>
+      emitResponsesObservationIdentity input first
       emit "head_status_1" (toString head.status)
       emit "body_match_1" (toString (body == scenarioErrorResponse input))
       emit "observation_outcome_1" (outcomeText first.outcome)
@@ -987,6 +1061,7 @@ def runCleanupOnceScenario (client : Client 256) (input : CheckInput)
       let second ← ExchangeHandle.result handle
       let cleanup ← ExchangeHandle.cleanupCount handle
       let cleanupAgain ← ExchangeHandle.cleanupCount handle
+      emitResponsesObservationIdentity input first
       emit "cancel_calls" "2"
       emit "observation_outcome" (outcomeText first.outcome)
       emit "terminal_observations" (toString (distinctObservations first second))
@@ -1034,12 +1109,12 @@ def runCredentialRefusalScenario (client : Client 256) (input : CheckInput)
   emit "handle_count" "0"
   emit "cleanup_count" "0"
   emit "credential_lookup_count" (toString lookupsAfterSecond)
-  if isOpenAIScenario input then
+  if usesOpenAICredentialStore input then
     let deepSeekLookups ← deepSeekCredentialLookupCount input
     emit "deepseek_credential_lookup_count" (toString deepSeekLookups)
   quiet failures "credential-refusal credential_lookup_count=2"
     (lookupsAfterSecond == 2)
-  if isOpenAIScenario input then
+  if usesOpenAICredentialStore input then
     let deepSeekLookups ← deepSeekCredentialLookupCount input
     quiet failures "credential-refusal deepseek_credential_lookup_count=0"
       (deepSeekLookups == 0)
@@ -1624,6 +1699,486 @@ def runStreamObservationCapScenario (client : Client 256) (input : CheckInput)
       quiet failures "stream-observation-cap credential_lookup_count=1"
         ((← LeanIn.Task.Async.ofIO input.lookups.get) == 1)
 
+private def emitResponsesObservationFields (input : CheckInput)
+    (first second : Llm.Lifecycle.Observation) (cleanup : Nat) : LeanIn.Task.Async Unit := do
+  let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+  let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+  emit "observation_provider" first.provider.value
+  emit "observation_operation" (operationText first.operation)
+  emit "requested_model" first.requestedModel
+  emit "observation_outcome" (outcomeText first.outcome)
+  emit "usage_availability" (availabilityText first.usage.availability)
+  emit "usage_input" (countText first.usage.input)
+  emit "usage_output" (countText first.usage.output)
+  emit "usage_total" (countText first.usage.totalReported)
+  emit "usage_cache_read" (countText first.usage.cacheRead)
+  emit "usage_reasoning" (countText first.usage.reasoning)
+  emit "observed_model" (observationModel first)
+  emit "sse_events" (toString first.sseEvents)
+  emit "trailing_usage" (toString first.trailingUsage)
+  emit "response_bytes" (toString first.responseBytes)
+  emit "terminal_observations" (toString (distinctObservations first second))
+  emit "result_calls" "2"
+  emit "cleanup_count" (toString cleanup)
+  emit "credential_lookup_count" (toString lookups)
+  emit "deepseek_credential_lookup_count" (toString deepSeekLookups)
+
+def runOpenAIResponsesFiniteScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  match ← inspect client (openAIResponsesRequestInput input.openAIResponsesFiniteRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"openai-responses-finite exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == input.openAIResponsesFiniteResponse))
+      emitResponsesObservationFields input first second cleanup
+      quiet failures "openai-responses-finite head_status=200" (head.status == 200)
+      quiet failures "openai-responses-finite body_match"
+        (body == input.openAIResponsesFiniteResponse)
+      quiet failures "openai-responses-finite observation_provider=openai"
+        (first.provider == Llm.Deployment.ProviderId.openAI)
+      quiet failures "openai-responses-finite observation_operation=responses"
+        (first.operation == .responses)
+      quiet failures "openai-responses-finite requested_model=gpt-synthetic-responses"
+        (first.requestedModel == "gpt-synthetic-responses")
+      quiet failures "openai-responses-finite observation_outcome=success"
+        (first.outcome == .success)
+      quiet failures "openai-responses-finite usage_availability=complete"
+        (first.usage.availability == .complete)
+      quiet failures "openai-responses-finite usage_input=9" (first.usage.input == .known 9)
+      quiet failures "openai-responses-finite usage_output=4"
+        (first.usage.output == .known 4)
+      quiet failures "openai-responses-finite usage_total=13"
+        (first.usage.totalReported == .known 13)
+      quiet failures "openai-responses-finite usage_cache_read=2"
+        (first.usage.cacheRead == .known 2)
+      quiet failures "openai-responses-finite usage_reasoning=1"
+        (first.usage.reasoning == .known 1)
+      quiet failures "openai-responses-finite observed_model=gpt-synthetic-responses"
+        (first.observedModel == some "gpt-synthetic-responses")
+      quiet failures "openai-responses-finite sse_events=0" (first.sseEvents == 0)
+      quiet failures "openai-responses-finite trailing_usage=false"
+        (!first.trailingUsage)
+      quiet failures "openai-responses-finite response_bytes matches fixture"
+        (first.responseBytes == input.openAIResponsesFiniteResponse.size)
+      quiet failures "openai-responses-finite terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures "openai-responses-finite cleanup_count=1" (cleanup == 1)
+      quiet failures "openai-responses-finite credential_lookup_count=1" (lookups == 1)
+      quiet failures "openai-responses-finite deepseek_credential_lookup_count=0"
+        (deepSeekLookups == 0)
+
+def runOpenAIResponsesStreamScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  match ← inspect client (openAIResponsesRequestInput input.openAIResponsesStreamRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"openai-responses-stream exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == input.openAIResponsesStreamUsageResponse))
+      emitResponsesObservationFields input first second cleanup
+      quiet failures "openai-responses-stream head_status=200" (head.status == 200)
+      quiet failures "openai-responses-stream body_match"
+        (body == input.openAIResponsesStreamUsageResponse)
+      quiet failures "openai-responses-stream observation_provider=openai"
+        (first.provider == Llm.Deployment.ProviderId.openAI)
+      quiet failures "openai-responses-stream observation_operation=responses"
+        (first.operation == .responses)
+      quiet failures "openai-responses-stream requested_model=gpt-synthetic-responses"
+        (first.requestedModel == "gpt-synthetic-responses")
+      quiet failures "openai-responses-stream observation_outcome=success"
+        (first.outcome == .success)
+      quiet failures "openai-responses-stream usage_availability=complete"
+        (first.usage.availability == .complete)
+      quiet failures "openai-responses-stream usage_input=12"
+        (first.usage.input == .known 12)
+      quiet failures "openai-responses-stream usage_output=6"
+        (first.usage.output == .known 6)
+      quiet failures "openai-responses-stream usage_total=18"
+        (first.usage.totalReported == .known 18)
+      quiet failures "openai-responses-stream usage_cache_read=missing"
+        (first.usage.cacheRead == .missing)
+      quiet failures "openai-responses-stream usage_reasoning=missing"
+        (first.usage.reasoning == .missing)
+      quiet failures "openai-responses-stream observed_model=gpt-synthetic-responses"
+        (first.observedModel == some "gpt-synthetic-responses")
+      quiet failures "openai-responses-stream sse_events=3" (first.sseEvents == 3)
+      quiet failures "openai-responses-stream trailing_usage=true" first.trailingUsage
+      quiet failures "openai-responses-stream response_bytes matches fixture"
+        (first.responseBytes == input.openAIResponsesStreamUsageResponse.size)
+      quiet failures "openai-responses-stream terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures "openai-responses-stream cleanup_count=1" (cleanup == 1)
+      quiet failures "openai-responses-stream credential_lookup_count=1" (lookups == 1)
+      quiet failures "openai-responses-stream deepseek_credential_lookup_count=0"
+        (deepSeekLookups == 0)
+
+def openAIResponsesFiniteClassificationBody (input : CheckInput) : ByteArray :=
+  match input.scenario with
+  | "openai-responses-finite-no-usage" => input.openAIResponsesFiniteNoUsageResponse
+  | "openai-responses-finite-tool-call-no-text" =>
+      input.openAIResponsesFiniteToolCallResponse
+  | "openai-responses-finite-error-object" | "openai-responses-finite-non-200-error" =>
+      input.openAIResponsesFiniteErrorObjectResponse
+  | "openai-responses-finite-malformed-empty" =>
+      input.openAIResponsesFiniteEmptyObjectResponse
+  | "openai-responses-finite-malformed-invalid" =>
+      input.openAIResponsesFiniteInvalidResponse
+  | _ => input.openAIResponsesFiniteResponse
+
+def openAIResponsesFiniteClassificationExpectedOutcome (scenario : String) : String :=
+  match scenario with
+  | "openai-responses-finite-no-usage" => "success"
+  | "openai-responses-finite-tool-call-no-text" => "success"
+  | "openai-responses-finite-error-object" =>
+      "providerError:none:synthetic_openai_responses_finite_error"
+  | "openai-responses-finite-malformed-empty" => "malformedStream"
+  | "openai-responses-finite-malformed-invalid" => "malformedStream"
+  | "openai-responses-finite-non-200-error" => "providerError:503"
+  | _ => "success"
+
+def openAIResponsesFiniteClassificationExpectedStatus (scenario : String) : Nat :=
+  if scenario == "openai-responses-finite-non-200-error" then 503 else 200
+
+def openAIResponsesFiniteClassificationExpectedModel (scenario : String) : Option String :=
+  match scenario with
+  | "openai-responses-finite-no-usage" | "openai-responses-finite-tool-call-no-text" =>
+      some "gpt-synthetic-responses"
+  | _ => none
+
+def openAIResponsesFiniteClassificationMarker? (scenario : String) : Option (String × String) :=
+  match scenario with
+  | "openai-responses-finite-error-object" | "openai-responses-finite-non-200-error" =>
+      some ("provider_message", "Synthetic OpenAI Responses finite provider error prose.")
+  | _ => none
+
+def runOpenAIResponsesFiniteClassificationScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let expectedBody := openAIResponsesFiniteClassificationBody input
+  let expectedOutcome := openAIResponsesFiniteClassificationExpectedOutcome input.scenario
+  let expectedStatus := openAIResponsesFiniteClassificationExpectedStatus input.scenario
+  let expectedModel := openAIResponsesFiniteClassificationExpectedModel input.scenario
+  match ← inspect client (openAIResponsesRequestInput input.openAIResponsesFiniteRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"{input.scenario} exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == expectedBody))
+      emitResponsesObservationFields input first second cleanup
+      quiet failures s!"{input.scenario} head_status={expectedStatus}"
+        (head.status == expectedStatus)
+      quiet failures s!"{input.scenario} body_match" (body == expectedBody)
+      quiet failures s!"{input.scenario} observation_provider=openai"
+        (first.provider == Llm.Deployment.ProviderId.openAI)
+      quiet failures s!"{input.scenario} observation_operation=responses"
+        (first.operation == .responses)
+      quiet failures s!"{input.scenario} requested_model=gpt-synthetic-responses"
+        (first.requestedModel == "gpt-synthetic-responses")
+      quiet failures s!"{input.scenario} observation_outcome={expectedOutcome}"
+        (outcomeText first.outcome == expectedOutcome)
+      quiet failures s!"{input.scenario} usage_availability=unknown"
+        (first.usage.availability == .unknown)
+      quiet failures s!"{input.scenario} usage input missing"
+        (first.usage.input == .missing)
+      quiet failures s!"{input.scenario} usage output missing"
+        (first.usage.output == .missing)
+      quiet failures s!"{input.scenario} usage total missing"
+        (first.usage.totalReported == .missing)
+      quiet failures s!"{input.scenario} usage cacheRead missing"
+        (first.usage.cacheRead == .missing)
+      quiet failures s!"{input.scenario} usage reasoning missing"
+        (first.usage.reasoning == .missing)
+      quiet failures s!"{input.scenario} observed_model" (first.observedModel == expectedModel)
+      quiet failures s!"{input.scenario} sse_events=0" (first.sseEvents == 0)
+      quiet failures s!"{input.scenario} trailing_usage=false" (!first.trailingUsage)
+      quiet failures s!"{input.scenario} response_bytes=body.size"
+        (first.responseBytes == expectedBody.size)
+      quiet failures s!"{input.scenario} terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures s!"{input.scenario} cleanup_count=1" (cleanup == 1)
+      quiet failures s!"{input.scenario} credential_lookup_count=1" (lookups == 1)
+      quiet failures s!"{input.scenario} deepseek_credential_lookup_count=0"
+        (deepSeekLookups == 0)
+      match openAIResponsesFiniteClassificationMarker? input.scenario with
+      | some (label, marker) =>
+          let raw := (String.fromUTF8? expectedBody).getD ""
+          let rendered :=
+            outcomeText first.outcome ++ "\n" ++ reprStr first ++ "\n" ++ reprStr second
+          emitMarkerChecks failures rendered [(label, marker, raw)]
+      | none => pure ()
+
+def runOpenAIResponsesStreamObservationScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let isTool := input.scenario == "openai-responses-stream-tool-usage"
+  let isError := input.scenario == "openai-responses-stream-error"
+  let expectedBody :=
+    if isTool then input.openAIResponsesStreamToolUsageResponse
+    else if isError then input.openAIResponsesStreamErrorResponse
+    else input.openAIResponsesStreamNoTerminalResponse
+  let expectedOutcome :=
+    if isTool then "success"
+    else if isError then "providerError:none:synthetic_openai_responses_stream_error"
+    else "truncated"
+  let expectedAvailability := if isTool then "complete" else "unknown"
+  let expectedInput := if isTool then "14" else "missing"
+  let expectedOutput := if isTool then "8" else "missing"
+  let expectedTotal := if isTool then "22" else "missing"
+  let expectedModel :=
+    if isTool || isError then "gpt-synthetic-responses" else "none"
+  let expectedSse := if isTool then 4 else if isError then 2 else 1
+  let expectedTrailing := isTool
+  match ← inspect client (openAIResponsesRequestInput input.openAIResponsesStreamRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"{input.scenario} exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == expectedBody))
+      emitResponsesObservationFields input first second cleanup
+      quiet failures s!"{input.scenario} head_status=200" (head.status == 200)
+      quiet failures s!"{input.scenario} body_match" (body == expectedBody)
+      quiet failures s!"{input.scenario} observation_provider=openai"
+        (first.provider == Llm.Deployment.ProviderId.openAI)
+      quiet failures s!"{input.scenario} observation_operation=responses"
+        (first.operation == .responses)
+      quiet failures s!"{input.scenario} requested_model=gpt-synthetic-responses"
+        (first.requestedModel == "gpt-synthetic-responses")
+      quiet failures s!"{input.scenario} observation_outcome={expectedOutcome}"
+        (outcomeText first.outcome == expectedOutcome)
+      quiet failures s!"{input.scenario} usage_availability={expectedAvailability}"
+        (availabilityText first.usage.availability == expectedAvailability)
+      quiet failures s!"{input.scenario} usage_input={expectedInput}"
+        (countText first.usage.input == expectedInput)
+      quiet failures s!"{input.scenario} usage_output={expectedOutput}"
+        (countText first.usage.output == expectedOutput)
+      quiet failures s!"{input.scenario} usage_total={expectedTotal}"
+        (countText first.usage.totalReported == expectedTotal)
+      quiet failures s!"{input.scenario} usage_cache_read=missing"
+        (first.usage.cacheRead == .missing)
+      quiet failures s!"{input.scenario} usage_reasoning=missing"
+        (first.usage.reasoning == .missing)
+      quiet failures s!"{input.scenario} observed_model={expectedModel}"
+        (observationModel first == expectedModel)
+      quiet failures s!"{input.scenario} sse_events={expectedSse}"
+        (first.sseEvents == expectedSse)
+      quiet failures s!"{input.scenario} trailing_usage={expectedTrailing}"
+        (first.trailingUsage == expectedTrailing)
+      quiet failures s!"{input.scenario} response_bytes=body.size"
+        (first.responseBytes == expectedBody.size)
+      quiet failures s!"{input.scenario} terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures s!"{input.scenario} cleanup_count=1" (cleanup == 1)
+      quiet failures s!"{input.scenario} credential_lookup_count=1" (lookups == 1)
+      quiet failures s!"{input.scenario} deepseek_credential_lookup_count=0"
+        (deepSeekLookups == 0)
+      if isError then
+        let raw := (String.fromUTF8? expectedBody).getD ""
+        let rendered :=
+          outcomeText first.outcome ++ "\n" ++ reprStr first ++ "\n" ++ reprStr second
+        emitMarkerChecks failures rendered
+          [("provider_message", "Synthetic OpenAI Responses stream provider error prose.", raw)]
+
+def runOpenAIResponsesStreamObservationCapScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let limit := responsesObservationCapLimit
+  match ← inspect client (openAIResponsesRequestInput input.openAIResponsesStreamRequest) with
+  | .error error =>
+      emit "observation_outcome" "error"
+      noteFailure failures s!"openai-responses-stream-observation-cap exchange error: {reprStr error}"
+  | .ok (head, body, first, second, cleanup) =>
+      let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+      let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+      emit "head_status" (toString head.status)
+      emit "body_match" (toString (body == input.openAIResponsesStreamObservationCapResponse))
+      emit "observation_provider" first.provider.value
+      emit "observation_operation" (operationText first.operation)
+      emit "requested_model" first.requestedModel
+      emit "observation_outcome" (outcomeText first.outcome)
+      emit "outcome_breach" (outcomeBreachText first.outcome)
+      emit "observation_response_bytes" (toString first.responseBytes)
+      emit "observation_truncated" (toString first.observationTruncated)
+      emit "usage_availability" (availabilityText first.usage.availability)
+      emit "usage_input" (countText first.usage.input)
+      emit "usage_output" (countText first.usage.output)
+      emit "usage_total" (countText first.usage.totalReported)
+      emit "usage_cache_read" (countText first.usage.cacheRead)
+      emit "usage_reasoning" (countText first.usage.reasoning)
+      emit "observed_model" (observationModel first)
+      emit "sse_events" (toString first.sseEvents)
+      emit "trailing_usage" (toString first.trailingUsage)
+      emit "terminal_observations" (toString (distinctObservations first second))
+      emit "result_calls" "2"
+      emit "cleanup_count" (toString cleanup)
+      emit "credential_lookup_count" (toString lookups)
+      emit "deepseek_credential_lookup_count" (toString deepSeekLookups)
+      quiet failures "openai-responses-stream-observation-cap fixture size 289"
+        (input.openAIResponsesStreamObservationCapResponse.size == 289)
+      quiet failures "openai-responses-stream-observation-cap head_status=200"
+        (head.status == 200)
+      quiet failures "openai-responses-stream-observation-cap full native body delivered"
+        (body == input.openAIResponsesStreamObservationCapResponse)
+      quiet failures "openai-responses-stream-observation-cap observation_provider=openai"
+        (first.provider == Llm.Deployment.ProviderId.openAI)
+      quiet failures "openai-responses-stream-observation-cap observation_operation=responses"
+        (first.operation == .responses)
+      quiet failures "openai-responses-stream-observation-cap requested_model"
+        (first.requestedModel == "gpt-synthetic-responses")
+      quiet failures "openai-responses-stream-observation-cap outcome success"
+        (first.outcome == .success)
+      quiet failures "openai-responses-stream-observation-cap outcome_breach none"
+        (outcomeBreachText first.outcome == "none")
+      quiet failures "openai-responses-stream-observation-cap observation_response_bytes=160"
+        (first.responseBytes == limit)
+      quiet failures "openai-responses-stream-observation-cap observation_truncated=true"
+        first.observationTruncated
+      quiet failures "openai-responses-stream-observation-cap usage_availability=partial"
+        (first.usage.availability == .partial)
+      quiet failures "openai-responses-stream-observation-cap usage_input=12"
+        (first.usage.input == .known 12)
+      quiet failures "openai-responses-stream-observation-cap usage_output=6"
+        (first.usage.output == .known 6)
+      quiet failures "openai-responses-stream-observation-cap usage_total=18"
+        (first.usage.totalReported == .known 18)
+      quiet failures "openai-responses-stream-observation-cap usage_cache_read=missing"
+        (first.usage.cacheRead == .missing)
+      quiet failures "openai-responses-stream-observation-cap usage_reasoning=missing"
+        (first.usage.reasoning == .missing)
+      quiet failures "openai-responses-stream-observation-cap observed_model"
+        (first.observedModel == some "gpt-synthetic-responses")
+      quiet failures "openai-responses-stream-observation-cap sse_events=1"
+        (first.sseEvents == 1)
+      quiet failures "openai-responses-stream-observation-cap trailing_usage=false"
+        (!first.trailingUsage)
+      quiet failures "openai-responses-stream-observation-cap terminal_observations=1"
+        (distinctObservations first second == 1)
+      quiet failures "openai-responses-stream-observation-cap cleanup_count=1" (cleanup == 1)
+      quiet failures "openai-responses-stream-observation-cap credential_lookup_count=1"
+        (lookups == 1)
+      quiet failures "openai-responses-stream-observation-cap deepseek_lookup_count=0"
+        (deepSeekLookups == 0)
+
+def runOpenAIResponsesStreamPendingLimitScenario (client : Client 256) (input : CheckInput)
+    (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
+  let limit := responsesPendingEventLimit
+  let expectedPrefix :=
+    input.openAIResponsesStreamPendingLimitResponse.extract 0 responsesPendingAcceptedBytes
+  let expectedBreach := expectedPendingBreachRepr (limit + 1) limit
+  match ← Client.openExchange client
+      (openAIResponsesRequestInput input.openAIResponsesStreamRequest)
+      { deadlineMs := some 2000 } with
+  | .error error =>
+      emit "open_result" ("error:" ++ detailedExchangeErrorText error)
+      noteFailure failures s!"openai-responses-stream-pending-limit open error: {reprStr error}"
+  | .ok handle =>
+      emit "open_result" "ok:handle"
+      match ← ExchangeHandle.head handle with
+      | .error error =>
+          emit "head_result" ("error:" ++ detailedExchangeErrorText error)
+          noteFailure failures
+            s!"openai-responses-stream-pending-limit head error: {reprStr error}"
+      | .ok head =>
+          emit "head_status" (toString head.status)
+          quiet failures "openai-responses-stream-pending-limit fixture size 364"
+            (input.openAIResponsesStreamPendingLimitResponse.size == 364)
+          quiet failures "openai-responses-stream-pending-limit head_status=200"
+            (head.status == 200)
+          let (preBytes, preError?) ←
+            readUntilLength handle responsesPendingAcceptedBytes 64 ByteArray.empty
+          emit "delivered_bytes" (toString preBytes.size)
+          emit "delivered_matches_prefix" (toString (preBytes == expectedPrefix))
+          quiet failures "openai-responses-stream-pending-limit delivered 318-byte prefix"
+            (preBytes.size == responsesPendingAcceptedBytes && preBytes == expectedPrefix)
+          quiet failures "openai-responses-stream-pending-limit no error in prefix"
+            preError?.isNone
+          let breachNext ← ExchangeHandle.next handle
+          emit "terminal_next_result" (detailedNextResultText breachNext)
+          emit "terminal_next_repr" (errorReprOfResult breachNext)
+          emit "terminal_next_matches_pending"
+            (toString (errorReprOfResult breachNext == expectedBreach))
+          let subsequent ← ExchangeHandle.next handle
+          emit "subsequent_next_result" (detailedNextResultText subsequent)
+          emit "subsequent_next_matches_pending"
+            (toString (errorReprOfResult subsequent == expectedBreach))
+          quiet failures "openai-responses-stream-pending-limit terminal next pendingEventBytes(161,160)"
+            (errorReprOfResult breachNext == expectedBreach)
+          quiet failures "openai-responses-stream-pending-limit subsequent next repeats breach"
+            (errorReprOfResult subsequent == expectedBreach)
+          let first ← ExchangeHandle.result handle
+          let second ← ExchangeHandle.result handle
+          let cleanup ← ExchangeHandle.cleanupCount handle
+          let lookups ← LeanIn.Task.Async.ofIO input.openAILookups.get
+          let deepSeekLookups ← LeanIn.Task.Async.ofIO input.lookups.get
+          emit "observation_provider" first.provider.value
+          emit "observation_operation" (operationText first.operation)
+          emit "requested_model" first.requestedModel
+          emit "observation_outcome" (outcomeText first.outcome)
+          emit "outcome_breach" (outcomeBreachText first.outcome)
+          emit "observation_response_bytes" (toString first.responseBytes)
+          emit "usage_availability" (availabilityText first.usage.availability)
+          emit "usage_input" (countText first.usage.input)
+          emit "usage_output" (countText first.usage.output)
+          emit "usage_total" (countText first.usage.totalReported)
+          emit "usage_cache_read" (countText first.usage.cacheRead)
+          emit "usage_reasoning" (countText first.usage.reasoning)
+          emit "observed_model" (observationModel first)
+          emit "sse_events" (toString first.sseEvents)
+          emit "trailing_usage" (toString first.trailingUsage)
+          emit "terminal_observations" (toString (distinctObservations first second))
+          emit "result_calls" "2"
+          emit "cleanup_count" (toString cleanup)
+          emit "credential_lookup_count" (toString lookups)
+          emit "deepseek_credential_lookup_count" (toString deepSeekLookups)
+          quiet failures "openai-responses-stream-pending-limit observation_provider=openai"
+            (first.provider == Llm.Deployment.ProviderId.openAI)
+          quiet failures "openai-responses-stream-pending-limit observation_operation=responses"
+            (first.operation == .responses)
+          quiet failures "openai-responses-stream-pending-limit requested_model"
+            (first.requestedModel == "gpt-synthetic-responses")
+          quiet failures "openai-responses-stream-pending-limit observation outcome limitBreach"
+            (first.outcome == .limitBreach (.pendingEventBytes (limit + 1) limit))
+          quiet failures "openai-responses-stream-pending-limit outcome_breach"
+            (outcomeBreachText first.outcome ==
+              s!"pendingEventBytes:{limit + 1}:{limit}")
+          quiet failures "openai-responses-stream-pending-limit observation_response_bytes=318"
+            (first.responseBytes == responsesPendingAcceptedBytes)
+          quiet failures "openai-responses-stream-pending-limit usage_availability=partial"
+            (first.usage.availability == .partial)
+          quiet failures "openai-responses-stream-pending-limit usage_input=12"
+            (first.usage.input == .known 12)
+          quiet failures "openai-responses-stream-pending-limit usage_output=6"
+            (first.usage.output == .known 6)
+          quiet failures "openai-responses-stream-pending-limit usage_total=18"
+            (first.usage.totalReported == .known 18)
+          quiet failures "openai-responses-stream-pending-limit usage_cache_read=missing"
+            (first.usage.cacheRead == .missing)
+          quiet failures "openai-responses-stream-pending-limit usage_reasoning=missing"
+            (first.usage.reasoning == .missing)
+          quiet failures "openai-responses-stream-pending-limit observed_model"
+            (first.observedModel == some "gpt-synthetic-responses")
+          quiet failures "openai-responses-stream-pending-limit sse_events=1"
+            (first.sseEvents == 1)
+          quiet failures "openai-responses-stream-pending-limit trailing_usage=false"
+            (!first.trailingUsage)
+          quiet failures "openai-responses-stream-pending-limit terminal_observations=1"
+            (distinctObservations first second == 1)
+          quiet failures "openai-responses-stream-pending-limit cleanup_count=1"
+            (cleanup == 1)
+          quiet failures "openai-responses-stream-pending-limit credential_lookup_count=1"
+            (lookups == 1)
+          quiet failures "openai-responses-stream-pending-limit deepseek_lookup_count=0"
+            (deepSeekLookups == 0)
+
 def runOpenAIFiniteScenario (client : Client 256) (input : CheckInput)
     (failures : IO.Ref (Array String)) : LeanIn.Task.Async Unit := do
   match ← inspect client (openAIRequestInput input.openAIFiniteRequest) with
@@ -1950,8 +2505,10 @@ def runOpenAIBeforeLookupRefusalScenario (client : Client 256) (input : CheckInp
         pure (openAIRequestInput input.openAIRoutingOverrideRequest)
     | "openai-planning-refusal" =>
         pure (openAIRequestInput input.openAIUnknownModelRequest)
-    | "openai-responses-refusal" =>
-        pure (openAIResponsesRequestInput input.openAIResponsesRequest)
+    | "openai-responses-admission-refusal" =>
+        pure (openAIResponsesRequestInput input.openAIResponsesRoutingOverrideRequest)
+    | "openai-responses-planning-refusal" =>
+        pure (openAIResponsesRequestInput input.openAIResponsesUnknownModelRequest)
     | "unknown-provider-refusal" =>
         match Llm.Deployment.ProviderId.ofString "synthetic-unknown-provider" with
         | .error error =>
@@ -2017,11 +2574,17 @@ def runOpenAIBeforeLookupRefusalScenario (client : Client 256) (input : CheckInp
              | .refused inner =>
                  inner.code == .unsupportedParameter && inner.param == some "provider"
              | _ => false)
-      | "openai-responses-refusal" =>
-          quiet failures "openai-responses-refusal refused unsupportedParameter operation"
+      | "openai-responses-admission-refusal" =>
+          quiet failures "openai-responses-admission-refusal refused routingOverrideForbidden base_url"
             (match error with
              | .refused inner =>
-                 inner.code == .unsupportedParameter && inner.param == some "operation"
+                 inner.code == .routingOverrideForbidden && inner.param == some "base_url"
+             | _ => false)
+      | "openai-responses-planning-refusal" =>
+          quiet failures "openai-responses-planning-refusal refused deploymentNotFound"
+            (match error with
+             | .refused inner =>
+                 inner.code == .deploymentNotFound && inner.param == none
              | _ => false)
       | _ => pure ()
       let entries :=
@@ -2036,12 +2599,15 @@ def runOpenAIBeforeLookupRefusalScenario (client : Client 256) (input : CheckInp
               ("unknown_model", "gpt-synthetic-missing",
                 (String.fromUTF8? input.openAIUnknownModelRequest).getD "")
             ]
-        | "openai-responses-refusal" =>
-            let responsesText := (String.fromUTF8? input.openAIResponsesRequest).getD ""
+        | "openai-responses-admission-refusal" =>
             markerEntriesForInput input.port input ++ [
-              ("responses_request_body", "Synthetic OpenAI Responses client request.",
-                responsesText),
-              ("responses_model", "gpt-synthetic-responses", responsesText)
+              ("routing_override_url", "https://synthetic.invalid",
+                (String.fromUTF8? input.openAIResponsesRoutingOverrideRequest).getD "")
+            ]
+        | "openai-responses-planning-refusal" =>
+            markerEntriesForInput input.port input ++ [
+              ("unknown_model", "gpt-synthetic-missing",
+                (String.fromUTF8? input.openAIResponsesUnknownModelRequest).getD "")
             ]
         | _ => markerEntriesForInput input.port input
       emitMarkerChecks failures (renderErrorText error) entries
@@ -2064,10 +2630,13 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         requestLimits := {}
         streamLimits :=
           if input.scenario == "stream-pending-limit-exact-plus-one" ||
-              input.scenario == "stream-pending-limit-crossing-chunk" then
+              input.scenario == "stream-pending-limit-crossing-chunk" ||
+              input.scenario == "openai-responses-stream-pending-limit" then
             { maxPendingEventBytes := pendingStreamLimit }
           else if input.scenario == "stream-observation-cap" then
             { maxResponseBytes := some observationCapLimit }
+          else if input.scenario == "openai-responses-stream-observation-cap" then
+            { maxResponseBytes := some responsesObservationCapLimit }
           else {}
         finiteMaxResponseBytes :=
           if input.scenario == "finite-limit" then 32 else 1048576
@@ -2124,7 +2693,45 @@ def runScenario (input : CheckInput) : IO UInt32 := do
         | "openai-credential-refusal" =>
             Scenario.runCredentialRefusalScenario client input failures
         | "openai-refused-admission" | "openai-planning-refusal" |
-            "openai-responses-refusal" | "unknown-provider-refusal" =>
+            "unknown-provider-refusal" =>
+            Scenario.runOpenAIBeforeLookupRefusalScenario client input failures
+        | "openai-responses-finite" =>
+            Scenario.runOpenAIResponsesFiniteScenario client input failures
+        | "openai-responses-stream" =>
+            Scenario.runOpenAIResponsesStreamScenario client input failures
+        | "openai-responses-finite-no-usage" |
+            "openai-responses-finite-tool-call-no-text" |
+            "openai-responses-finite-error-object" |
+            "openai-responses-finite-malformed-empty" |
+            "openai-responses-finite-malformed-invalid" |
+            "openai-responses-finite-non-200-error" =>
+            Scenario.runOpenAIResponsesFiniteClassificationScenario client input failures
+        | "openai-responses-stream-tool-usage" |
+            "openai-responses-stream-error" |
+            "openai-responses-stream-no-terminal" =>
+            Scenario.runOpenAIResponsesStreamObservationScenario client input failures
+        | "openai-responses-stream-observation-cap" =>
+            Scenario.runOpenAIResponsesStreamObservationCapScenario client input failures
+        | "openai-responses-stream-pending-limit" =>
+            Scenario.runOpenAIResponsesStreamPendingLimitScenario client input failures
+        | "openai-responses-tls-unknown-ca" | "openai-responses-tls-wrong-host" =>
+            Scenario.runTlsRefusalScenario client input failures
+        | "openai-responses-cancel-opening" =>
+            Scenario.runCancelOpeningScenario client input clock failures
+        | "openai-responses-cancel-pending-head" =>
+            Scenario.runCancelPendingHeadScenario client input clock failures
+        | "openai-responses-early-scope-exit" =>
+            Scenario.runEarlyScopeExitScenario client input failures
+        | "openai-responses-deadline-race" =>
+            Scenario.runDeadlineRaceScenario client input clock failures
+        | "openai-responses-one-post" =>
+            Scenario.runOnePostScenario client input failures
+        | "openai-responses-cleanup-once" =>
+            Scenario.runCleanupOnceScenario client input failures
+        | "openai-responses-credential-refusal" =>
+            Scenario.runCredentialRefusalScenario client input failures
+        | "openai-responses-planning-refusal" |
+            "openai-responses-admission-refusal" =>
             Scenario.runOpenAIBeforeLookupRefusalScenario client input failures
         | "finite" => Scenario.runFiniteScenario client input failures
         | "finite-no-usage" | "finite-tool-call-no-text" | "finite-error-object" |
@@ -2223,8 +2830,40 @@ def main (args : List String) : IO UInt32 := do
               (fixturesDir ++ "/openai/requests/routing_override.json")
             let openAIUnknownModelRequest ← readBytes
               (fixturesDir ++ "/openai/requests/unknown_model.json")
-            let openAIResponsesRequest ← readBytes
-              (fixturesDir ++ "/openai/requests/responses.json")
+            let openAIResponsesFiniteRequest ← readBytes
+              (fixturesDir ++ "/openai_responses/requests/finite.json")
+            let openAIResponsesStreamRequest ← readBytes
+              (fixturesDir ++ "/openai_responses/requests/stream.json")
+            let openAIResponsesUnknownModelRequest ← readBytes
+              (fixturesDir ++ "/openai_responses/requests/unknown_model.json")
+            let openAIResponsesRoutingOverrideRequest ← readBytes
+              (fixturesDir ++ "/openai_responses/requests/routing_override.json")
+            let openAIResponsesFiniteResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/finite.json")
+            let openAIResponsesFiniteNoUsageResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/finite_no_usage.json")
+            let openAIResponsesFiniteToolCallResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/finite_tool_call.json")
+            let openAIResponsesFiniteErrorObjectResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/finite_error_object.json")
+            let openAIResponsesFiniteEmptyObjectResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/finite_empty_object.json")
+            let openAIResponsesFiniteInvalidResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/finite_invalid.json")
+            let openAIResponsesErrorResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/error.json")
+            let openAIResponsesStreamUsageResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/stream_usage.sse")
+            let openAIResponsesStreamToolUsageResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/stream_tool_usage.sse")
+            let openAIResponsesStreamErrorResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/stream_error.sse")
+            let openAIResponsesStreamNoTerminalResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/stream_no_terminal.sse")
+            let openAIResponsesStreamObservationCapResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/stream_observation_cap.sse")
+            let openAIResponsesStreamPendingLimitResponse ← readBytes
+              (fixturesDir ++ "/openai_responses/responses/stream_pending_limit.sse")
             let lookups ← IO.mkRef (0 : Nat)
             let openAILookups ← IO.mkRef (0 : Nat)
             runScenario {
@@ -2257,7 +2896,28 @@ def main (args : List String) : IO UInt32 := do
               openAIStreamErrorResponse := openAIStreamErrorResponse
               openAIRoutingOverrideRequest := openAIRoutingOverrideRequest
               openAIUnknownModelRequest := openAIUnknownModelRequest
-              openAIResponsesRequest := openAIResponsesRequest
+              openAIResponsesFiniteRequest := openAIResponsesFiniteRequest
+              openAIResponsesStreamRequest := openAIResponsesStreamRequest
+              openAIResponsesUnknownModelRequest := openAIResponsesUnknownModelRequest
+              openAIResponsesRoutingOverrideRequest := openAIResponsesRoutingOverrideRequest
+              openAIResponsesFiniteResponse := openAIResponsesFiniteResponse
+              openAIResponsesFiniteNoUsageResponse := openAIResponsesFiniteNoUsageResponse
+              openAIResponsesFiniteToolCallResponse := openAIResponsesFiniteToolCallResponse
+              openAIResponsesFiniteErrorObjectResponse :=
+                openAIResponsesFiniteErrorObjectResponse
+              openAIResponsesFiniteEmptyObjectResponse :=
+                openAIResponsesFiniteEmptyObjectResponse
+              openAIResponsesFiniteInvalidResponse := openAIResponsesFiniteInvalidResponse
+              openAIResponsesErrorResponse := openAIResponsesErrorResponse
+              openAIResponsesStreamUsageResponse := openAIResponsesStreamUsageResponse
+              openAIResponsesStreamToolUsageResponse := openAIResponsesStreamToolUsageResponse
+              openAIResponsesStreamErrorResponse := openAIResponsesStreamErrorResponse
+              openAIResponsesStreamNoTerminalResponse :=
+                openAIResponsesStreamNoTerminalResponse
+              openAIResponsesStreamObservationCapResponse :=
+                openAIResponsesStreamObservationCapResponse
+              openAIResponsesStreamPendingLimitResponse :=
+                openAIResponsesStreamPendingLimitResponse
               lookups := lookups
               openAILookups := openAILookups }
           catch error =>

@@ -1,0 +1,1 @@
+{"id":"resp_syn_openai_responses_nousage_1","object":"response","status":"completed","model":"gpt-synthetic-responses","output":[{"type":"message","content":[{"type":"output_text","text":"Synthetic OpenAI Responses finite no-usage answer."}]}]}

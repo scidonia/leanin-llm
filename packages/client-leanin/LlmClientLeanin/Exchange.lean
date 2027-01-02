@@ -28,8 +28,9 @@ The opaque per-exchange handle over a short-lived `TransportLeanin.Client.Standa
 owns its own fresh standalone and `TransportLeanin.Controls`, a mutex-guarded first-wins attempt
 lifecycle, a single cached terminal observation and at most one cleanup release of the upstream
 stream and standalone. The head is separately awaitable from opening, body chunks are returned
-unchanged in order and folded once through the provider-tagged core SSE observer in stream
-mode, and a complete finite body is classified by the pure core's provider `classifyFinite`.
+unchanged in order and folded once through the operation-aware core observer in stream mode
+(DeepSeek Chat Completions, OpenAI Chat Completions and OpenAI Responses), and a complete finite
+body is classified by the pure core's matching provider-and-operation `classifyFinite`.
 
 Stream cap semantics: `StreamLimits.maxPendingEventBytes` is a hard exchange limit that stays
 active after optional observation stops. When a chunk crosses it, the observer progress API gives
@@ -52,16 +53,22 @@ open Llm.Lifecycle
 open Llm.Deployment
 open Llm.Limits
 
-/-- The private provider-tagged observer state carried by one exchange. Only provider-specific
-observer folds, snapshots and classifications are dispatched through it; the exchange lifecycle,
-limits, cleanup and observation machinery stays shared. -/
+/-- The private provider- and operation-tagged observer state carried by one exchange. Only
+provider-and-operation-specific observer folds, snapshots and classifications are dispatched
+through it; the exchange lifecycle, limits, cleanup and observation machinery stays shared. -/
 private inductive ProviderObserver where
   | deepSeek (state : Llm.DeepSeek.ObserveState)
   | openAI (state : Llm.OpenAI.ObserveState)
+  | openAIResponses (state : Llm.OpenAI.Responses.ObserveState)
 
-private def providerObserverStart (provider : ProviderId) : ProviderObserver :=
+private def providerObserverStart (provider : ProviderId) (operation : Operation) :
+    ProviderObserver :=
   if provider == ProviderId.deepSeek then
     .deepSeek Llm.DeepSeek.observeStart
+  else if provider == ProviderId.openAI then
+    match operation with
+    | .responses => .openAIResponses Llm.OpenAI.Responses.observeStart
+    | _ => .openAI Llm.OpenAI.observeStart
   else
     .openAI Llm.OpenAI.observeStart
 
@@ -70,12 +77,14 @@ private def providerObserverEnd (observer : ProviderObserver) :
   match observer with
   | .deepSeek state => Llm.DeepSeek.observeEnd state
   | .openAI state => Llm.OpenAI.observeEnd state
+  | .openAIResponses state => Llm.OpenAI.Responses.observeEnd state
 
 private def providerMalformedSnapshot (observer : ProviderObserver) (bytes : ByteArray) :
     Llm.Snapshot.ObserveSnapshot :=
   match observer with
   | .deepSeek _ => Llm.DeepSeek.malformedSnapshot bytes
   | .openAI _ => Llm.OpenAI.malformedSnapshot bytes
+  | .openAIResponses _ => Llm.OpenAI.malformedSnapshot bytes
 
 private def providerClassifyFinite (observer : ProviderObserver) (status : Nat)
     (body : ByteArray) : AttemptOutcome × Llm.Snapshot.ObserveSnapshot :=
@@ -86,12 +95,16 @@ private def providerClassifyFinite (observer : ProviderObserver) (status : Nat)
   | .openAI _ =>
       let result := Llm.OpenAI.classifyFinite status body
       (result.outcome, result.snapshot)
+  | .openAIResponses _ =>
+      let result := Llm.OpenAI.Responses.classifyFinite status body
+      (result.outcome, result.snapshot)
 
 private def providerClassifyCleanEnd (observer : ProviderObserver)
     (snapshot : Llm.Snapshot.ObserveSnapshot) : AttemptOutcome :=
   match observer with
   | .deepSeek _ => Llm.DeepSeek.classifyCleanEnd snapshot
   | .openAI _ => Llm.OpenAI.classifyCleanEnd snapshot
+  | .openAIResponses _ => Llm.OpenAI.Responses.classifyCleanEnd snapshot
 
 private def joinAwait {α : Type} (cell : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
   ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
@@ -500,6 +513,12 @@ private def handleDataChunk (handle : ExchangeHandle) (bytes : ByteArray) :
                   Llm.OpenAI.observeChunkProgress current.streamLimits observerState bytes
                 some (ProviderObserver.openAI progress.state, progress.acceptedBytes,
                   progress.breach)
+            | .openAIResponses observerState =>
+                let progress :=
+                  Llm.OpenAI.Responses.observeChunkProgress current.streamLimits observerState
+                    bytes
+                some (ProviderObserver.openAIResponses progress.state, progress.acceptedBytes,
+                  progress.breach)
           else none
         let observer :=
           match progress? with
@@ -704,7 +723,7 @@ def start {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : ClientC
     finiteMax := config.finiteMaxResponseBytes
     streamLimits := config.streamLimits
     maxResponseBytes := config.maxResponseBytes
-    observer := providerObserverStart summary.provider } : ExchangeState))
+    observer := providerObserverStart summary.provider summary.operation } : ExchangeState))
   let handle := mkExchangeHandle {
     openCell := openCell
     settleCell := settleCell
